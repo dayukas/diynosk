@@ -1,0 +1,248 @@
+import type { ContinueProgressEntry, LibraryTab, MediaItem } from '../types/media';
+
+const DEMO_TITLES = new Set([
+  'The Last Signal',
+  'Blue Hour',
+  'The Quiet Earth',
+  'Paper Moons',
+  'Saltwater',
+  'Afterimage',
+  'Wild Current',
+  'Neon Garden',
+]);
+
+const EPISODE_WATCH_KEY = 'diynosk-watched-episodes-v1';
+
+export function loadList(key: LibraryTab): Set<string> {
+  try {
+    const raw = localStorage.getItem('diynosk-' + key);
+    const set = new Set<string>(raw === null ? [] : JSON.parse(raw));
+    let changed = false;
+    for (const title of [...set]) {
+      if (DEMO_TITLES.has(title)) {
+        set.delete(title);
+        changed = true;
+      }
+    }
+    if (changed) saveList(key, set);
+    return set;
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export function saveList(key: LibraryTab, set: Set<string>): void {
+  try {
+    localStorage.setItem('diynosk-' + key, JSON.stringify([...set]));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadTitleCache(): Record<string, MediaItem> {
+  try {
+    return JSON.parse(localStorage.getItem('diynosk-title-cache') || '{}');
+  } catch {
+    return {};
+  }
+}
+
+export function saveTitleCache(cache: Record<string, MediaItem>): void {
+  try {
+    localStorage.setItem('diynosk-title-cache', JSON.stringify(cache));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadContinueProgress(): Record<string, ContinueProgressEntry> {
+  try {
+    return JSON.parse(localStorage.getItem('diynosk-continue-progress') || '{}');
+  } catch {
+    return {};
+  }
+}
+
+export function saveContinueProgress(progress: Record<string, ContinueProgressEntry>): void {
+  try {
+    localStorage.setItem('diynosk-continue-progress', JSON.stringify(progress));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export type EpisodeWatchMap = Record<string, Record<string, number>>;
+
+export function loadEpisodeWatchState(): EpisodeWatchMap {
+  try {
+    const value = JSON.parse(localStorage.getItem(EPISODE_WATCH_KEY) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveEpisodeWatchState(state: EpisodeWatchMap): void {
+  try {
+    localStorage.setItem(EPISODE_WATCH_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function episodeWatchIdentity(item: {
+  kind?: string;
+  source?: string;
+  anilistId?: string | number;
+  apiId?: string | number;
+  id?: string | number;
+  title?: string;
+}): string {
+  const kind = String(item?.kind || '');
+  const anime = kind === 'Anime';
+  const provider = anime ? 'AniList' : String(item?.source || 'TMDB');
+  const id = String((anime ? item?.anilistId || item?.id : item?.apiId || item?.id) || '').trim();
+  const title = String(item?.title || '')
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  return `${kind}:${provider}:${id || title || 'unknown'}`;
+}
+
+export function episodeWatchEntryKey(season: number, episode: number): string {
+  return `${Math.max(1, Math.floor(Number(season) || 1))}:${Math.max(1, Math.floor(Number(episode) || 1))}`;
+}
+
+export function formatPlaybackTime(seconds: number): string {
+  const value = Math.max(0, Math.floor(Number(seconds) || 0));
+  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`;
+}
+
+export interface DiynoskBackupPayload {
+  version: 1;
+  exportedAt: string;
+  lists: Record<LibraryTab, string[]>;
+  continueProgress: Record<string, ContinueProgressEntry>;
+  watchedEpisodes: EpisodeWatchMap;
+  titleCache: Record<string, MediaItem>;
+}
+
+export function buildBackupPayload(params: {
+  watching: Set<string>;
+  later: Set<string>;
+  favorites: Set<string>;
+  history: Set<string>;
+  continueProgress: Record<string, ContinueProgressEntry>;
+  watchedEpisodes: EpisodeWatchMap;
+  titleCache: Record<string, MediaItem>;
+}): DiynoskBackupPayload {
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    lists: {
+      watching: [...params.watching],
+      later: [...params.later],
+      favorites: [...params.favorites],
+      history: [...params.history],
+    },
+    continueProgress: params.continueProgress,
+    watchedEpisodes: params.watchedEpisodes,
+    titleCache: params.titleCache,
+  };
+}
+
+export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null {
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+    const listsObj = parsed.lists && typeof parsed.lists === 'object' ? parsed.lists : {};
+    const sanitizeList = (arr: unknown): string[] =>
+      Array.isArray(arr)
+        ? arr
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0 && !DEMO_TITLES.has(x))
+        : [];
+
+    const continueProgress: Record<string, ContinueProgressEntry> = {};
+    if (parsed.continueProgress && typeof parsed.continueProgress === 'object' && !Array.isArray(parsed.continueProgress)) {
+      for (const [k, v] of Object.entries(parsed.continueProgress)) {
+        if (k && v && typeof v === 'object' && !Array.isArray(v)) {
+          continueProgress[k] = v as ContinueProgressEntry;
+        }
+      }
+    }
+
+    const watchedEpisodes: EpisodeWatchMap = {};
+    if (parsed.watchedEpisodes && typeof parsed.watchedEpisodes === 'object' && !Array.isArray(parsed.watchedEpisodes)) {
+      for (const [k, v] of Object.entries(parsed.watchedEpisodes)) {
+        if (k && v && typeof v === 'object' && !Array.isArray(v)) {
+          watchedEpisodes[k] = v as Record<string, number>;
+        }
+      }
+    }
+
+    const titleCache: Record<string, MediaItem> = {};
+    if (parsed.titleCache && typeof parsed.titleCache === 'object' && !Array.isArray(parsed.titleCache)) {
+      for (const [k, v] of Object.entries(parsed.titleCache)) {
+        if (k && v && typeof v === 'object' && !Array.isArray(v) && typeof (v as MediaItem).title === 'string') {
+          titleCache[k] = v as MediaItem;
+        }
+      }
+    }
+
+    const watching = sanitizeList(listsObj.watching);
+    const later = sanitizeList(listsObj.later);
+    const favorites = sanitizeList(listsObj.favorites);
+    const history = sanitizeList(listsObj.history);
+
+    if (
+      !watching.length &&
+      !later.length &&
+      !favorites.length &&
+      !history.length &&
+      !Object.keys(continueProgress).length &&
+      !Object.keys(watchedEpisodes).length &&
+      !Object.keys(titleCache).length
+    ) {
+      return null;
+    }
+
+    return {
+      version: 1,
+      exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : new Date().toISOString(),
+      lists: { watching, later, favorites, history },
+      continueProgress,
+      watchedEpisodes,
+      titleCache,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to legacy textarea copy
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}

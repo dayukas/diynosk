@@ -1,0 +1,2851 @@
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
+import type { User } from 'firebase/auth';
+import {
+  fetchCategoryFeed,
+  fetchExplicitAnime,
+  fetchHomeAnime,
+  fetchHomeTMDB,
+  fetchMediaByRouteId,
+  fetchNewAndAiring,
+  fetchNextCategoryFeedPage,
+  fetchNextExplicitAnimePage,
+  fetchTopRatedTMDB,
+  fetchUpcomingTMDB,
+  getCachedCategoryFeed,
+  getCachedExplicitAnime,
+  getCategoryFeedPageState,
+  getExplicitAnimePageState,
+  isAdultAnimeItem,
+  mergeApiFeedItems,
+  searchCatalog,
+} from './services/catalogApi';
+import {
+  buildBoundedCloudPayload,
+  mergeCloudAndLocalLibrary,
+  observeAuth,
+  saveUserLibraryToCloud,
+  signInWithGoogle,
+  signOutAccount,
+  subscribeUserLibrary,
+  type CloudLibrarySnapshot,
+} from './services/firebase';
+import {
+  buildBackupPayload,
+  episodeWatchEntryKey,
+  episodeWatchIdentity,
+  loadContinueProgress,
+  loadEpisodeWatchState,
+  loadList,
+  loadTitleCache,
+  parseBackupPayload,
+  saveContinueProgress,
+  saveEpisodeWatchState,
+  saveList,
+  saveTitleCache,
+  type EpisodeWatchMap,
+} from './services/storage';
+import type {
+  ContinueProgressEntry,
+  CurrentPlayerTitle,
+  DetailCastMember,
+  ExplicitMode,
+  LibraryTab,
+  MediaItem,
+  MediaKind,
+  PlayerSourceId,
+  SortMode,
+} from './types/media';
+import { TopBar } from './components/TopBar';
+import { HeroShowcase } from './components/HeroShowcase';
+import { ContinueCard, MediaCard } from './components/MediaCard';
+import { FilterBar } from './components/FilterBar';
+import { MobileBottomNav } from './components/MobileBottomNav';
+import { OfflineIndicator } from './components/PWAInstallButton';
+import { useSpatialNavigation } from './hooks/useSpatialNavigation';
+import type { AdvancedSearchValues } from './components/AdvancedSearchModal';
+import type { LegalPageKind } from './components/LegalView';
+
+const AdvancedSearchModal = lazy(() =>
+  import('./components/AdvancedSearchModal').then((m) => ({ default: m.AdvancedSearchModal }))
+);
+const DetailView = lazy(() =>
+  import('./components/DetailView').then((m) => ({ default: m.DetailView }))
+);
+const WatchView = lazy(() =>
+  import('./components/WatchView').then((m) => ({ default: m.WatchView }))
+);
+const LibraryView = lazy(() =>
+  import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
+);
+const TrailerModal = lazy(() =>
+  import('./components/TrailerModal').then((m) => ({ default: m.TrailerModal }))
+);
+const CastModal = lazy(() =>
+  import('./components/CastModal').then((m) => ({ default: m.CastModal }))
+);
+const TVModeOverlay = lazy(() =>
+  import('./components/TVModeOverlay').then((m) => ({ default: m.TVModeOverlay }))
+);
+const LegalView = lazy(() =>
+  import('./components/LegalView').then((m) => ({ default: m.LegalView }))
+);
+const NotFoundView = lazy(() =>
+  import('./components/NotFoundView').then((m) => ({ default: m.NotFoundView }))
+);
+
+const GENRES = [
+  'Action',
+  'Adventure',
+  'Animation',
+  'Comedy',
+  'Crime',
+  'Drama',
+  'Fantasy',
+  'Horror',
+  'Mystery',
+  'Romance',
+  'Sci-Fi',
+  'Thriller',
+];
+
+function getPageSize(): number {
+  if (typeof window === 'undefined') return 24;
+  if (window.innerWidth >= 1440) return 36;
+  if (window.innerWidth >= 768) return 24;
+  if (window.innerWidth >= 640) return 18;
+  return 12;
+}
+
+function isLikelyTvScreen(): boolean {
+  if (typeof window === 'undefined' || window.innerWidth < 1280) return false;
+  const ua = navigator.userAgent || '';
+  if (
+    /\b(SmartTV|SMART-TV|Tizen|Web0S|webOS|NetCast|BRAVIA|Android TV|AFT[A-Z0-9]+|FireTV|CrKey|Roku|Xbox|PlayStation|GoogleTV|Viera|HbbTV)\b/i.test(
+      ua
+    )
+  ) {
+    return true;
+  }
+  const isTouchTablet =
+    /\b(iPad|Tablet)\b/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+  if (isTouchTablet) return false;
+
+  const hasFineMouse = window.matchMedia('(any-hover: hover) and (any-pointer: fine)').matches;
+  return !hasFineMouse && (navigator.maxTouchPoints ?? 0) === 0;
+}
+
+export default function App() {
+  // Home feed state
+  const [tmdbItems, setTmdbItems] = useState<MediaItem[]>([]);
+  const [animeItems, setAnimeItems] = useState<MediaItem[]>([]);
+  const [topRatedItems, setTopRatedItems] = useState<MediaItem[]>([]);
+  const [newAndAiringItems, setNewAndAiringItems] = useState<MediaItem[]>([]);
+  const [upcomingItems, setUpcomingItems] = useState<MediaItem[]>([]);
+  const [curatedMood, setCuratedMood] = useState<'top-rated' | 'action-scifi' | 'mystery-thriller'>('top-rated');
+  const [categoryItems, setCategoryItems] = useState<MediaItem[]>([]);
+  const [homeLoading, setHomeLoading] = useState(true);
+  const [homeStatus, setHomeStatus] = useState('Loading live titles from TMDB and AniList…');
+  const [homeStatusError, setHomeStatusError] = useState(false);
+
+  // Navigation & view state
+  const [viewMode, setViewMode] = useState<'home' | 'library' | 'detail' | 'player' | 'legal' | 'not-found'>('home');
+  const [legalPage, setLegalPage] = useState<LegalPageKind>('privacy');
+  const [notFoundPath, setNotFoundPath] = useState('');
+  const [activeLibraryTab, setActiveLibraryTab] = useState<LibraryTab>('watching');
+
+  // Browse / filter state
+  const [browseType, setBrowseType] = useState<'All' | MediaKind>('All');
+  const [homeTrendingBrowse, setHomeTrendingBrowse] = useState(false);
+  const [homeGenre, setHomeGenre] = useState('All');
+  const [homeExplicit, setHomeExplicit] = useState<ExplicitMode>('All');
+  const [homeYear, setHomeYear] = useState('All');
+  const [homeRating, setHomeRating] = useState('0');
+  const [homeSort, setHomeSort] = useState<SortMode>('trending');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(getPageSize);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [pageError, setPageError] = useState(false);
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchPageActive, setSearchPageActive] = useState(false);
+  const [searchType, setSearchType] = useState<'All' | MediaKind>('All');
+  const [searchGenre, setSearchGenre] = useState('All');
+  const [searchYear, setSearchYear] = useState('All');
+  const [searchRating, setSearchRating] = useState('0');
+  const [searchSort, setSearchSort] = useState<SortMode>('relevance');
+  const [searchItems, setSearchItems] = useState<MediaItem[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchStatusMsg, setSearchStatusMsg] = useState('');
+  const [searchHasWarning, setSearchHasWarning] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const pendingSearchYearRef = useRef('');
+
+  // Collections & progress
+  const [watchingSet, setWatchingSet] = useState<Set<string>>(() => loadList('watching'));
+  const [laterSet, setLaterSet] = useState<Set<string>>(() => loadList('later'));
+  const [favoritesSet, setFavoritesSet] = useState<Set<string>>(() => loadList('favorites'));
+  const [historySet, setHistorySet] = useState<Set<string>>(() => loadList('history'));
+  const [titleCache, setTitleCache] = useState<Record<string, MediaItem>>(() => loadTitleCache());
+  const [continueProgress, setContinueProgress] = useState<Record<string, ContinueProgressEntry>>(() =>
+    loadContinueProgress()
+  );
+  const [watchedMap, setWatchedMap] = useState<EpisodeWatchMap>(() => loadEpisodeWatchState());
+  const [confirmClearContinue, setConfirmClearContinue] = useState(false);
+
+  // Active detail & player state
+  const [detailStack, setDetailStack] = useState<MediaItem[]>([]);
+  const [returnModeAfterDetail, setReturnModeAfterDetail] = useState<'home' | 'library'>('home');
+  const [returnModeAfterPlayer, setReturnModeAfterPlayer] = useState<'home' | 'library' | 'detail'>('home');
+  const [currentPlayerTitle, setCurrentPlayerTitle] = useState<CurrentPlayerTitle | null>(null);
+  const [trailerItem, setTrailerItem] = useState<MediaItem | null>(null);
+  const [selectedCast, setSelectedCast] = useState<DetailCastMember | null>(null);
+  const [routeHydrating, setRouteHydrating] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return /^\/(?:title|watch)\//.test(window.location.pathname);
+  });
+  const lastProgressSaveRef = useRef(0);
+  const top10ScrollRef = useRef<HTMLDivElement | null>(null);
+  const continueSectionRef = useRef<HTMLElement | null>(null);
+  const trendingSectionRef = useRef<HTMLElement | null>(null);
+  const [focusSearchNonce, setFocusSearchNonce] = useState(0);
+  const [tvOverlayOpen, setTvOverlayOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const path = window.location.pathname.replace(/\/+$/, '') || '/';
+    return path === '/' && isLikelyTvScreen();
+  });
+  const prevLargeScreenRef = useRef<boolean>(isLikelyTvScreen());
+
+  // Firebase Cloud Account Sync state
+  const [user, setUser] = useState<User | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const cloudExistsRef = useRef(false);
+  const cloudHydratedRef = useRef(false);
+  const lastSyncedSigRef = useRef('');
+  const popstateActiveRef = useRef(false);
+  const initialRouteParsedRef = useRef(false);
+
+  // Toast
+  const [toastMsg, setToastMsg] = useState('');
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(''), 2400);
+  }, []);
+
+  const rememberTitles = useCallback((items: MediaItem[]) => {
+    if (!items?.length) return;
+    setTitleCache((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const item of items) {
+        if (!item?.title) continue;
+        next[item.title] = item;
+        changed = true;
+      }
+      if (changed) saveTitleCache(next);
+      return changed ? next : prev;
+    });
+  }, []);
+
+  // Load initial Home feeds
+  const loadHome = useCallback(async () => {
+    setHomeLoading(true);
+    setHomeStatusError(false);
+    setHomeStatus('Loading live films, series, and anime…');
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const [tmdbRes, animeRes, topRatedRes, airingRes, upcomingRes] = await Promise.allSettled([
+        fetchHomeTMDB(controller.signal),
+        fetchHomeAnime(controller.signal),
+        fetchTopRatedTMDB(controller.signal),
+        fetchNewAndAiring(controller.signal),
+        fetchUpcomingTMDB(controller.signal),
+      ]);
+      const tmdb = tmdbRes.status === 'fulfilled' ? tmdbRes.value : [];
+      const anime = animeRes.status === 'fulfilled' ? animeRes.value : [];
+      const topRated = topRatedRes.status === 'fulfilled' ? topRatedRes.value : [];
+      const airing = airingRes.status === 'fulfilled' ? airingRes.value : [];
+      const upcoming = upcomingRes.status === 'fulfilled' ? upcomingRes.value : [];
+
+      setTmdbItems(tmdb);
+      setAnimeItems(anime);
+      setTopRatedItems(topRated);
+      setNewAndAiringItems(airing);
+      setUpcomingItems(upcoming);
+      rememberTitles([...tmdb, ...anime, ...topRated, ...airing, ...upcoming]);
+
+      if (tmdbRes.status === 'rejected' && animeRes.status === 'rejected') {
+        setHomeStatus('Could not load live titles. Check your connection, then retry.');
+        setHomeStatusError(true);
+      } else if (tmdbRes.status === 'rejected') {
+        setHomeStatus(`TMDB is unavailable; showing ${anime.length} live anime titles.`);
+        setHomeStatusError(true);
+      } else if (animeRes.status === 'rejected') {
+        setHomeStatus(`Showing ${tmdb.length} live TMDB titles. AniList is temporarily unavailable.`);
+        setHomeStatusError(true);
+      } else {
+        setHomeStatus(`Live catalogue · ${tmdb.length} films and series · ${anime.length} anime titles`);
+      }
+    } catch {
+      setHomeStatus('Could not load live titles. Check your connection, then retry.');
+      setHomeStatusError(true);
+    } finally {
+      window.clearTimeout(timeout);
+      setHomeLoading(false);
+    }
+  }, [rememberTitles]);
+
+  useEffect(() => {
+    void loadHome();
+  }, [loadHome]);
+
+  // Responsive page size
+  useEffect(() => {
+    const onResize = () => {
+      const next = getPageSize();
+      setPageSize((prev) => {
+        if (prev !== next) setCurrentPage(1);
+        return next;
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Fetch category feed when browseType or browse filter state changes
+  const isBrowseActive =
+    browseType !== 'All' ||
+    homeTrendingBrowse ||
+    homeGenre !== 'All' ||
+    homeExplicit !== 'All' ||
+    homeYear !== 'All' ||
+    Number(homeRating) > 0 ||
+    homeSort !== 'trending';
+
+  useEffect(() => {
+    if (!isBrowseActive) {
+      setCategoryItems([]);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const loadCat = async () => {
+      try {
+        const base = getCachedCategoryFeed(browseType) || (await fetchCategoryFeed(browseType, controller.signal));
+        if (cancelled) return;
+        let combined = base;
+        if (browseType === 'Anime' && ['Explicit', 'Ecchi', 'Hentai', 'Adult'].includes(homeExplicit)) {
+          const explicit = getCachedExplicitAnime() || (await fetchExplicitAnime(controller.signal));
+          if (cancelled) return;
+          combined = [...base, ...explicit];
+        }
+        rememberTitles(combined);
+        setCategoryItems(combined);
+      } catch {
+        // Keep base items if category fetch fails
+      }
+    };
+
+    void loadCat();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isBrowseActive, browseType, homeExplicit, rememberTitles]);
+
+  // Live Debounced Search
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!query) {
+      setSearchItems([]);
+      setSearchLoading(false);
+      setSearchStatusMsg('');
+      setSearchHasWarning(false);
+      setSearchPageActive(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setSearchLoading(true);
+    setSearchHasWarning(false);
+    setSearchStatusMsg(
+      searchType === 'Anime'
+        ? 'Searching AniList…'
+        : searchType === 'Film' || searchType === 'Series'
+          ? 'Searching TMDB…'
+          : 'Searching TMDB and AniList…'
+    );
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const { items, warnings, providerSummary } = await searchCatalog(query, searchType, controller.signal);
+        if (controller.signal.aborted) return;
+        rememberTitles(items);
+        setSearchItems(items);
+        setSearchHasWarning(Boolean(warnings));
+        setSearchStatusMsg(warnings || `${items.length} result${items.length === 1 ? '' : 's'} · ${providerSummary}`);
+        if (pendingSearchYearRef.current) {
+          setSearchYear(pendingSearchYearRef.current);
+          pendingSearchYearRef.current = '';
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setSearchHasWarning(true);
+          setSearchStatusMsg('Search failed. Check your connection and try again.');
+        }
+      } finally {
+        if (!controller.signal.aborted) setSearchLoading(false);
+      }
+    }, 350);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery, searchType, rememberTitles]);
+
+  // Featured carousel queue (mix of Trending, Top Rated, Airing Now, and Coming Soon)
+  const featuredItems = useMemo(() => {
+    const films = tmdbItems
+      .filter((i) => i.kind === 'Film')
+      .slice(0, 6)
+      .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
+    const series = tmdbItems
+      .filter((i) => i.kind === 'Series')
+      .slice(0, 6)
+      .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
+    const anime = animeItems
+      .filter((i) => !isAdultAnimeItem(i))
+      .slice(0, 6)
+      .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
+    const topRatedPicks = topRatedItems
+      .slice(0, 4)
+      .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Top Rated' }));
+    const airingPicks = newAndAiringItems
+      .slice(0, 4)
+      .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Airing Now' }));
+    const upcomingPicks = upcomingItems
+      .slice(0, 3)
+      .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Coming Soon' }));
+
+    const groups = [films, topRatedPicks, series, airingPicks, anime, upcomingPicks];
+    const maxLen = Math.max(...groups.map((g) => g.length), 0);
+    const out: MediaItem[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < maxLen; i++) {
+      for (const g of groups) {
+        const item = g[i];
+        if (!item || !(item.backdrop || item.poster)) continue;
+        const key = `${item.kind}:${item.title.toLowerCase().trim()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+    }
+    return out.slice(0, 24);
+  }, [tmdbItems, animeItems, topRatedItems, newAndAiringItems, upcomingItems]);
+
+  // Combined catalogue for browsing & filtering
+  const allBrowsePool = useMemo(() => {
+    return mergeApiFeedItems(
+      [...tmdbItems, ...animeItems, ...topRatedItems, ...newAndAiringItems, ...upcomingItems],
+      categoryItems
+    );
+  }, [tmdbItems, animeItems, topRatedItems, newAndAiringItems, upcomingItems, categoryItems]);
+
+  const topTenItems = useMemo(() => {
+    return mergeApiFeedItems(topRatedItems, tmdbItems.slice(0, 6)).slice(0, 10);
+  }, [topRatedItems, tmdbItems]);
+
+  const curatedMoodItems = useMemo(() => {
+    const safePool = mergeApiFeedItems(
+      [...tmdbItems, ...topRatedItems, ...newAndAiringItems],
+      animeItems.filter((i) => !isAdultAnimeItem(i))
+    );
+    if (curatedMood === 'action-scifi') {
+      return safePool
+        .filter((i) =>
+          (i.genres || []).some((g) =>
+            ['action', 'sci-fi', 'science fiction', 'adventure'].includes(g.toLowerCase())
+          )
+        )
+        .slice(0, 6);
+    }
+    if (curatedMood === 'mystery-thriller') {
+      return safePool
+        .filter((i) =>
+          (i.genres || []).some((g) => ['mystery', 'thriller', 'crime'].includes(g.toLowerCase()))
+        )
+        .slice(0, 6);
+    }
+    return [...safePool]
+      .filter((i) => Number(i.rating || 0) >= 7.5)
+      .sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0))
+      .slice(0, 6);
+  }, [curatedMood, tmdbItems, topRatedItems, newAndAiringItems, animeItems]);
+
+  const browseYears = useMemo(() => {
+    return [...new Set(allBrowsePool.map((i) => String(i.year || '')).filter((y) => /^\d{4}$/.test(y)))].sort(
+      (a, b) => Number(b) - Number(a)
+    );
+  }, [allBrowsePool]);
+
+  const searchYears = useMemo(() => {
+    return [...new Set(searchItems.map((i) => String(i.year || '')).filter((y) => /^\d{4}$/.test(y)))].sort(
+      (a, b) => Number(b) - Number(a)
+    );
+  }, [searchItems]);
+
+  const isFilteringHome =
+    homeTrendingBrowse ||
+    browseType !== 'All' ||
+    homeGenre !== 'All' ||
+    homeExplicit !== 'All' ||
+    homeYear !== 'All' ||
+    Number(homeRating) > 0 ||
+    homeSort !== 'trending';
+
+  const filteredBrowseItems = useMemo(() => {
+    if (!isFilteringHome) return [];
+    const animeOnly = browseType === 'Anime';
+
+    const list = allBrowsePool.filter((item) => {
+      const tags = (item.genres || []).map((g) => g.toLowerCase());
+      const typeMatch = browseType === 'All' || item.kind === browseType;
+      const genreMatch = homeGenre === 'All' || tags.includes(homeGenre.toLowerCase());
+      const yearMatch = homeYear === 'All' || String(item.year) === homeYear;
+      const ratingMatch = Number(homeRating) === 0 || Number(item.rating || 0) >= Number(homeRating);
+
+      const isAdult = Boolean(item.isAdult);
+      const hasEcchi = tags.includes('ecchi');
+      const hasHentai = tags.includes('hentai');
+      const explicitMatch =
+        item.kind !== 'Anime' ||
+        (animeOnly && homeExplicit !== 'All'
+          ? (homeExplicit === 'Explicit' && (isAdult || hasEcchi || hasHentai)) ||
+            (homeExplicit === 'Ecchi' && hasEcchi) ||
+            (homeExplicit === 'Hentai' && hasHentai) ||
+            (homeExplicit === 'Adult' && isAdult)
+          : !isAdult && !hasHentai);
+
+      return typeMatch && genreMatch && yearMatch && ratingMatch && explicitMatch;
+    });
+
+    const sorted = [...list];
+    if (homeSort === 'rating') {
+      sorted.sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0));
+    } else if (homeSort === 'newest') {
+      sorted.sort((a, b) => Number(b.year || 0) - Number(a.year || 0));
+    } else if (homeSort === 'az') {
+      sorted.sort((a, b) => a.title.localeCompare(b.title));
+    }
+    return sorted;
+  }, [isFilteringHome, allBrowsePool, browseType, homeGenre, homeYear, homeRating, homeExplicit, homeSort]);
+
+  // Reset page when filters change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [homeTrendingBrowse, browseType, homeGenre, homeExplicit, homeYear, homeRating, homeSort]);
+
+  const filteredSearchItems = useMemo(() => {
+    const minRating = Number(searchRating) || 0;
+    const list = searchItems.filter((item) => {
+      const genres = (item.genres || []).map((x) => x.toLowerCase());
+      return (
+        !isAdultAnimeItem(item) &&
+        (searchGenre === 'All' || genres.includes(searchGenre.toLowerCase())) &&
+        (searchYear === 'All' || String(item.year) === searchYear) &&
+        (!minRating || Number(item.rating || 0) >= minRating)
+      );
+    });
+    if (searchSort === 'rating') {
+      list.sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0));
+    } else if (searchSort === 'newest') {
+      list.sort((a, b) => Number(b.year || 0) - Number(a.year || 0));
+    } else if (searchSort === 'az') {
+      list.sort((a, b) => a.title.localeCompare(b.title));
+    }
+    return list;
+  }, [searchItems, searchGenre, searchYear, searchRating, searchSort]);
+
+  // Continue watching entries
+  const continueEntries = useMemo(() => {
+    return [...watchingSet]
+      .map((title) => {
+        const progress = continueProgress[title];
+        const base = titleCache[title];
+        const kind = progress?.kind || base?.kind || 'Film';
+        const id = String(progress?.id || progress?.apiId || progress?.anilistId || base?.id || base?.anilistId || '');
+        return {
+          title,
+          kind,
+          source: progress?.source || base?.source || '',
+          id,
+          apiId: String(progress?.apiId || base?.apiId || ''),
+          anilistId: String(progress?.anilistId || base?.anilistId || ''),
+          malId: String(progress?.malId || base?.malId || ''),
+          format: progress?.format || base?.format || '',
+          year: progress?.year || base?.year || '',
+          rating: progress?.rating || base?.rating || '',
+          overview: progress?.overview || base?.overview || '',
+          poster: progress?.poster || base?.poster || '',
+          backdrop: progress?.backdrop || base?.backdrop || '',
+          episodes: Number(progress?.episodes) || Number(base?.episodes) || 0,
+          genres: progress?.genres || base?.genres || [],
+          season: Number(progress?.season) || 1,
+          episode: Number(progress?.episode) || 1,
+          provider: (progress?.provider || '') as PlayerSourceId | '',
+          watchedSeconds: Number(progress?.watchedSeconds) || 0,
+          durationSeconds: Number(progress?.durationSeconds) || 0,
+          updatedAt: Number(progress?.updatedAt) || 0,
+        } satisfies ContinueProgressEntry;
+      })
+      .filter((e) => e.title)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [watchingSet, continueProgress, titleCache]);
+
+  // Library Lookup Map
+  const libraryLookup = useMemo(() => {
+    const map = new Map<string, MediaItem>();
+    for (const item of allBrowsePool) {
+      if (!map.has(item.title)) map.set(item.title, item);
+    }
+    for (const item of searchItems) {
+      if (!map.has(item.title)) map.set(item.title, item);
+    }
+    for (const [title, item] of Object.entries(titleCache)) {
+      if (!map.has(title)) map.set(title, item);
+    }
+    return map;
+  }, [allBrowsePool, searchItems, titleCache]);
+
+  // Collection toggles
+  const toggleCollection = useCallback(
+    (listName: 'favorites' | 'later', item: MediaItem) => {
+      rememberTitles([item]);
+      const setter = listName === 'favorites' ? setFavoritesSet : setLaterSet;
+      setter((prev) => {
+        const next = new Set(prev);
+        const existed = next.has(item.title);
+        if (existed) next.delete(item.title);
+        else next.add(item.title);
+        saveList(listName, next);
+        showToast(
+          (existed ? 'Removed from ' : 'Added to ') + (listName === 'favorites' ? 'Favorites' : 'Watch later')
+        );
+        return next;
+      });
+    },
+    [rememberTitles, showToast]
+  );
+
+  const removeFromLibraryTab = useCallback(
+    (tab: LibraryTab, titlesToRemove: string[]) => {
+      if (!titlesToRemove.length) return;
+      const setter =
+        tab === 'watching'
+          ? setWatchingSet
+          : tab === 'later'
+            ? setLaterSet
+            : tab === 'favorites'
+              ? setFavoritesSet
+              : setHistorySet;
+      setter((prev) => {
+        const next = new Set(prev);
+        for (const t of titlesToRemove) next.delete(t);
+        saveList(tab, next);
+        return next;
+      });
+      if (tab === 'watching') {
+        setContinueProgress((prev) => {
+          const next = { ...prev };
+          for (const t of titlesToRemove) delete next[t];
+          saveContinueProgress(next);
+          return next;
+        });
+      }
+      const tabLabel =
+        tab === 'watching'
+          ? 'Watching now'
+          : tab === 'later'
+            ? 'Watch later'
+            : tab === 'favorites'
+              ? 'Favorites'
+              : 'Recently viewed';
+      showToast(
+        titlesToRemove.length === 1
+          ? `Removed from ${tabLabel}`
+          : `Removed ${titlesToRemove.length} titles from ${tabLabel}`
+      );
+    },
+    [showToast]
+  );
+
+  const clearLibraryTab = useCallback(
+    (tab: LibraryTab) => {
+      const setter =
+        tab === 'watching'
+          ? setWatchingSet
+          : tab === 'later'
+            ? setLaterSet
+            : tab === 'favorites'
+              ? setFavoritesSet
+              : setHistorySet;
+      setter(() => {
+        const empty = new Set<string>();
+        saveList(tab, empty);
+        return empty;
+      });
+      if (tab === 'watching') {
+        setContinueProgress(() => {
+          saveContinueProgress({});
+          return {};
+        });
+      }
+      const tabLabel =
+        tab === 'watching'
+          ? 'Watching now'
+          : tab === 'later'
+            ? 'Watch later'
+            : tab === 'favorites'
+              ? 'Favorites'
+              : 'Recently viewed';
+      showToast(`${tabLabel} cleared`);
+    },
+    [showToast]
+  );
+
+  const toggleEpisodeWatched = useCallback(
+    (item: { kind?: string; source?: string; anilistId?: string | number; apiId?: string | number; id?: string | number; title?: string }, season: number, episode: number) => {
+      if (!item || !['Anime', 'Series'].includes(String(item.kind))) return;
+      const identity = episodeWatchIdentity(item);
+      const key = episodeWatchEntryKey(season, episode);
+      setWatchedMap((prev) => {
+        const next = { ...prev };
+        const entry = { ...(next[identity] || {}) };
+        const wasWatched = Boolean(entry[key]);
+        if (wasWatched) {
+          delete entry[key];
+          if (Object.keys(entry).length === 0) delete next[identity];
+          else next[identity] = entry;
+        } else {
+          entry[key] = Date.now();
+          next[identity] = entry;
+        }
+        saveEpisodeWatchState(next);
+        showToast(wasWatched ? 'Watched mark removed' : 'Episode marked watched');
+        return next;
+      });
+    },
+    [showToast]
+  );
+
+  const markEpisodeComplete = useCallback(
+    (item: CurrentPlayerTitle) => {
+      if (!['Anime', 'Series'].includes(item.kind) || (item.kind === 'Anime' && item.format === 'MOVIE')) return;
+      const identity = episodeWatchIdentity(item);
+      const key = episodeWatchEntryKey(item.season, item.episode);
+      setWatchedMap((prev) => {
+        if (prev[identity]?.[key]) return prev;
+        const next = {
+          ...prev,
+          [identity]: { ...(prev[identity] || {}), [key]: Date.now() },
+        };
+        saveEpisodeWatchState(next);
+        showToast('Episode marked watched');
+        return next;
+      });
+    },
+    [showToast]
+  );
+
+  const persistPlayerProgress = useCallback(
+    (titleObj: CurrentPlayerTitle) => {
+      if (!titleObj.title) return;
+      const providerId = titleObj.kind === 'Anime' ? titleObj.anilistId : titleObj.apiId;
+      const entry: ContinueProgressEntry = {
+        title: titleObj.title,
+        kind: titleObj.kind,
+        source: titleObj.source,
+        id: providerId || '',
+        apiId: titleObj.apiId,
+        anilistId: titleObj.anilistId,
+        malId: titleObj.malId,
+        format: titleObj.format,
+        year: titleObj.year,
+        rating: titleObj.rating,
+        overview: titleObj.overview,
+        poster: titleObj.poster,
+        backdrop: titleObj.backdrop,
+        episodes: titleObj.episodes,
+        genres: titleObj.genres,
+        season: titleObj.season,
+        episode: titleObj.episode,
+        provider: titleObj.sourceProvider,
+        watchedSeconds: Math.max(0, Math.floor(titleObj.watchedSeconds || 0)),
+        durationSeconds: Math.max(0, Math.floor(titleObj.durationSeconds || 0)),
+        updatedAt: Date.now(),
+      };
+
+      setContinueProgress((prev) => {
+        const next = { ...prev, [titleObj.title]: entry };
+        saveContinueProgress(next);
+        return next;
+      });
+
+      setWatchingSet((prev) => {
+        if (prev.has(titleObj.title)) return prev;
+        const next = new Set(prev);
+        next.add(titleObj.title);
+        saveList('watching', next);
+        return next;
+      });
+    },
+    []
+  );
+
+  // Cloud Account Auth & Live Firestore Sync
+  const latestLocalSnapshotRef = useRef<CloudLibrarySnapshot>({
+    watching: [],
+    later: [],
+    favorites: [],
+    history: [],
+    continueProgress: {},
+    watchedEpisodes: {},
+    titleCache: {},
+  });
+  latestLocalSnapshotRef.current = {
+    watching: [...watchingSet],
+    later: [...laterSet],
+    favorites: [...favoritesSet],
+    history: [...historySet],
+    continueProgress,
+    watchedEpisodes: watchedMap,
+    titleCache,
+  };
+
+  useEffect(() => {
+    return observeAuth((nextUser) => {
+      setUser(nextUser);
+      if (!nextUser) {
+        cloudHydratedRef.current = false;
+        cloudExistsRef.current = false;
+        lastSyncedSigRef.current = '';
+        setCloudSyncing(false);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    setCloudSyncing(true);
+    const unsub = subscribeUserLibrary(
+      user.uid,
+      (remote) => {
+        if (!cloudHydratedRef.current) {
+          cloudHydratedRef.current = true;
+          cloudExistsRef.current = Boolean(remote);
+          const merged = mergeCloudAndLocalLibrary(
+            latestLocalSnapshotRef.current,
+            remote || {
+              watching: [],
+              later: [],
+              favorites: [],
+              history: [],
+              continueProgress: {},
+              watchedEpisodes: {},
+              titleCache: {},
+            }
+          );
+          const boundedMerged = buildBoundedCloudPayload(merged);
+          const mergedSig = JSON.stringify(boundedMerged);
+          const remoteSig = remote ? JSON.stringify(buildBoundedCloudPayload(remote)) : '';
+
+          lastSyncedSigRef.current = mergedSig;
+
+          const wSet = new Set(boundedMerged.watching);
+          const lSet = new Set(boundedMerged.later);
+          const fSet = new Set(boundedMerged.favorites);
+          const hSet = new Set(boundedMerged.history);
+          saveList('watching', wSet);
+          saveList('later', lSet);
+          saveList('favorites', fSet);
+          saveList('history', hSet);
+          saveContinueProgress(boundedMerged.continueProgress);
+          saveEpisodeWatchState(boundedMerged.watchedEpisodes);
+          saveTitleCache(boundedMerged.titleCache);
+
+          setWatchingSet(wSet);
+          setLaterSet(lSet);
+          setFavoritesSet(fSet);
+          setHistorySet(hSet);
+          setContinueProgress(boundedMerged.continueProgress);
+          setWatchedMap(boundedMerged.watchedEpisodes);
+          setTitleCache(boundedMerged.titleCache);
+
+          if (!remote || mergedSig !== remoteSig) {
+            void saveUserLibraryToCloud(user.uid, boundedMerged, Boolean(remote))
+              .then(() => {
+                cloudExistsRef.current = true;
+              })
+              .catch(() => {
+                showToast('Cloud sync failed. Changes saved locally.');
+              })
+              .finally(() => setCloudSyncing(false));
+          } else {
+            setCloudSyncing(false);
+          }
+          return;
+        }
+
+        if (!remote) {
+          setCloudSyncing(false);
+          return;
+        }
+
+        const boundedRemote = buildBoundedCloudPayload(remote);
+        const remoteSig = JSON.stringify(boundedRemote);
+        if (remoteSig === lastSyncedSigRef.current) {
+          setCloudSyncing(false);
+          return;
+        }
+
+        lastSyncedSigRef.current = remoteSig;
+        const wSet = new Set(boundedRemote.watching);
+        const lSet = new Set(boundedRemote.later);
+        const fSet = new Set(boundedRemote.favorites);
+        const hSet = new Set(boundedRemote.history);
+        saveList('watching', wSet);
+        saveList('later', lSet);
+        saveList('favorites', fSet);
+        saveList('history', hSet);
+        saveContinueProgress(boundedRemote.continueProgress);
+        saveEpisodeWatchState(boundedRemote.watchedEpisodes);
+        setTitleCache((prev) => {
+          const combined = { ...prev, ...boundedRemote.titleCache };
+          saveTitleCache(combined);
+          return combined;
+        });
+
+        setWatchingSet(wSet);
+        setLaterSet(lSet);
+        setFavoritesSet(fSet);
+        setHistorySet(hSet);
+        setContinueProgress(boundedRemote.continueProgress);
+        setWatchedMap(boundedRemote.watchedEpisodes);
+        setCloudSyncing(false);
+      },
+      () => {
+        setCloudSyncing(false);
+        showToast('Could not read cloud library. Using local storage.');
+      }
+    );
+    return () => unsub();
+  }, [user, showToast]);
+
+  useEffect(() => {
+    if (!user || !cloudHydratedRef.current) return;
+    const bounded = buildBoundedCloudPayload({
+      watching: [...watchingSet],
+      later: [...laterSet],
+      favorites: [...favoritesSet],
+      history: [...historySet],
+      continueProgress,
+      watchedEpisodes: watchedMap,
+      titleCache,
+    });
+    const sig = JSON.stringify(bounded);
+    if (sig === lastSyncedSigRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      setCloudSyncing(true);
+      lastSyncedSigRef.current = sig;
+      void saveUserLibraryToCloud(user.uid, bounded, cloudExistsRef.current)
+        .then(() => {
+          cloudExistsRef.current = true;
+        })
+        .catch(() => {
+          lastSyncedSigRef.current = '';
+          showToast('Cloud sync failed. Changes saved locally.');
+        })
+        .finally(() => {
+          setCloudSyncing(false);
+        });
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [user, watchingSet, laterSet, favoritesSet, historySet, continueProgress, watchedMap, titleCache, showToast]);
+
+  const handleSignIn = useCallback(async () => {
+    setAuthBusy(true);
+    try {
+      await signInWithGoogle();
+      showToast('Signed in · Syncing library across devices');
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        // User dismissed popup
+      } else {
+        showToast('Google sign-in failed. Please try again.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [showToast]);
+
+  const handleSignOut = useCallback(async () => {
+    setAuthBusy(true);
+    try {
+      await signOutAccount();
+      showToast('Signed out of cloud sync');
+    } catch {
+      showToast('Could not sign out right now.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [showToast]);
+
+  // Open Detail View
+  const openDetails = useCallback(
+    (item: MediaItem, replaceStack = false) => {
+      rememberTitles([item]);
+      setHistorySet((prev) => {
+        const next = new Set(prev);
+        next.delete(item.title);
+        next.add(item.title);
+        saveList('history', next);
+        return next;
+      });
+      if (replaceStack || viewMode !== 'detail') {
+        if (!replaceStack) {
+          setReturnModeAfterDetail(viewMode === 'library' ? 'library' : 'home');
+        }
+        setDetailStack([item]);
+      } else {
+        setDetailStack((prev) => {
+          const top = prev[prev.length - 1];
+          if (top && top.kind === item.kind && String(top.id) === String(item.id)) {
+            return prev;
+          }
+          return [...prev, item];
+        });
+      }
+      setViewMode('detail');
+      window.scrollTo(0, 0);
+    },
+    [rememberTitles, viewMode]
+  );
+
+  const closeDetails = useCallback(() => {
+    setDetailStack((prev) => {
+      if (prev.length > 1) {
+        return prev.slice(0, -1);
+      }
+      setViewMode(returnModeAfterDetail);
+      return [];
+    });
+    window.scrollTo(0, 0);
+  }, [returnModeAfterDetail]);
+
+  // Open Player View
+  const openPlayer = useCallback(
+    (
+      item: MediaItem | ContinueProgressEntry,
+      seasonOverride?: number,
+      episodeOverride?: number
+    ) => {
+      const saved = continueProgress[item.title];
+      const season = seasonOverride ?? saved?.season ?? 1;
+      const episode = episodeOverride ?? saved?.episode ?? 1;
+      const samePos =
+        saved &&
+        Number(saved.season) === Number(season) &&
+        Number(saved.episode) === Number(episode);
+      const watched = samePos ? Number(saved?.watchedSeconds || 0) : 0;
+      const duration = samePos ? Number(saved?.durationSeconds || 0) : 0;
+
+      const playerObj: CurrentPlayerTitle = {
+        title: item.title,
+        kind: item.kind,
+        source: item.source || '',
+        sourceProvider: (saved?.provider || (item.kind === 'Anime' ? 'vidrift' : 'vidrift')) as PlayerSourceId,
+        watchedSeconds: watched,
+        durationSeconds: duration,
+        resumePending: watched > 0,
+        apiId: String((item as MediaItem).apiId || item.id || ''),
+        anilistId: String(
+          item.anilistId || (item.source === 'AniList' ? item.id : '') || ''
+        ),
+        malId: String(item.malId || (item.source === 'Jikan' ? item.id : '') || ''),
+        format: item.format || '',
+        season: Math.max(1, Number(season) || 1),
+        episode: Math.max(1, Number(episode) || 1),
+        year: item.year || '',
+        rating: item.rating || '',
+        overview: item.overview || '',
+        poster: item.poster || '',
+        backdrop: item.backdrop || '',
+        episodes: Number(item.episodes) || 0,
+        genres: item.genres || [],
+      };
+
+      setHistorySet((prev) => {
+        const next = new Set(prev);
+        next.delete(item.title);
+        next.add(item.title);
+        saveList('history', next);
+        return next;
+      });
+
+      setReturnModeAfterPlayer(viewMode === 'detail' ? 'detail' : viewMode === 'library' ? 'library' : 'home');
+      setCurrentPlayerTitle(playerObj);
+      persistPlayerProgress(playerObj);
+      setViewMode('player');
+      window.scrollTo(0, 0);
+    },
+    [continueProgress, persistPlayerProgress, viewMode]
+  );
+
+  const handlePlayerProgressTick = useCallback(
+    (pos: { season?: number; episode?: number; currentTime?: number; duration?: number }, force = false) => {
+      setCurrentPlayerTitle((prev) => {
+        if (!prev) return prev;
+        const repSeason = Number(pos.season);
+        const repEp = Number(pos.episode);
+        const nextSeason =
+          prev.kind === 'Series' && Number.isFinite(repSeason) && repSeason > 0 ? repSeason : prev.season;
+        const nextEp = Number.isFinite(repEp) && repEp > 0 ? repEp : prev.episode;
+        const changed = nextSeason !== prev.season || nextEp !== prev.episode;
+
+        let nextWatched = changed ? 0 : prev.watchedSeconds;
+        let nextDuration = changed ? 0 : prev.durationSeconds;
+        let nextResumePending = changed ? false : prev.resumePending;
+
+        const watched = Number(pos.currentTime);
+        if (Number.isFinite(watched) && watched >= 0 && (!nextResumePending || watched >= nextWatched - 3)) {
+          nextWatched = watched;
+          nextResumePending = false;
+        }
+        const duration = Number(pos.duration);
+        if (Number.isFinite(duration) && duration > 0) nextDuration = duration;
+
+        const updated: CurrentPlayerTitle = {
+          ...prev,
+          season: nextSeason,
+          episode: nextEp,
+          watchedSeconds: nextWatched,
+          durationSeconds: nextDuration,
+          resumePending: nextResumePending,
+        };
+
+        if (nextDuration > 0 && nextWatched / nextDuration >= 0.9) {
+          markEpisodeComplete(updated);
+        }
+
+        const now = Date.now();
+        if (force || now - lastProgressSaveRef.current >= 4000) {
+          lastProgressSaveRef.current = now;
+          persistPlayerProgress(updated);
+        }
+        return updated;
+      });
+    },
+    [markEpisodeComplete, persistPlayerProgress]
+  );
+
+  // Library Export & Import Backup
+  const handleExportBackup = useCallback(() => {
+    const payload = buildBackupPayload({
+      watching: watchingSet,
+      later: laterSet,
+      favorites: favoritesSet,
+      history: historySet,
+      continueProgress,
+      watchedEpisodes: watchedMap,
+      titleCache,
+    });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `diynosk-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    showToast('Library backup exported');
+  }, [watchingSet, laterSet, favoritesSet, historySet, continueProgress, watchedMap, titleCache, showToast]);
+
+  const handleImportBackup = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const payload = parseBackupPayload(text);
+        if (!payload) {
+          showToast('Invalid backup file. Choose a DIYNOSK JSON backup.');
+          return;
+        }
+
+        const mergeSet = (current: Set<string>, incoming: string[], tab: LibraryTab) => {
+          const next = new Set(current);
+          for (const title of incoming) next.add(title);
+          saveList(tab, next);
+          return next;
+        };
+
+        setWatchingSet((prev) => mergeSet(prev, payload.lists.watching, 'watching'));
+        setLaterSet((prev) => mergeSet(prev, payload.lists.later, 'later'));
+        setFavoritesSet((prev) => mergeSet(prev, payload.lists.favorites, 'favorites'));
+        setHistorySet((prev) => mergeSet(prev, payload.lists.history, 'history'));
+
+        setTitleCache((prev) => {
+          const next = { ...prev, ...payload.titleCache };
+          saveTitleCache(next);
+          return next;
+        });
+
+        setContinueProgress((prev) => {
+          const next = { ...prev };
+          for (const [title, entry] of Object.entries(payload.continueProgress)) {
+            const existing = next[title];
+            if (!existing || Number(entry.updatedAt || 0) >= Number(existing.updatedAt || 0)) {
+              next[title] = entry;
+            }
+          }
+          saveContinueProgress(next);
+          return next;
+        });
+
+        setWatchedMap((prev) => {
+          const next: EpisodeWatchMap = { ...prev };
+          for (const [identity, eps] of Object.entries(payload.watchedEpisodes)) {
+            next[identity] = { ...(next[identity] || {}), ...eps };
+          }
+          saveEpisodeWatchState(next);
+          return next;
+        });
+
+        const restoredCount = new Set([
+          ...payload.lists.watching,
+          ...payload.lists.later,
+          ...payload.lists.favorites,
+          ...payload.lists.history,
+        ]).size;
+        showToast(
+          restoredCount > 0
+            ? `Backup restored (${restoredCount} title${restoredCount === 1 ? '' : 's'} merged)`
+            : 'Watch progress & episode history restored'
+        );
+      } catch {
+        showToast('Could not read that backup file.');
+      }
+    },
+    [showToast]
+  );
+
+  // Navigation Handlers
+  const handleGoHome = useCallback(() => {
+    setSearchQuery('');
+    setSearchPageActive(false);
+    setSearchType('All');
+    setBrowseType('All');
+    setHomeTrendingBrowse(false);
+    setHomeGenre('All');
+    setHomeExplicit('All');
+    setHomeYear('All');
+    setHomeRating('0');
+    setHomeSort('trending');
+    setCurrentPage(1);
+    setDetailStack([]);
+    setCurrentPlayerTitle(null);
+    setViewMode('home');
+    window.scrollTo(0, 0);
+  }, []);
+
+  const handleSelectKind = useCallback((kind: MediaKind) => {
+    setSearchQuery('');
+    setSearchPageActive(false);
+    setBrowseType(kind);
+    setHomeTrendingBrowse(false);
+    setHomeGenre('All');
+    setHomeExplicit('All');
+    setHomeYear('All');
+    setHomeRating('0');
+    setHomeSort('trending');
+    setCurrentPage(1);
+    setDetailStack([]);
+    setCurrentPlayerTitle(null);
+    setViewMode('home');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleOpenLibrary = useCallback(() => {
+    setSearchQuery('');
+    setSearchPageActive(false);
+    setDetailStack([]);
+    setCurrentPlayerTitle(null);
+    setViewMode('library');
+    window.scrollTo(0, 0);
+  }, []);
+
+  const handleAdvancedSubmit = (values: AdvancedSearchValues) => {
+    setAdvancedOpen(false);
+    setSearchType(values.type);
+    if (values.query) {
+      setSearchGenre(values.genre);
+      setSearchYear('All');
+      pendingSearchYearRef.current = values.year;
+      setSearchRating(values.rating);
+      setSearchSort(values.sort === 'trending' ? 'relevance' : values.sort);
+      setSearchQuery(values.query);
+      setSearchPageActive(true);
+      setViewMode('home');
+      return;
+    }
+    setSearchQuery('');
+    setSearchPageActive(false);
+    setBrowseType(values.type);
+    setHomeTrendingBrowse(false);
+    setHomeGenre(values.genre);
+    setHomeYear(values.year || 'All');
+    setHomeRating(values.rating);
+    setHomeSort(values.sort);
+    setCurrentPage(1);
+    setViewMode('home');
+  };
+
+  // Pagination logic for browse mode
+  const canLoadMoreCategory = useMemo(() => {
+    if (getCategoryFeedPageState(browseType).hasMore) return true;
+    return (
+      browseType === 'Anime' &&
+      ['Explicit', 'Ecchi', 'Hentai', 'Adult'].includes(homeExplicit) &&
+      getExplicitAnimePageState().hasMore
+    );
+  }, [browseType, homeExplicit, categoryItems.length]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredBrowseItems.length / pageSize));
+  const safePage = Math.max(1, Math.min(currentPage, totalPages));
+  const pagedItems = filteredBrowseItems.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  const handlePageSelect = async (targetPage: number) => {
+    if (targetPage <= totalPages && !(targetPage === totalPages && filteredBrowseItems.length < targetPage * pageSize && canLoadMoreCategory)) {
+      setCurrentPage(targetPage);
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+      return;
+    }
+    if (!canLoadMoreCategory || pageLoading) return;
+    setPageLoading(true);
+    setPageError(false);
+    try {
+      const additions = await fetchNextCategoryFeedPage(browseType);
+      let explicitAdditions: MediaItem[] = [];
+      if (browseType === 'Anime' && ['Explicit', 'Ecchi', 'Hentai', 'Adult'].includes(homeExplicit)) {
+        explicitAdditions = await fetchNextExplicitAnimePage();
+      }
+      const nextAll = mergeApiFeedItems(categoryItems, [...additions, ...explicitAdditions]);
+      rememberTitles(nextAll);
+      setCategoryItems(nextAll);
+      setCurrentPage(targetPage);
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+    } catch {
+      setPageError(true);
+    } finally {
+      setPageLoading(false);
+    }
+  };
+
+  const isSearchActive = Boolean(searchQuery.trim()) && searchPageActive && viewMode === 'home';
+  const topBarActiveView =
+    viewMode === 'player'
+      ? 'player'
+      : viewMode === 'detail'
+        ? 'detail'
+        : viewMode === 'library'
+          ? 'library'
+          : viewMode === 'legal' || viewMode === 'not-found'
+            ? 'browse'
+            : isSearchActive
+              ? 'search'
+              : isFilteringHome
+                ? 'browse'
+                : 'home';
+
+  const currentDetailItem = detailStack[detailStack.length - 1] || null;
+
+  const handlePlayerBack = useCallback(() => {
+    if (currentPlayerTitle) persistPlayerProgress(currentPlayerTitle);
+    setViewMode(
+      returnModeAfterPlayer === 'detail' && detailStack.length > 0
+        ? 'detail'
+        : returnModeAfterPlayer === 'library'
+          ? 'library'
+          : 'home'
+    );
+    setCurrentPlayerTitle(null);
+  }, [currentPlayerTitle, persistPlayerProgress, returnModeAfterPlayer, detailStack.length]);
+
+  const handleSpatialBack = useCallback(() => {
+    if (selectedCast) {
+      setSelectedCast(null);
+      return true;
+    }
+    if (trailerItem) {
+      setTrailerItem(null);
+      return true;
+    }
+    if (advancedOpen) {
+      setAdvancedOpen(false);
+      return true;
+    }
+    if (tvOverlayOpen) {
+      setTvOverlayOpen(false);
+      return true;
+    }
+    if (viewMode === 'player') {
+      handlePlayerBack();
+      return true;
+    }
+    if (viewMode === 'detail') {
+      closeDetails();
+      return true;
+    }
+    if (viewMode === 'library' || viewMode === 'legal' || viewMode === 'not-found') {
+      handleGoHome();
+      return true;
+    }
+    if (isSearchActive) {
+      setSearchQuery('');
+      setSearchPageActive(false);
+      setSearchType('All');
+      setSearchGenre('All');
+      setSearchYear('All');
+      setSearchRating('0');
+      setSearchSort('relevance');
+      return true;
+    }
+    if (isFilteringHome) {
+      handleGoHome();
+      return true;
+    }
+    return false;
+  }, [
+    selectedCast,
+    trailerItem,
+    advancedOpen,
+    tvOverlayOpen,
+    viewMode,
+    handlePlayerBack,
+    closeDetails,
+    handleGoHome,
+    isSearchActive,
+    isFilteringHome,
+  ]);
+
+  useSpatialNavigation(handleSpatialBack);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1280px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      const wasTv = prevLargeScreenRef.current;
+      const isTv = e.matches && isLikelyTvScreen();
+      prevLargeScreenRef.current = isTv;
+      if (!wasTv && isTv && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
+        setTvOverlayOpen(true);
+      } else if (!e.matches) {
+        setTvOverlayOpen(false);
+      }
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [viewMode, isSearchActive, isFilteringHome]);
+
+  const focusSectionCard = useCallback((sectionEl: HTMLElement | null) => {
+    if (!sectionEl) return;
+    document.documentElement.setAttribute('data-input-mode', 'keyboard');
+    sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    window.setTimeout(() => {
+      const card =
+        sectionEl.querySelector<HTMLElement>('[data-spatial-card="true"]') ||
+        sectionEl.querySelector<HTMLElement>('button:not(:disabled)');
+      card?.focus({ preventScroll: true });
+    }, 180);
+  }, []);
+
+  const handleTvJumpContinue = useCallback(() => {
+    setTvOverlayOpen(false);
+    setSearchQuery('');
+    setSearchPageActive(false);
+    setBrowseType('All');
+    setHomeTrendingBrowse(false);
+    setHomeGenre('All');
+    setHomeExplicit('All');
+    setHomeYear('All');
+    setHomeRating('0');
+    setHomeSort('trending');
+    setDetailStack([]);
+    setCurrentPlayerTitle(null);
+
+    if (continueEntries.length > 0) {
+      setViewMode('home');
+      window.setTimeout(() => {
+        focusSectionCard(continueSectionRef.current);
+      }, 90);
+    } else {
+      setActiveLibraryTab(laterSet.size > 0 && watchingSet.size === 0 ? 'later' : 'watching');
+      setViewMode('library');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [continueEntries.length, focusSectionCard, laterSet.size, watchingSet.size]);
+
+  const handleTvJumpTrending = useCallback(() => {
+    setTvOverlayOpen(false);
+    setSearchQuery('');
+    setSearchPageActive(false);
+    setBrowseType('All');
+    setHomeTrendingBrowse(false);
+    setHomeGenre('All');
+    setHomeExplicit('All');
+    setHomeYear('All');
+    setHomeRating('0');
+    setHomeSort('trending');
+    setDetailStack([]);
+    setCurrentPlayerTitle(null);
+    setViewMode('home');
+    window.setTimeout(() => {
+      focusSectionCard(trendingSectionRef.current);
+    }, 90);
+  }, [focusSectionCard]);
+
+  const handleTvJumpSearch = useCallback(() => {
+    setTvOverlayOpen(false);
+    setDetailStack([]);
+    setCurrentPlayerTitle(null);
+    if (viewMode !== 'home') {
+      setViewMode('home');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    document.documentElement.setAttribute('data-input-mode', 'keyboard');
+    setFocusSearchNonce((n) => n + 1);
+  }, [viewMode]);
+
+  // Real History API URL Routing & Cold-Load Deep-Link Hydration
+  const routeAbortRef = useRef<AbortController | null>(null);
+  const libraryLookupRef = useRef(libraryLookup);
+  libraryLookupRef.current = libraryLookup;
+  const openDetailsRef = useRef(openDetails);
+  openDetailsRef.current = openDetails;
+  const openPlayerRef = useRef(openPlayer);
+  openPlayerRef.current = openPlayer;
+
+  const applyUrlLocation = useCallback(
+    (pathname: string, search: string) => {
+      routeAbortRef.current?.abort();
+      const path = pathname.replace(/\/+$/, '') || '/';
+      const params = new URLSearchParams(search);
+
+      const titleMatch = path.match(/^\/title\/(movie|tv|anime)\/(\d+)$/);
+      const watchMatch = path.match(/^\/watch\/(movie|tv|anime)\/(\d+)(?:\/(\d+)(?:\/(\d+))?)?$/);
+
+      if (titleMatch || watchMatch) {
+        const match = (watchMatch || titleMatch)!;
+        const routeKind = match[1] as 'movie' | 'tv' | 'anime';
+        const routeId = match[2];
+        const expectedKind: MediaKind = routeKind === 'movie' ? 'Film' : routeKind === 'tv' ? 'Series' : 'Anime';
+        const seasonArg = watchMatch && routeKind === 'tv' && match[3] ? Math.max(1, Number(match[3])) : 1;
+        const epArg = watchMatch
+          ? routeKind === 'tv'
+            ? Math.max(1, Number(match[4] || 1))
+            : routeKind === 'anime'
+              ? Math.max(1, Number(match[3] || 1))
+              : 1
+          : 1;
+
+        let localMatch: MediaItem | undefined;
+        for (const item of libraryLookupRef.current.values()) {
+          const itemId =
+            item.kind === 'Anime'
+              ? String(item.anilistId || (item.source === 'AniList' ? item.id : '') || '')
+              : String(item.apiId || item.id || '');
+          if (item.kind === expectedKind && itemId === routeId) {
+            localMatch = item;
+            break;
+          }
+        }
+
+        const finishRoute = (item: MediaItem) => {
+          rememberTitles([item]);
+          setRouteHydrating(false);
+          if (watchMatch) {
+            setDetailStack([item]);
+            setReturnModeAfterPlayer('detail');
+            openPlayerRef.current(item, seasonArg, epArg);
+          } else {
+            openDetailsRef.current(item, true);
+          }
+        };
+
+        if (localMatch) {
+          finishRoute(localMatch);
+          return;
+        }
+
+        const controller = new AbortController();
+        routeAbortRef.current = controller;
+        setRouteHydrating(true);
+        fetchMediaByRouteId(routeKind, routeId, controller.signal)
+          .then((fetched) => {
+            if (controller.signal.aborted) return;
+            if (!fetched) {
+              setRouteHydrating(false);
+              setViewMode('home');
+              showToast('Could not find that shared title.');
+              return;
+            }
+            finishRoute(fetched);
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) {
+              setRouteHydrating(false);
+              setViewMode('home');
+              showToast('Could not load shared title.');
+            }
+          });
+        return;
+      }
+
+      setRouteHydrating(false);
+      setDetailStack([]);
+      setCurrentPlayerTitle(null);
+
+      if (path === '/privacy' || path === '/terms' || path === '/dmca') {
+        setSearchPageActive(false);
+        setLegalPage(path.slice(1) as LegalPageKind);
+        setViewMode('legal');
+        return;
+      }
+
+      if (path === '/library') {
+        const tab = params.get('tab') as LibraryTab | null;
+        if (tab && ['watching', 'later', 'favorites', 'history'].includes(tab)) {
+          setActiveLibraryTab(tab);
+        }
+        setSearchPageActive(false);
+        setViewMode('library');
+        return;
+      }
+
+      if (path === '/search') {
+        const q = params.get('q') || '';
+        const t = params.get('type') as 'All' | MediaKind | null;
+        if (t && ['All', 'Film', 'Series', 'Anime'].includes(t)) {
+          setSearchType(t);
+        } else {
+          setSearchType('All');
+        }
+        setSearchQuery(q);
+        setSearchPageActive(Boolean(q.trim()));
+        setViewMode('home');
+        return;
+      }
+
+      setSearchQuery('');
+      setSearchPageActive(false);
+
+      if (path === '/' || path === '/index.html') {
+        setViewMode('home');
+        setBrowseType('All');
+        setHomeTrendingBrowse(false);
+        setHomeGenre('All');
+        setHomeExplicit('All');
+        setHomeYear('All');
+        setHomeRating('0');
+        setHomeSort('trending');
+      } else if (path === '/movies') {
+        setViewMode('home');
+        setBrowseType('Film');
+      } else if (path === '/series') {
+        setViewMode('home');
+        setBrowseType('Series');
+      } else if (path === '/anime') {
+        setViewMode('home');
+        setBrowseType('Anime');
+      } else {
+        setBrowseType('All');
+        setNotFoundPath(path);
+        setViewMode('not-found');
+      }
+    },
+    [rememberTitles, showToast]
+  );
+
+  useEffect(() => {
+    if (!initialRouteParsedRef.current) {
+      initialRouteParsedRef.current = true;
+      popstateActiveRef.current = true;
+      applyUrlLocation(window.location.pathname, window.location.search);
+    }
+    const onPopState = () => {
+      popstateActiveRef.current = true;
+      applyUrlLocation(window.location.pathname, window.location.search);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      routeAbortRef.current?.abort();
+    };
+  }, [applyUrlLocation]);
+
+  useEffect(() => {
+    if (routeHydrating) return;
+
+    const toRouteKind = (k: MediaKind) => (k === 'Film' ? 'movie' : k === 'Series' ? 'tv' : 'anime');
+    let nextUrl = '/';
+    let nextTitle = 'DIYNOSK — Films, Series & Anime';
+
+    if (viewMode === 'player' && currentPlayerTitle) {
+      const rk = toRouteKind(currentPlayerTitle.kind);
+      const id =
+        currentPlayerTitle.kind === 'Anime'
+          ? String(currentPlayerTitle.anilistId || '')
+          : String(currentPlayerTitle.apiId || '');
+      if (/^\d+$/.test(id)) {
+        if (currentPlayerTitle.kind === 'Series') {
+          nextUrl = `/watch/tv/${id}/${currentPlayerTitle.season}/${currentPlayerTitle.episode}`;
+        } else if (currentPlayerTitle.kind === 'Anime' && currentPlayerTitle.format !== 'MOVIE') {
+          nextUrl = `/watch/anime/${id}/${currentPlayerTitle.episode}`;
+        } else {
+          nextUrl = `/watch/${rk}/${id}`;
+        }
+      }
+      nextTitle = `Watch ${currentPlayerTitle.title} · DIYNOSK`;
+    } else if (viewMode === 'detail' && currentDetailItem) {
+      const rk = toRouteKind(currentDetailItem.kind);
+      const id =
+        currentDetailItem.kind === 'Anime'
+          ? String(currentDetailItem.anilistId || (currentDetailItem.source === 'AniList' ? currentDetailItem.id : '') || '')
+          : String(currentDetailItem.apiId || currentDetailItem.id || '');
+      if (/^\d+$/.test(id)) {
+        nextUrl = `/title/${rk}/${id}`;
+      }
+      nextTitle = `${currentDetailItem.title} · DIYNOSK`;
+    } else if (viewMode === 'legal') {
+      nextUrl = `/${legalPage}`;
+      nextTitle =
+        legalPage === 'privacy'
+          ? 'Privacy Policy · DIYNOSK'
+          : legalPage === 'terms'
+            ? 'Terms of Use · DIYNOSK'
+            : 'DMCA & Content Notice · DIYNOSK';
+    } else if (viewMode === 'not-found') {
+      nextUrl = notFoundPath || window.location.pathname;
+      nextTitle = 'Page Not Found · DIYNOSK';
+    } else if (viewMode === 'library') {
+      nextUrl = activeLibraryTab !== 'watching' ? `/library?tab=${activeLibraryTab}` : '/library';
+      nextTitle = 'My Library · DIYNOSK';
+    } else if (isSearchActive) {
+      const sp = new URLSearchParams({ q: searchQuery.trim() });
+      if (searchType !== 'All') sp.set('type', searchType);
+      nextUrl = `/search?${sp.toString()}`;
+      nextTitle = `Search "${searchQuery.trim()}" · DIYNOSK`;
+    } else if (browseType === 'Film') {
+      nextUrl = '/movies';
+      nextTitle = 'Movies · DIYNOSK';
+    } else if (browseType === 'Series') {
+      nextUrl = '/series';
+      nextTitle = 'Series · DIYNOSK';
+    } else if (browseType === 'Anime') {
+      nextUrl = '/anime';
+      nextTitle = 'Anime · DIYNOSK';
+    }
+
+    document.title = nextTitle;
+    const canonicalHref = window.location.origin + nextUrl.split('?')[0];
+    let canonicalLink = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonicalLink) {
+      canonicalLink = document.createElement('link');
+      canonicalLink.rel = 'canonical';
+      document.head.appendChild(canonicalLink);
+    }
+    canonicalLink.href = canonicalHref;
+
+    const ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrl) {
+      ogUrl.content = canonicalHref;
+    } else {
+      const meta = document.createElement('meta');
+      meta.setAttribute('property', 'og:url');
+      meta.content = canonicalHref;
+      document.head.appendChild(meta);
+    }
+    const ogTitle = document.querySelector<HTMLMetaElement>('meta[property="og:title"]');
+    if (ogTitle) ogTitle.content = nextTitle;
+
+    if (popstateActiveRef.current) {
+      popstateActiveRef.current = false;
+      return;
+    }
+
+    const currentUrl = window.location.pathname + window.location.search;
+    if (nextUrl !== currentUrl) {
+      const sameSection =
+        (nextUrl.startsWith('/watch/') && currentUrl.startsWith('/watch/')) ||
+        (nextUrl.startsWith('/library') && currentUrl.startsWith('/library')) ||
+        (nextUrl.startsWith('/search') && currentUrl.startsWith('/search'));
+      if (sameSection) {
+        window.history.replaceState({}, '', nextUrl);
+      } else {
+        window.history.pushState({}, '', nextUrl);
+      }
+    }
+  }, [
+    routeHydrating,
+    viewMode,
+    legalPage,
+    notFoundPath,
+    currentPlayerTitle,
+    currentDetailItem,
+    activeLibraryTab,
+    isSearchActive,
+    searchQuery,
+    searchType,
+    browseType,
+  ]);
+
+  const browseHeadingLabel =
+    browseType === 'Film'
+      ? 'Movies'
+      : browseType === 'Series'
+        ? 'Series'
+        : browseType === 'Anime'
+          ? 'Anime'
+          : homeTrendingBrowse && homeGenre === 'All'
+            ? 'Trending this week'
+            : homeGenre !== 'All'
+              ? homeGenre
+              : 'Browse titles';
+
+  return (
+    <div
+      className={`min-h-screen flex flex-col bg-[#070709] text-[#f4f1f0] ${
+        viewMode !== 'player' && viewMode !== 'detail' ? 'pb-[76px] md:pb-0' : ''
+      }`}
+    >
+      {viewMode !== 'player' && viewMode !== 'detail' && (
+        <TopBar
+          activeView={topBarActiveView}
+          browseType={browseType}
+          overlayHero={!isSearchActive && !isFilteringHome && viewMode === 'home'}
+          searchQuery={searchQuery}
+          searchType={searchType}
+          searchResults={searchItems}
+          searchLoading={searchLoading}
+          searchPageActive={isSearchActive}
+          user={user}
+          authBusy={authBusy}
+          onSignIn={() => void handleSignIn()}
+          onShowToast={showToast}
+          onGoHome={handleGoHome}
+          onSelectKind={handleSelectKind}
+          onOpenLibrary={handleOpenLibrary}
+          onSearchChange={(val) => {
+            setSearchQuery(val);
+            if (!val.trim()) setSearchPageActive(false);
+          }}
+          onSearchTypeChange={setSearchType}
+          onSelectSearchResult={(item) => openDetails(item)}
+          onSubmitSearch={() => {
+            if (!searchQuery.trim()) return;
+            setSearchPageActive(true);
+            setViewMode('home');
+          }}
+          onOpenAdvancedSearch={() => setAdvancedOpen(true)}
+          focusSearchNonce={focusSearchNonce}
+          onOpenTvMode={() => setTvOverlayOpen(true)}
+        />
+      )}
+
+      {routeHydrating && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-[#070709]">
+          <div className="flex flex-col items-center gap-3">
+            <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
+            <p className="text-xs font-medium text-[#b5afb2]">Loading title…</p>
+          </div>
+        </div>
+      )}
+
+      {/* Main Browse / Home / Search View */}
+      {viewMode === 'home' && (
+        <main className="flex-1">
+          {!isSearchActive && !isFilteringHome && (
+            <HeroShowcase
+              items={featuredItems}
+              loading={homeLoading}
+              savedTitles={laterSet}
+              watchingTitles={watchingSet}
+              continueProgress={continueProgress}
+              onWatch={(item) => openPlayer(item)}
+              onWatchTrailer={(item) => setTrailerItem(item)}
+              onDetails={openDetails}
+              onToggleSave={(item) => toggleCollection('later', item)}
+              pausedByNavigation={advancedOpen || Boolean(trailerItem) || tvOverlayOpen}
+            />
+          )}
+
+          <div
+            className={`mx-auto max-w-[1720px] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 ${
+              isSearchActive || isFilteringHome ? 'pt-6 pb-16 xl:pt-8 xl:pb-20' : 'pt-4 pb-20 xl:pt-6 xl:pb-24'
+            }`}
+          >
+            {/* Search Results View */}
+            {isSearchActive ? (
+              <section aria-label="Search results" className="space-y-6">
+                <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
+                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Search results</h1>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchPageActive(false);
+                      setSearchType('All');
+                      setSearchGenre('All');
+                      setSearchYear('All');
+                      setSearchRating('0');
+                      setSearchSort('relevance');
+                    }}
+                    className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2.5 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer"
+                  >
+                    Clear search ×
+                  </button>
+                </div>
+
+                {/* Search Filter Toolbar */}
+                <FilterBar
+                  mode="search"
+                  typeValue={searchType}
+                  onTypeChange={setSearchType}
+                  genre={searchGenre}
+                  genres={GENRES}
+                  onGenreChange={setSearchGenre}
+                  year={searchYear}
+                  years={searchYears}
+                  onYearChange={setSearchYear}
+                  rating={searchRating}
+                  onRatingChange={setSearchRating}
+                  sort={searchSort}
+                  onSortChange={setSearchSort}
+                  hasActiveFilters={
+                    searchType !== 'All' ||
+                    searchGenre !== 'All' ||
+                    searchYear !== 'All' ||
+                    Number(searchRating) > 0 ||
+                    searchSort !== 'relevance'
+                  }
+                  onReset={() => {
+                    setSearchType('All');
+                    setSearchGenre('All');
+                    setSearchYear('All');
+                    setSearchRating('0');
+                    setSearchSort('relevance');
+                  }}
+                />
+
+                <p className={`text-xs xl:text-sm ${searchHasWarning ? 'text-[#fda4af]' : 'text-[#9e989a]'}`} role="status">
+                  {searchLoading ? 'Searching catalogue…' : searchStatusMsg}
+                </p>
+
+                {searchLoading && filteredSearchItems.length === 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6" aria-busy="true">
+                    {Array.from({ length: 12 }, (_, idx) => (
+                      <div key={idx} className="aspect-[2/3] w-full rounded-lg border border-white/[0.06] skeleton-shimmer" />
+                    ))}
+                  </div>
+                ) : filteredSearchItems.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                    {filteredSearchItems.map((item, idx) => (
+                      <MediaCard
+                        key={`${item.kind}:${item.id}:${idx}`}
+                        item={item}
+                        priority={idx < 6 ? 'high' : 'lazy'}
+                        isFavorite={favoritesSet.has(item.title)}
+                        isLater={laterSet.has(item.title)}
+                        onOpenDetails={openDetails}
+                        onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                        onToggleLater={(t) => toggleCollection('later', t)}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  !searchLoading && (
+                    <p className="py-12 text-sm xl:text-base text-[#9e989a]">
+                      No titles match that search. Try a different title or adjust your filters.
+                    </p>
+                  )
+                )}
+              </section>
+            ) : (
+              <div className="space-y-11 xl:space-y-14">
+                {/* Error Status Banner (loading uses shimmer skeleton shelves below) */}
+                {homeStatusError && (
+                  <div
+                    role="status"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e11d48]/35 bg-[#e11d48]/10 px-4 py-3 text-xs xl:text-sm text-[#fecdd3]"
+                  >
+                    <span>{homeStatus}</span>
+                    <button
+                      type="button"
+                      onClick={() => void loadHome()}
+                      className="min-h-[44px] md:min-h-0 rounded-md border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white hover:bg-white/20 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {/* Initial Dark Shimmer Skeleton Shelves */}
+                {homeLoading && tmdbItems.length === 0 && animeItems.length === 0 && !isFilteringHome && (
+                  <div className="space-y-11 xl:space-y-14" aria-busy="true" aria-label="Loading catalogue shelves">
+                    {['Trending now', 'Top 10 right now', 'Films & series', 'Anime'].map((label) => (
+                      <section key={label} aria-label={`Loading ${label}`}>
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="h-6 w-40 rounded-md skeleton-shimmer" />
+                          <div className="h-4 w-20 rounded-md skeleton-shimmer" />
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {Array.from({ length: 6 }, (_, idx) => (
+                            <div
+                              key={idx}
+                              className="aspect-[2/3] w-full rounded-lg border border-white/[0.06] skeleton-shimmer"
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                )}
+
+                {/* Browse / Filtered Mode */}
+                {isFilteringHome ? (
+                  <section className="space-y-6">
+                    <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
+                      <div className="flex items-baseline gap-3">
+                        <h1 className="font-display text-2xl sm:text-3xl xl:text-4xl font-bold tracking-tight text-white">
+                          {browseHeadingLabel}
+                        </h1>
+                        <span className="text-xs xl:text-sm text-[#9e989a] tabular-nums">
+                          {filteredBrowseItems.length ? `${filteredBrowseItems.length} titles` : 'No matches'}
+                          {pageLoading ? ' · Loading next page…' : ''}
+                          {pageError ? ' · Could not load more; retry.' : ''}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleGoHome}
+                        className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2.5 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer"
+                      >
+                        Back to home ×
+                      </button>
+                    </div>
+
+                    {/* Filter Toolbar */}
+                    <FilterBar
+                      mode="browse"
+                      typeValue={browseType}
+                      onTypeChange={(next) => {
+                        if (next === 'All') {
+                          setBrowseType('All');
+                          setHomeTrendingBrowse(true);
+                        } else {
+                          setBrowseType(next);
+                          setHomeTrendingBrowse(false);
+                        }
+                        if (next !== 'Anime') setHomeExplicit('All');
+                        setCurrentPage(1);
+                      }}
+                      genre={homeGenre}
+                      genres={GENRES}
+                      onGenreChange={setHomeGenre}
+                      year={homeYear}
+                      years={browseYears}
+                      onYearChange={setHomeYear}
+                      rating={homeRating}
+                      onRatingChange={setHomeRating}
+                      sort={homeSort}
+                      onSortChange={setHomeSort}
+                      explicit={homeExplicit}
+                      onExplicitChange={setHomeExplicit}
+                      hasActiveFilters={
+                        homeGenre !== 'All' ||
+                        homeExplicit !== 'All' ||
+                        homeYear !== 'All' ||
+                        Number(homeRating) > 0 ||
+                        homeSort !== 'trending'
+                      }
+                      onReset={() => {
+                        setHomeGenre('All');
+                        setHomeExplicit('All');
+                        setHomeYear('All');
+                        setHomeRating('0');
+                        setHomeSort('trending');
+                        setCurrentPage(1);
+                      }}
+                    />
+
+                    {browseType === 'Anime' && homeExplicit !== 'All' && (
+                      <p className="text-xs text-[#fdba74]" role="note">
+                        {homeExplicit === 'Ecchi'
+                          ? 'Ecchi anime can include suggestive content. Choose General for standard results.'
+                          : 'Explicit anime is active and may include Hentai/adult titles. Choose General for standard results.'}
+                      </p>
+                    )}
+
+                    {pagedItems.length > 0 ? (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                        {pagedItems.map((item, idx) => (
+                          <MediaCard
+                            key={`${item.kind}:${item.id}:${idx}`}
+                            item={item}
+                            priority={idx < 6 ? 'high' : 'lazy'}
+                            isFavorite={favoritesSet.has(item.title)}
+                            isLater={laterSet.has(item.title)}
+                            onOpenDetails={openDetails}
+                            onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                            onToggleLater={(t) => toggleCollection('later', t)}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="py-12 text-sm xl:text-base text-[#9e989a]">
+                        No titles match these filters. Try another option or reset the filters.
+                      </p>
+                    )}
+
+                    {/* Pagination */}
+                    {(totalPages > 1 || canLoadMoreCategory) && (
+                      <nav aria-label="Catalog pages" className="flex flex-wrap items-center justify-center gap-2 pt-4">
+                        <button
+                          type="button"
+                          aria-label="Previous page"
+                          disabled={pageLoading || safePage === 1}
+                          onClick={() => void handlePageSelect(Math.max(1, safePage - 1))}
+                          className="grid h-11 min-w-[44px] xl:h-12 xl:min-w-[48px] place-items-center rounded-lg bg-[#15151a] px-3 text-xs xl:text-sm font-bold text-white hover:bg-[#23232c] disabled:opacity-40 cursor-pointer"
+                        >
+                          ‹
+                        </button>
+                        {Array.from({ length: totalPages }, (_, i) => i + 1).map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            disabled={pageLoading}
+                            onClick={() => void handlePageSelect(p)}
+                            aria-current={p === safePage ? 'page' : undefined}
+                            className={`grid h-11 min-w-[44px] xl:h-12 xl:min-w-[48px] place-items-center rounded-lg px-3 text-xs xl:text-sm font-bold tabular-nums transition-colors cursor-pointer ${
+                              p === safePage
+                                ? 'bg-[#e11d48] text-white'
+                                : 'bg-[#15151a] text-[#d4ced0] hover:bg-[#23232c]'
+                            }`}
+                          >
+                            {p}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          aria-label="Next page"
+                          disabled={pageLoading || (safePage >= totalPages && !canLoadMoreCategory)}
+                          onClick={() => void handlePageSelect(safePage < totalPages ? safePage + 1 : totalPages + 1)}
+                          className="grid h-11 min-w-[44px] xl:h-12 xl:min-w-[48px] place-items-center rounded-lg bg-[#15151a] px-3 text-xs xl:text-sm font-bold text-white hover:bg-[#23232c] disabled:opacity-40 cursor-pointer"
+                        >
+                          {pageLoading ? '…' : pageError ? 'Retry' : '›'}
+                        </button>
+                      </nav>
+                    )}
+                  </section>
+                ) : (
+                  <>
+                    {/* Continue Watching Shelf */}
+                    {continueEntries.length > 0 && (
+                      <section ref={continueSectionRef} aria-label="Continue watching" className="scroll-mt-24">
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="flex items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Continue watching
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
+                              Pick up where you left off
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!confirmClearContinue) {
+                                setConfirmClearContinue(true);
+                                window.setTimeout(() => setConfirmClearContinue(false), 3500);
+                                return;
+                              }
+                              setConfirmClearContinue(false);
+                              setWatchingSet(() => {
+                                const empty = new Set<string>();
+                                saveList('watching', empty);
+                                return empty;
+                              });
+                              setContinueProgress(() => {
+                                saveContinueProgress({});
+                                return {};
+                              });
+                              showToast('Continue Watching cleared');
+                            }}
+                            className="inline-flex min-h-[44px] lg:min-h-[36px] items-center rounded-lg border border-white/15 bg-[#121216] px-3.5 py-1.5 text-xs xl:text-sm font-medium text-[#d4ced0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            {confirmClearContinue ? 'Confirm clear?' : 'Clear all'}
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {continueEntries.map((entry) => (
+                            <ContinueCard
+                              key={entry.title}
+                              entry={entry}
+                              onOpenDetails={(e) =>
+                                openDetails({
+                                  ...e,
+                                  backdrop: e.backdrop || '',
+                                  genres: e.genres || [],
+                                })
+                              }
+                              onResume={(e) => openPlayer(e)}
+                              onRemove={(title) => {
+                                setWatchingSet((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(title);
+                                  saveList('watching', next);
+                                  return next;
+                                });
+                                setContinueProgress((prev) => {
+                                  const next = { ...prev };
+                                  delete next[title];
+                                  saveContinueProgress(next);
+                                  return next;
+                                });
+                                showToast('Removed from Continue Watching');
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Trending Now Shelf */}
+                    {tmdbItems.length > 0 && (
+                      <section ref={trendingSectionRef} aria-label="Trending now" className="scroll-mt-24">
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="flex items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Trending now
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">This week on TMDB</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHomeTrendingBrowse(true);
+                              setBrowseType('All');
+                              setHomeGenre('All');
+                              setHomeExplicit('All');
+                              setHomeYear('All');
+                              setHomeRating('0');
+                              setHomeSort('trending');
+                              setCurrentPage(1);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            View all →
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {tmdbItems.slice(0, 6).map((item) => (
+                            <MediaCard
+                              key={`trend-${item.id}`}
+                              item={item}
+                              priority="high"
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              onOpenDetails={openDetails}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Top 10 Ranked Showcase */}
+                    {topTenItems.length > 0 && (
+                      <section aria-label="Top 10 right now">
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="flex items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Top 10 right now
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
+                              Highest-rated films &amp; series
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              aria-label="Scroll Top 10 left"
+                              onClick={() =>
+                                top10ScrollRef.current?.scrollBy({ left: -440, behavior: 'smooth' })
+                              }
+                              className="grid h-11 w-11 md:h-9 md:w-9 xl:h-10 xl:w-10 place-items-center rounded-lg border border-white/12 bg-[#121216] text-[#d4ced0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+                            >
+                              <ChevronLeft className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Scroll Top 10 right"
+                              onClick={() =>
+                                top10ScrollRef.current?.scrollBy({ left: 440, behavior: 'smooth' })
+                              }
+                              className="grid h-11 w-11 md:h-9 md:w-9 xl:h-10 xl:w-10 place-items-center rounded-lg border border-white/12 bg-[#121216] text-[#d4ced0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+                            >
+                              <ChevronRight className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          ref={top10ScrollRef}
+                          className="flex gap-4 sm:gap-5 xl:gap-6 overflow-x-auto -mx-4 px-4 sm:-mx-6 sm:px-6 lg:mx-0 lg:px-1.5 pb-3 pt-1.5 scroll-smooth snap-x snap-mandatory [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                        >
+                          {topTenItems.map((item, idx) => (
+                            <div
+                              key={`top10-${item.kind}-${item.id}`}
+                              className={`shrink-0 snap-start ${
+                                idx + 1 >= 10
+                                  ? 'w-[244px] sm:w-[286px] xl:w-[320px] 2xl:w-[350px]'
+                                  : 'w-[216px] sm:w-[250px] xl:w-[280px] 2xl:w-[306px]'
+                              }`}
+                            >
+                              <MediaCard
+                                item={item}
+                                rank={idx + 1}
+                                isFavorite={favoritesSet.has(item.title)}
+                                isLater={laterSet.has(item.title)}
+                                onOpenDetails={openDetails}
+                                onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                                onToggleLater={(t) => toggleCollection('later', t)}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* New & Airing Now Shelf */}
+                    {newAndAiringItems.length > 0 && (
+                      <section aria-label="New and airing now">
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="flex items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              New &amp; airing now
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
+                              In theaters, on air &amp; fresh anime episodes
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHomeTrendingBrowse(true);
+                              setBrowseType('All');
+                              setHomeGenre('All');
+                              setHomeExplicit('All');
+                              setHomeYear('All');
+                              setHomeRating('0');
+                              setHomeSort('newest');
+                              setCurrentPage(1);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            Newest first →
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {newAndAiringItems.slice(0, 6).map((item) => (
+                            <MediaCard
+                              key={`airing-${item.kind}-${item.id}`}
+                              item={item}
+                              subtitleOverride={
+                                item.statusCue
+                                  ? `${item.statusCue} · ${item.kind === 'Film' ? 'Movie' : item.kind}`
+                                  : undefined
+                              }
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              onOpenDetails={openDetails}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Films & Series Shelf */}
+                    {tmdbItems.length > 6 && (
+                      <section>
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="flex items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Films &amp; series
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">Live titles from TMDB</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectKind('Film')}
+                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            Explore films →
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {tmdbItems.slice(6).map((item) => (
+                            <MediaCard
+                              key={`cat-${item.id}`}
+                              item={item}
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              onOpenDetails={openDetails}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Curated by Mood / Genre Shelf */}
+                    {curatedMoodItems.length > 0 && (
+                      <section aria-label="Curated by mood">
+                        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 flex-wrap items-center gap-3 sm:gap-4">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Curated by mood
+                            </h2>
+                            <div
+                              role="tablist"
+                              aria-label="Mood collections"
+                              className="inline-flex max-w-full overflow-x-auto no-scrollbar items-center rounded-lg border border-white/[0.08] bg-[#101014] p-1 gap-1"
+                            >
+                              {(
+                                [
+                                  ['top-rated', 'Critically acclaimed'],
+                                  ['action-scifi', 'Action & Sci-Fi'],
+                                  ['mystery-thriller', 'Mystery & Thriller'],
+                                ] as const
+                              ).map(([id, label]) => {
+                                const active = curatedMood === id;
+                                return (
+                                  <button
+                                    key={id}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={active}
+                                    onClick={() => setCuratedMood(id)}
+                                    className={`min-h-[44px] md:min-h-[34px] rounded-md px-3.5 py-1.5 text-xs xl:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                                      active
+                                        ? 'bg-[#e11d48] text-white'
+                                        : 'text-[#b5afb2] hover:text-white'
+                                    }`}
+                                  >
+                                    {label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHomeTrendingBrowse(true);
+                              setBrowseType('All');
+                              setHomeExplicit('All');
+                              setHomeYear('All');
+                              if (curatedMood === 'action-scifi') {
+                                setHomeGenre('Action');
+                                setHomeRating('0');
+                                setHomeSort('trending');
+                              } else if (curatedMood === 'mystery-thriller') {
+                                setHomeGenre('Thriller');
+                                setHomeRating('0');
+                                setHomeSort('trending');
+                              } else {
+                                setHomeGenre('All');
+                                setHomeRating('7.5');
+                                setHomeSort('rating');
+                              }
+                              setCurrentPage(1);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            Browse collection →
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {curatedMoodItems.map((item) => (
+                            <MediaCard
+                              key={`mood-${curatedMood}-${item.kind}-${item.id}`}
+                              item={item}
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              onOpenDetails={openDetails}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Anime Shelf */}
+                    {animeItems.length > 0 && (
+                      <section>
+                        <div className="mb-4 flex items-center justify-between gap-4">
+                          <div className="flex items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Anime
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">Trending on AniList</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectKind('Anime')}
+                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            Browse anime →
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {animeItems.map((item) => (
+                            <MediaCard
+                              key={`anime-${item.id}`}
+                              item={item}
+                              subtitleOverride={
+                                item.statusCue ? `${item.statusCue} · ${item.genres?.[0] || 'Anime'}` : undefined
+                              }
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              onOpenDetails={openDetails}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* Library View */}
+      {viewMode === 'library' && (
+        <Suspense
+          fallback={
+            <div className="min-h-[65vh] grid place-items-center">
+              <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
+            </div>
+          }
+        >
+          <LibraryView
+            activeTab={activeLibraryTab}
+            collections={{
+              watching: watchingSet,
+              later: laterSet,
+              favorites: favoritesSet,
+              history: historySet,
+            }}
+            titleLookup={libraryLookup}
+            user={user}
+            cloudSyncing={cloudSyncing}
+            authBusy={authBusy}
+            onSignIn={() => void handleSignIn()}
+            onSignOut={() => void handleSignOut()}
+            onShowToast={showToast}
+            onSelectTab={setActiveLibraryTab}
+            onBrowseTitles={handleGoHome}
+            onOpenDetails={openDetails}
+            onToggleFavorite={(t) => toggleCollection('favorites', t)}
+            onToggleLater={(t) => toggleCollection('later', t)}
+            onRemoveItems={removeFromLibraryTab}
+            onClearTab={clearLibraryTab}
+            onExportBackup={handleExportBackup}
+            onImportBackup={(file) => void handleImportBackup(file)}
+          />
+        </Suspense>
+      )}
+
+      {/* Detail View */}
+      {viewMode === 'detail' && currentDetailItem && (
+        <Suspense
+          fallback={
+            <div className="min-h-[65vh] grid place-items-center">
+              <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
+            </div>
+          }
+        >
+          <DetailView
+            item={currentDetailItem}
+            progress={continueProgress[currentDetailItem.title]}
+            isFavorite={favoritesSet.has(currentDetailItem.title)}
+            isLater={laterSet.has(currentDetailItem.title)}
+            favoritesSet={favoritesSet}
+            laterSet={laterSet}
+            watchedMap={watchedMap}
+            onBack={closeDetails}
+            onPlay={(item, season, episode) => openPlayer(item, season, episode)}
+            onToggleFavorite={(t) => toggleCollection('favorites', t)}
+            onToggleLater={(t) => toggleCollection('later', t)}
+            onToggleEpisodeWatched={toggleEpisodeWatched}
+            onOpenOtherDetails={openDetails}
+            onSelectCast={setSelectedCast}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {/* Player View */}
+      {viewMode === 'player' && currentPlayerTitle && (
+        <Suspense
+          fallback={
+            <div className="min-h-[80vh] grid place-items-center">
+              <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
+            </div>
+          }
+        >
+          <WatchView
+            currentTitle={currentPlayerTitle}
+            watchedMap={watchedMap}
+            onBack={handlePlayerBack}
+            onUpdateTitleState={(updater) => {
+              setCurrentPlayerTitle((prev) => {
+                if (!prev) return prev;
+                const next = updater(prev);
+                persistPlayerProgress(next);
+                return next;
+              });
+            }}
+            onProgressTick={handlePlayerProgressTick}
+            onEpisodeEnded={() => {
+              if (currentPlayerTitle) markEpisodeComplete(currentPlayerTitle);
+            }}
+            onToggleEpisodeWatched={toggleEpisodeWatched}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {/* Legal & Info Views */}
+      {viewMode === 'legal' && (
+        <Suspense
+          fallback={
+            <div className="min-h-[65vh] grid place-items-center">
+              <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
+            </div>
+          }
+        >
+          <LegalView
+            page={legalPage}
+            onSelectPage={(nextPage) => {
+              setLegalPage(nextPage);
+              window.scrollTo(0, 0);
+            }}
+            onBack={handleGoHome}
+          />
+        </Suspense>
+      )}
+
+      {/* 404 Not Found View */}
+      {viewMode === 'not-found' && (
+        <Suspense
+          fallback={
+            <div className="min-h-[65vh] grid place-items-center">
+              <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
+            </div>
+          }
+        >
+          <NotFoundView
+            requestedPath={notFoundPath || '/'}
+            onGoHome={handleGoHome}
+            onFocusSearch={() => {
+              handleGoHome();
+              setFocusSearchNonce((n) => n + 1);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Editorial Footer */}
+      {viewMode !== 'player' && viewMode !== 'detail' && (
+        <footer className="border-t border-white/[0.08] py-7 xl:py-9">
+          <div className="mx-auto flex max-w-[1720px] flex-col gap-4 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 text-[11px] xl:text-xs text-[#8e888a]">
+            <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <span>DIYNOSK — Browse movies, series and anime.</span>
+              <nav aria-label="Legal and policy links" className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                {(['privacy', 'terms', 'dmca'] as LegalPageKind[]).map((kind) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchPageActive(false);
+                      setBrowseType('All');
+                      setLegalPage(kind);
+                      setViewMode('legal');
+                      window.scrollTo(0, 0);
+                    }}
+                    className="inline-flex min-h-[44px] md:min-h-0 items-center font-medium text-[#b4aeb0] hover:text-white transition-colors cursor-pointer"
+                  >
+                    {kind === 'privacy' ? 'Privacy Policy' : kind === 'terms' ? 'Terms of Use' : 'DMCA Notice'}
+                  </button>
+                ))}
+              </nav>
+              <a
+                href="https://www.themoviedb.org/"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-h-[44px] md:min-h-0 items-center gap-2.5 text-[#a8a2a5] hover:text-white transition-colors"
+              >
+                <img
+                  src="https://www.themoviedb.org/assets/2/v4/logos/v2/blue_square_2-d537fb228cf3ded904ef09b136fe3fec72548ebc1fea3fbbd1ad9e36364db38b.svg"
+                  alt="TMDB"
+                  className="h-4 w-auto"
+                />
+                <span>Uses the TMDB API (not endorsed by TMDB).</span>
+              </a>
+            </div>
+            <p className="text-[11px] text-[#6d686a]">
+              Live catalogue powered by TMDB + AniList · Players: VidRift, VidCloud, AnimeEmbed, MegaVid, Vidy, VidNest, VidPrime, VidRock, VidLink, VidSrc
+            </p>
+          </div>
+        </footer>
+      )}
+
+      {/* Lazy-Loaded Modals & Overlays */}
+      <Suspense fallback={null}>
+        {advancedOpen && (
+          <AdvancedSearchModal
+            open={advancedOpen}
+            initialValues={{
+              query: searchQuery,
+              type: searchType,
+              genre: searchGenre !== 'All' ? searchGenre : homeGenre,
+              year: searchYear !== 'All' ? searchYear : homeYear === 'All' ? '' : homeYear,
+              rating: searchRating !== '0' ? searchRating : homeRating,
+              sort: searchSort !== 'relevance' ? searchSort : homeSort,
+            }}
+            onClose={() => setAdvancedOpen(false)}
+            onSubmit={handleAdvancedSubmit}
+          />
+        )}
+
+        {trailerItem && (
+          <TrailerModal
+            item={trailerItem}
+            onClose={() => setTrailerItem(null)}
+            onOpenDetails={openDetails}
+          />
+        )}
+
+        {selectedCast && (
+          <CastModal
+            person={selectedCast}
+            favoritesSet={favoritesSet}
+            laterSet={laterSet}
+            onClose={() => setSelectedCast(null)}
+            onSelectMedia={openDetails}
+            onToggleFavorite={(t) => toggleCollection('favorites', t)}
+            onToggleLater={(t) => toggleCollection('later', t)}
+          />
+        )}
+
+        {tvOverlayOpen && !routeHydrating && viewMode !== 'player' && viewMode !== 'detail' && (
+          <TVModeOverlay
+            open={tvOverlayOpen}
+            continueEntries={continueEntries}
+            trendingItems={tmdbItems}
+            onContinueWatching={handleTvJumpContinue}
+            onTrending={handleTvJumpTrending}
+            onSearch={handleTvJumpSearch}
+            onResumeEntry={(entry) => {
+              setTvOverlayOpen(false);
+              openPlayer(entry);
+            }}
+            onOpenTitle={(item) => {
+              setTvOverlayOpen(false);
+              openDetails(item);
+            }}
+            onClose={() => setTvOverlayOpen(false)}
+          />
+        )}
+      </Suspense>
+
+      {/* Sticky Mobile Bottom Navigation Bar */}
+      {viewMode !== 'player' &&
+        viewMode !== 'detail' &&
+        !tvOverlayOpen &&
+        !advancedOpen &&
+        !trailerItem &&
+        !selectedCast && (
+          <MobileBottomNav
+            activeView={topBarActiveView}
+            browseType={browseType}
+            onGoHome={handleGoHome}
+            onSelectKind={handleSelectKind}
+            onOpenLibrary={handleOpenLibrary}
+          />
+        )}
+
+      {/* Offline Status Notice */}
+      <OfflineIndicator />
+
+      {/* Toast Notification */}
+      {toastMsg && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 md:bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-[#f4f1f0] px-4 py-2.5 text-xs font-semibold text-[#070709] shadow-2xl"
+        >
+          {toastMsg}
+        </div>
+      )}
+    </div>
+  );
+}

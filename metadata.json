@@ -1,0 +1,8 @@
+{
+  "name": "DIYNOSK",
+  "description": "Browse movies, series, and anime from a live catalogue. Save titles and continue where you left off.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

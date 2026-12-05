@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /library
+Disallow: /watch/
+
+Sitemap: /sitemap.xml

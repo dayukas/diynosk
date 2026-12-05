@@ -1,0 +1,294 @@
+import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId } from '../types/media';
+
+export interface PlayerSourceInfo {
+  label: string;
+  url: string;
+  reason?: string;
+  subtitleCapability?: 'manual';
+  subtitleMode?: 'arabic_auto' | 'manual_cc';
+  supportsDubToggle?: boolean;
+}
+
+export function getPlayerSourceInfo(
+  provider: PlayerSourceId,
+  currentTitle: CurrentPlayerTitle,
+  audioTrack: AnimeAudioTrack = 'sub'
+): PlayerSourceInfo {
+  const track = audioTrack === 'dub' ? 'dub' : 'sub';
+  const numeric = (value?: string) => /^\d+$/.test(String(value || ''));
+  const episode = String(Math.max(1, Number(currentTitle.episode) || 1));
+  const season = String(Math.max(1, Number(currentTitle.season) || 1));
+  const apiId = String(currentTitle.apiId || '');
+  const resumeSeconds = Math.floor(Number(currentTitle.watchedSeconds) || 0);
+  const resumeParam = resumeSeconds > 0 ? `?startAt=${resumeSeconds}` : '';
+
+  if (provider === 'vidrift') {
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidRift',
+            url: `https://embed.vidrift.net/embed/movie/${apiId}?exit=1&brand=DIYNOSK&brandColor=E11D48&sub=ar`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidRift', url: '', reason: 'This title has no TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidRift',
+            url: `https://embed.vidrift.net/embed/tv/${apiId}/${season}/${episode}?exit=1&brand=DIYNOSK&brandColor=E11D48&sub=ar`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidRift', url: '', reason: 'This title has no TMDB series ID.' };
+    }
+    if (currentTitle.kind === 'Anime') {
+      const id = String(currentTitle.anilistId || '');
+      return numeric(id)
+        ? {
+            label: 'VidRift',
+            url: `https://embed.vidrift.net/embed/anilist/${id}${currentTitle.format === 'MOVIE' ? '' : `/${episode}`}?exit=1&brand=DIYNOSK&brandColor=E11D48&sub=ar`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidRift', url: '', reason: 'This anime has no AniList ID.' };
+    }
+  }
+
+  if (provider === 'vidy') {
+    const params = new URLSearchParams({ color: 'E11D48', autoplay: 'false' });
+    if (resumeSeconds > 0) params.set('progress', String(resumeSeconds));
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'Vidy',
+            url: `https://www.vidy.st/movie/${apiId}?${params}`,
+          }
+        : { label: 'Vidy', url: '', reason: 'Vidy requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      params.set('nextEpisode', 'true');
+      params.set('episodeSelector', 'true');
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'Vidy',
+            url: `https://www.vidy.st/tv/${apiId}/${season}/${episode}?${params}`,
+          }
+        : { label: 'Vidy', url: '', reason: 'Vidy requires a TMDB series ID.' };
+    }
+    if (currentTitle.kind === 'Anime') {
+      const id = String(currentTitle.anilistId || '');
+      const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
+      if (currentTitle.format !== 'MOVIE') {
+        params.set('nextEpisode', 'true');
+        params.set('episodeSelector', 'true');
+      }
+      return numeric(id)
+        ? {
+            label: 'Vidy',
+            url: `https://www.vidy.st/anime/${id}/${ep}?${params}`,
+          }
+        : { label: 'Vidy', url: '', reason: 'This anime has no AniList ID.' };
+    }
+  }
+
+  if (provider === 'vidnest') {
+    const resumeQuery = resumeSeconds > 0 ? `?startAt=${resumeSeconds}` : '';
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidNest',
+            url: `https://vidnest.fun/movie/${apiId}${resumeQuery}`,
+          }
+        : { label: 'VidNest', url: '', reason: 'VidNest requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidNest',
+            url: `https://vidnest.fun/tv/${apiId}/${season}/${episode}${resumeQuery}`,
+          }
+        : { label: 'VidNest', url: '', reason: 'VidNest requires a TMDB series ID.' };
+    }
+    if (currentTitle.kind === 'Anime') {
+      const id = String(currentTitle.anilistId || '');
+      const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
+      return numeric(id)
+        ? {
+            label: 'VidNest',
+            url: `https://vidnest.fun/anime/${id}/${ep}/${track}${resumeQuery}`,
+            supportsDubToggle: true,
+          }
+        : { label: 'VidNest', url: '', reason: 'This anime has no AniList ID.' };
+    }
+  }
+
+  if (provider === 'vidprime') {
+    const params = new URLSearchParams({ theme: 'E11D48' });
+    if (resumeSeconds > 0) params.set('t', String(resumeSeconds));
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidPrime',
+            url: `https://vidprime.top/movie/${apiId}?${params}`,
+          }
+        : { label: 'VidPrime', url: '', reason: 'VidPrime requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidPrime',
+            url: `https://vidprime.top/tv/${apiId}/${season}/${episode}?${params}`,
+          }
+        : { label: 'VidPrime', url: '', reason: 'VidPrime requires a TMDB series ID.' };
+    }
+    return { label: 'VidPrime', url: '', reason: 'VidPrime is available for films and series only.' };
+  }
+
+  if (provider === 'vidlink') {
+    const params = new URLSearchParams({
+      player: 'jw',
+      primaryColor: 'E11D48',
+      secondaryColor: '121216',
+      iconColor: 'F4F1F0',
+      title: 'true',
+      poster: 'true',
+      autoplay: 'false',
+    });
+    if (resumeSeconds > 0) params.set('startAt', String(resumeSeconds));
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidLink',
+            url: `https://vidlink.pro/movie/${apiId}?${params}`,
+          }
+        : { label: 'VidLink', url: '', reason: 'VidLink requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      params.set('nextbutton', 'true');
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidLink',
+            url: `https://vidlink.pro/tv/${apiId}/${season}/${episode}?${params}`,
+          }
+        : { label: 'VidLink', url: '', reason: 'VidLink requires a TMDB series ID.' };
+    }
+    return { label: 'VidLink', url: '', reason: 'VidLink is available for films and series only.' };
+  }
+
+  if (provider === 'vidsrc') {
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidSrc',
+            url: `https://vidsrc.sh/embed/movie/${apiId}${resumeParam}${resumeParam ? '&' : '?'}ds_lang=ar`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidSrc', url: '', reason: 'VidSrc requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidSrc',
+            url: `https://vidsrc.sh/embed/tv/${apiId}/${season}/${episode}${resumeParam}${resumeParam ? '&' : '?'}ds_lang=ar`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidSrc', url: '', reason: 'VidSrc requires a TMDB series ID.' };
+    }
+    return { label: 'VidSrc', url: '', reason: 'VidSrc is available for films and series only.' };
+  }
+
+  if (provider === 'vidrock') {
+    const params = new URLSearchParams({
+      theme: 'E11D48',
+      download: 'false',
+      lang: 'ar',
+    });
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidRock',
+            url: `https://vidrock.net/movie/${apiId}?${params}`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidRock', url: '', reason: 'VidRock requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      params.set('nextbutton', 'true');
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidRock',
+            url: `https://vidrock.net/tv/${apiId}/${season}/${episode}?${params}`,
+            subtitleMode: 'arabic_auto',
+          }
+        : { label: 'VidRock', url: '', reason: 'VidRock requires a TMDB series ID.' };
+    }
+    return { label: 'VidRock', url: '', reason: 'VidRock is available for films and series only.' };
+  }
+
+  if (provider === 'vidcloud') {
+    if (currentTitle.kind !== 'Anime') {
+      return { label: 'VidCloud', url: '', reason: 'VidCloud is available for anime only.' };
+    }
+    const id = String(currentTitle.anilistId || '');
+    if (!numeric(id)) {
+      return { label: 'VidCloud', url: '', reason: 'This anime has no AniList ID.' };
+    }
+    const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
+    const params = new URLSearchParams({
+      track,
+      autoPlay: '0',
+      autoSkip: '1',
+    });
+    if (resumeSeconds > 0) params.set('time', String(resumeSeconds));
+    return {
+      label: 'VidCloud',
+      url: `https://vidcloud.sbs/embed/ani/${id}/${ep}?${params}`,
+      supportsDubToggle: true,
+    };
+  }
+
+  if (provider === 'animeembed') {
+    if (currentTitle.kind !== 'Anime') {
+      return { label: 'AnimeEmbed', url: '', reason: 'AnimeEmbed is available for anime only.' };
+    }
+    const id = String(currentTitle.anilistId || '');
+    if (!numeric(id)) {
+      return { label: 'AnimeEmbed', url: '', reason: 'This anime has no AniList ID.' };
+    }
+    const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
+    const params = new URLSearchParams({
+      track,
+      accent: 'E11D48',
+      autoSkip: '1',
+      autoplay: '0',
+      muted: '0',
+    });
+    if (resumeSeconds > 0) params.set('start', String(resumeSeconds));
+    return {
+      label: 'AnimeEmbed',
+      url: `https://animeembed.com/embed/ani/${id}/${ep}?${params}`,
+      supportsDubToggle: true,
+    };
+  }
+
+  if (provider === 'megavid') {
+    if (currentTitle.kind !== 'Anime') {
+      return { label: 'MegaVid', url: '', reason: 'MegaVid is available for anime only.' };
+    }
+    const id = String(currentTitle.anilistId || '');
+    if (!numeric(id)) {
+      return { label: 'MegaVid', url: '', reason: 'This anime has no AniList ID.' };
+    }
+    const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
+    const params = new URLSearchParams({
+      color: '#E11D48',
+      autoplay: 'false',
+    });
+    return {
+      label: 'MegaVid',
+      url: `https://megavid.buzz/ani/${id}/${ep}/${track}?${params}`,
+      supportsDubToggle: true,
+    };
+  }
+
+  return { label: provider, url: '', reason: 'Unknown streaming provider.' };
+}

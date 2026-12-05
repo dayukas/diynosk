@@ -1,0 +1,74 @@
+{
+  "entities": {
+    "UserLibrary": {
+      "title": "UserLibrary",
+      "description": "Synced user collections, continue watching progress, watched episodes, and title cache metadata for DIYNOSK.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the library owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "watching": {
+          "type": "array",
+          "description": "Bounded list of up to 500 in-progress title names."
+        },
+        "later": {
+          "type": "array",
+          "description": "Bounded list of up to 500 watch-later title names."
+        },
+        "favorites": {
+          "type": "array",
+          "description": "Bounded list of up to 500 favorited title names."
+        },
+        "history": {
+          "type": "array",
+          "description": "Bounded list of up to 500 recently viewed title names."
+        },
+        "continueProgress": {
+          "type": "object",
+          "description": "Map of up to 200 resume playback entries keyed by title."
+        },
+        "watchedEpisodes": {
+          "type": "object",
+          "description": "Map of up to 300 watched-episode sets keyed by title identity."
+        },
+        "titleCache": {
+          "type": "object",
+          "description": "Map of up to 500 cached catalog metadata records for saved titles."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the synced library document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the synced library document was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "watching",
+        "later",
+        "favorites",
+        "history",
+        "continueProgress",
+        "watchedEpisodes",
+        "titleCache",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserLibrary" },
+      "description": "Private owner-only library document synced across devices for an authenticated user."
+    }
+  }
+}

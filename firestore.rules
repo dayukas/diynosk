@@ -1,0 +1,109 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidStringList(arr, maxItems) {
+      return arr is list &&
+        arr.size() <= maxItems &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 300));
+    }
+
+    function isValidUserLibrary(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'watching',
+          'later',
+          'favorites',
+          'history',
+          'continueProgress',
+          'watchedEpisodes',
+          'titleCache',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'watching',
+          'later',
+          'favorites',
+          'history',
+          'continueProgress',
+          'watchedEpisodes',
+          'titleCache',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId.size() > 0 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId == request.auth.uid &&
+        isValidStringList(data.watching, 500) &&
+        isValidStringList(data.later, 500) &&
+        isValidStringList(data.favorites, 500) &&
+        isValidStringList(data.history, 500) &&
+        data.continueProgress is map &&
+        data.continueProgress.size() <= 200 &&
+        data.watchedEpisodes is map &&
+        data.watchedEpisodes.size() <= 300 &&
+        data.titleCache is map &&
+        data.titleCache.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isVerifiedUser() &&
+        request.auth.uid == userId &&
+        isValidUserLibrary(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isVerifiedUser() &&
+        isValidUserLibrary(incoming()) &&
+        request.auth.uid == userId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'watching',
+          'later',
+          'favorites',
+          'history',
+          'continueProgress',
+          'watchedEpisodes',
+          'titleCache',
+          'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
+    }
+  }
+}
