@@ -300,3 +300,37 @@ export function clearRecentSearches(): string[] {
   return [];
 }
 
+export type ArabicSubtitleSize = 'sm' | 'md' | 'lg';
+
+export interface ArabicSubtitlePrefs {
+  enabled: boolean;
+  size: ArabicSubtitleSize;
+}
+
+const AR_SUB_PREFS_KEY = 'diynosk-ar-sub-prefs-v1';
+
+export function loadArabicSubtitlePrefs(): ArabicSubtitlePrefs {
+  try {
+    const raw = localStorage.getItem(AR_SUB_PREFS_KEY);
+    if (!raw) return { enabled: false, size: 'md' };
+    const parsed = JSON.parse(raw);
+    const size: ArabicSubtitleSize =
+      parsed?.size === 'sm' || parsed?.size === 'lg' ? parsed.size : 'md';
+    return {
+      enabled: Boolean(parsed?.enabled),
+      size,
+    };
+  } catch {
+    return { enabled: false, size: 'md' };
+  }
+}
+
+export function saveArabicSubtitlePrefs(prefs: ArabicSubtitlePrefs): void {
+  try {
+    localStorage.setItem(AR_SUB_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+

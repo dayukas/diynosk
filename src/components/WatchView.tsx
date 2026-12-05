@@ -12,17 +12,37 @@ import {
   List,
   Maximize2,
   Minimize2,
+  Pause,
   Play,
   RectangleHorizontal,
   RotateCw,
   Share2,
   SkipForward,
+  Subtitles,
+  Upload,
   X,
 } from 'lucide-react';
 import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId, TMDBEpisode, TMDBSeason } from '../types/media';
 import { fetchAnimeReleasedCount, fetchTMDBSeasonEpisodes, fetchTMDBSeasons, trustedArtworkUrl } from '../services/catalogApi';
 import { getPlayerSourceInfo } from '../services/playerProviders';
-import { copyTextToClipboard, episodeWatchEntryKey, episodeWatchIdentity } from '../services/storage';
+import {
+  decodeSubtitleBytes,
+  fetchAndParseSubtitleTrack,
+  fetchArabicSubtitleTracks,
+  findActiveSubtitleCue,
+  parseSubtitlesText,
+  type ExternalSubtitleTrack,
+  type SubtitleCue,
+} from '../services/subtitles';
+import {
+  copyTextToClipboard,
+  episodeWatchEntryKey,
+  episodeWatchIdentity,
+  formatPlaybackTime,
+  loadArabicSubtitlePrefs,
+  saveArabicSubtitlePrefs,
+  type ArabicSubtitleSize,
+} from '../services/storage';
 
 interface WatchViewProps {
   currentTitle: CurrentPlayerTitle;
@@ -85,8 +105,33 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [showStallHint, setShowStallHint] = useState(false);
   const [streamHelpOpen, setStreamHelpOpen] = useState(false);
 
+  // External Arabic Subtitles state
+  const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
+  const [arSubEnabled, setArSubEnabled] = useState(initialSubPrefs.enabled);
+  const [arSubSize, setArSubSize] = useState<ArabicSubtitleSize>(initialSubPrefs.size);
+  const [arSubPanelOpen, setArSubPanelOpen] = useState(false);
+  const [arTracks, setArTracks] = useState<ExternalSubtitleTrack[]>([]);
+  const [arLocalTracks, setArLocalTracks] = useState<ExternalSubtitleTrack[]>([]);
+  const [arSelectedTrackId, setArSelectedTrackId] = useState('');
+  const [arTracksLoading, setArTracksLoading] = useState(false);
+  const [arTracksNote, setArTracksNote] = useState('');
+  const [arCues, setArCues] = useState<SubtitleCue[]>([]);
+  const [arCuesLoading, setArCuesLoading] = useState(false);
+  const [arOffsetSec, setArOffsetSec] = useState(0);
+  const [subClockTick, setSubClockTick] = useState(0);
+  const [subHasTelemetry, setSubHasTelemetry] = useState(false);
+  const [subPlaying, setSubPlaying] = useState(false);
+
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const subFileInputRef = useRef<HTMLInputElement>(null);
+  const arLocalCuesRef = useRef<Record<string, SubtitleCue[]>>({});
+  const subClockRef = useRef<{ baseSec: number; capturedAt: number; playing: boolean; hasTelemetry: boolean }>({
+    baseSec: 0,
+    capturedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    playing: false,
+    hasTelemetry: false,
+  });
   const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const isAnimeMovie = currentTitle.kind === 'Anime' && currentTitle.format === 'MOVIE';
@@ -178,7 +223,183 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setFrameLoaded(false);
     setStallPromptDismissed(false);
     setShowStallHint(false);
-  }, [activeStreamKey]);
+    setSubHasTelemetry(false);
+    setSubPlaying(false);
+    subClockRef.current = {
+      baseSec: lockedResumeSeconds,
+      capturedAt: performance.now(),
+      playing: false,
+      hasTelemetry: false,
+    };
+  }, [activeStreamKey, lockedResumeSeconds]);
+
+  useEffect(() => {
+    saveArabicSubtitlePrefs({ enabled: arSubEnabled, size: arSubSize });
+  }, [arSubEnabled, arSubSize]);
+
+  const syncSubClock = useCallback((rawSec: unknown, playingState: boolean, fromTelemetry = true) => {
+    const num = Number(rawSec);
+    const hasTime = Number.isFinite(num) && num >= 0;
+    const prev = subClockRef.current;
+    const now = performance.now();
+    const currentEstimated = prev.playing ? prev.baseSec + (now - prev.capturedAt) / 1000 : prev.baseSec;
+    subClockRef.current = {
+      baseSec: hasTime ? num : currentEstimated,
+      capturedAt: now,
+      playing: playingState,
+      hasTelemetry: prev.hasTelemetry || fromTelemetry,
+    };
+    if (fromTelemetry) setSubHasTelemetry(true);
+    setSubPlaying(playingState);
+  }, []);
+
+  const allArTracks = useMemo(() => [...arLocalTracks, ...arTracks], [arLocalTracks, arTracks]);
+
+  // Reset remote & local tracks/cues cleanly when switching title, season, or episode
+  useEffect(() => {
+    setArTracks([]);
+    setArLocalTracks([]);
+    setArCues([]);
+    setArOffsetSec(0);
+    setArSelectedTrackId('');
+    setArTracksNote('');
+  }, [
+    currentTitle.kind,
+    currentTitle.apiId,
+    currentTitle.anilistId,
+    currentTitle.season,
+    currentTitle.episode,
+  ]);
+
+  // Fetch Arabic external subtitle tracks when enabled or when Arabic CC panel is opened
+  useEffect(() => {
+    if (!arSubEnabled && !arSubPanelOpen) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    setArTracksLoading(true);
+    setArTracksNote('');
+
+    fetchArabicSubtitleTracks(lockedTitleForUrl, controller.signal)
+      .then((found) => {
+        if (cancelled) return;
+        setArTracks(found);
+        setArSelectedTrackId((prev) => {
+          if (prev && (prev.startsWith('local:') || found.some((t) => t.id === prev))) return prev;
+          return found[0]?.id || '';
+        });
+        if (!found.length) {
+          setArTracksNote('No online Arabic match found for this episode yet — upload any .SRT / .VTT file below.');
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
+          setArTracks([]);
+          setArTracksNote('Could not reach subtitle index. You can still upload a local .SRT / .VTT file.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setArTracksLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [arSubEnabled, arSubPanelOpen, lockedTitleForUrl]);
+
+  // Load cues for the selected Arabic subtitle track
+  useEffect(() => {
+    const selected = allArTracks.find((t) => t.id === arSelectedTrackId);
+    if (!selected) {
+      setArCues([]);
+      return;
+    }
+    if (selected.source === 'Local file') {
+      setArCues(arLocalCuesRef.current[selected.id] || []);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setArCuesLoading(true);
+    fetchAndParseSubtitleTrack(selected.url, controller.signal)
+      .then((cues) => {
+        if (!cancelled) {
+          setArCues(cues);
+          if (!cues.length) {
+            setArTracksNote('That subtitle file had no readable lines. Try another track below.');
+          }
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
+          setArCues([]);
+          setArTracksNote('Failed to load that subtitle file. Try another track.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setArCuesLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [arSelectedTrackId, allArTracks]);
+
+  // High-frequency local ticker while subtitles are active
+  useEffect(() => {
+    if (!arSubEnabled || arCues.length === 0) return;
+    const id = window.setInterval(() => {
+      setSubClockTick((n) => (n + 1) % 100000);
+    }, 150);
+    return () => window.clearInterval(id);
+  }, [arSubEnabled, arCues.length]);
+
+  const currentVideoTimeForSub = useMemo(() => {
+    void subClockTick;
+    const c = subClockRef.current;
+    const elapsed = c.playing ? (performance.now() - c.capturedAt) / 1000 : 0;
+    return Math.max(0, c.baseSec + elapsed);
+  }, [subClockTick, subPlaying]);
+
+  const activeArabicCue = useMemo(() => {
+    if (!arSubEnabled || !arCues.length) return null;
+    return findActiveSubtitleCue(arCues, currentVideoTimeForSub + arOffsetSec);
+  }, [arSubEnabled, arCues, currentVideoTimeForSub, arOffsetSec]);
+
+  const handleLocalSubtitleUpload = useCallback(
+    async (file: File | null | undefined) => {
+      if (!file) return;
+      try {
+        const buffer = await file.arrayBuffer();
+        const text = decodeSubtitleBytes(buffer);
+        const cues = parseSubtitlesText(text);
+        if (!cues.length) {
+          onShowToast('Could not read any subtitle cues from that file.');
+          return;
+        }
+        const id = `local:${file.name}:${Date.now()}`;
+        arLocalCuesRef.current[id] = cues;
+        const cleanName = file.name.replace(/\.(srt|vtt)$/i, '');
+        const track: ExternalSubtitleTrack = {
+          id,
+          label: `Local · ${cleanName.slice(0, 28)}`,
+          releaseName: file.name,
+          url: id,
+          lang: 'ar',
+          source: 'Local file',
+        };
+        setArLocalTracks((prev) => [track, ...prev]);
+        setArSelectedTrackId(id);
+        setArSubEnabled(true);
+        setArTracksNote('');
+        onShowToast(`Loaded ${cues.length} subtitle lines from ${file.name}`);
+      } catch {
+        onShowToast('Could not read that subtitle file.');
+      }
+    },
+    [onShowToast]
+  );
 
   useEffect(() => {
     if (!embedded || !effectiveInfo.url || playbackConfirmed || stallPromptDismissed) {
@@ -358,6 +579,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const eventName = String(data.event || '').toLowerCase();
         if (!['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) return;
         setPlaybackConfirmed(true);
+        syncSubClock(data.currentTime ?? data.timestamp, eventName !== 'pause' && eventName !== 'ended');
         onProgressTick(
           {
             season: data.season,
@@ -377,6 +599,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const status = String(info.event || '').toLowerCase();
         if (!['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(status)) return;
         setPlaybackConfirmed(true);
+        syncSubClock(info.currentTime, status !== 'pause' && status !== 'ended');
         onProgressTick(
           {
             season: info.season,
@@ -399,6 +622,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           msg.type === 'vidrift:paused' ||
           msg.type === 'vidrift:ended'
         ) {
+          syncSubClock(msg.currentTime, msg.type === 'vidrift:progress');
           onProgressTick(msg, msg.type !== 'vidrift:progress');
         }
         if (msg.type === 'vidrift:ended') triggerEnded();
@@ -418,6 +642,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         if (String(info.tmdb || '') !== String(currentTitle.apiId) || info.mediaType !== expected) return;
         const status = String(detail.player_status || '').toLowerCase();
         setPlaybackConfirmed(true);
+        syncSubClock(detail.player_progress, status !== 'paused' && status !== 'ended' && status !== 'completed');
         onProgressTick(
           {
             season: info.season,
@@ -445,6 +670,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         }
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
+          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended');
           onProgressTick(
             {
               season: data.season,
@@ -466,6 +692,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const eventName = String(data.event || '').toLowerCase();
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
+          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended');
           onProgressTick(
             {
               season: data.season,
@@ -486,6 +713,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const eventName = String(payload.event || '').toLowerCase();
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
+          syncSubClock(payload.currentTime, eventName !== 'pause' && eventName !== 'ended');
           onProgressTick(
             {
               currentTime: payload.currentTime,
@@ -502,6 +730,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const eventName = String(msg.event || '').toLowerCase();
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
+          syncSubClock(msg.currentTime, eventName !== 'pause' && eventName !== 'ended');
           onProgressTick(
             {
               currentTime: msg.currentTime,
@@ -520,6 +749,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const data = msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, any>) : {};
         if (['play', 'pause', 'progress', 'timeupdate', 'seeked', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
+          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended');
           onProgressTick(
             {
               currentTime: data.currentTime,
@@ -535,6 +765,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (event.origin === 'https://megavid.buzz' && effectiveSource === 'megavid') {
         if (msg.type === 'watching-log') {
           setPlaybackConfirmed(true);
+          syncSubClock(msg.currentTime, true);
           onProgressTick(
             {
               currentTime: msg.currentTime,
@@ -546,6 +777,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         }
         if (msg.channel === 'kisskh' && String(msg.event || '').toLowerCase() === 'complete') {
           setPlaybackConfirmed(true);
+          syncSubClock(undefined, false);
           triggerEnded();
         }
       }
@@ -553,7 +785,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [effectiveSource, currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, onProgressTick, triggerEnded, advanceToNextEpisode, onBack]);
+  }, [effectiveSource, currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, onProgressTick, syncSubClock, triggerEnded, advanceToNextEpisode, onBack]);
 
   // Fullscreen sync
   useEffect(() => {
@@ -899,6 +1131,28 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             )}
 
+            {/* Live Synced External Arabic Subtitle Overlay (visible in split, theater & fullscreen) */}
+            {arSubEnabled && activeArabicCue && embedded && (
+              <div
+                aria-live="off"
+                className="pointer-events-none select-none absolute inset-x-4 sm:inset-x-10 bottom-11 sm:bottom-14 z-30 flex justify-center"
+              >
+                <div
+                  dir="rtl"
+                  lang="ar"
+                  className={`max-w-[94%] sm:max-w-[82%] rounded-lg bg-black/80 px-3.5 py-1.5 sm:px-4 sm:py-2 text-center font-semibold text-white whitespace-pre-line shadow-[0_6px_24px_rgba(0,0,0,0.9)] backdrop-blur-[2px] leading-relaxed ${
+                    arSubSize === 'sm'
+                      ? 'text-xs sm:text-sm xl:text-base'
+                      : arSubSize === 'lg'
+                        ? 'text-base sm:text-xl xl:text-2xl 2xl:text-3xl'
+                        : 'text-sm sm:text-lg xl:text-xl'
+                  }`}
+                >
+                  {activeArabicCue.text}
+                </div>
+              </div>
+            )}
+
             {/* Automatic Next Episode Countdown Overlay */}
             {autoNextCountdown !== null && nextTarget && embedded && (
               <div
@@ -1131,6 +1385,32 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
                 <button
                   type="button"
+                  aria-expanded={arSubPanelOpen}
+                  onClick={() => {
+                    const nextOpen = !arSubPanelOpen;
+                    setArSubPanelOpen(nextOpen);
+                    if (nextOpen && !arSubEnabled) {
+                      setArSubEnabled(true);
+                    }
+                  }}
+                  title="External Arabic Subtitles (Films, Series & Anime)"
+                  className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    arSubEnabled
+                      ? 'border-[#e11d48]/70 bg-[#e11d48]/18 text-white'
+                      : arSubPanelOpen
+                        ? 'border-white/25 bg-[#1b1b24] text-white'
+                        : 'border-white/10 bg-[#16161d] text-[#d4ced0] hover:border-white/25 hover:text-white'
+                  }`}
+                >
+                  <Subtitles className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                  <span>Arabic CC</span>
+                  {arSubEnabled && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#fb7185]" aria-hidden="true" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   aria-expanded={streamHelpOpen}
                   onClick={() => setStreamHelpOpen((prev) => !prev)}
                   title="Playback help & troubleshooting"
@@ -1145,6 +1425,173 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* External Arabic Subtitles Controls Drawer */}
+            {arSubPanelOpen && (
+              <div
+                role="region"
+                aria-label="External Arabic subtitle controls"
+                className="rounded-xl border border-white/[0.1] bg-[#15151d] p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-xs xl:text-sm font-semibold text-white">
+                      External Arabic Subtitles
+                    </span>
+                    <span className="text-[11px] text-[#9e989a] tabular-nums">
+                      {arTracksLoading
+                        ? 'Searching Arabic tracks…'
+                        : arCuesLoading
+                          ? 'Loading subtitle cues…'
+                          : allArTracks.length > 0
+                            ? `${allArTracks.length} Arabic track${allArTracks.length === 1 ? '' : 's'} ready${arCues.length ? ` · ${arCues.length} lines` : ''}`
+                            : 'No auto-match'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={arSubEnabled}
+                      onClick={() => setArSubEnabled((prev) => !prev)}
+                      className={`min-h-[40px] rounded-lg px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                        arSubEnabled
+                          ? 'bg-[#e11d48] text-white'
+                          : 'border border-white/15 bg-[#1e1e28] text-[#d4ced0] hover:text-white'
+                      }`}
+                    >
+                      {arSubEnabled ? 'Overlay ON' : 'Overlay OFF'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleFullscreen}
+                      title="Use theater fullscreen (F) so external Arabic subtitles remain visible over fullscreen video"
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#1e1e28] px-3 text-xs font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+                    >
+                      {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                      <span>{isFullscreen ? 'Exit Full' : 'Full w/ Sub (F)'}</span>
+                    </button>
+
+                    <input
+                      ref={subFileInputRef}
+                      type="file"
+                      accept=".srt,.vtt,text/vtt,application/x-subrip"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleLocalSubtitleUpload(e.target.files?.[0]);
+                        e.currentTarget.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => subFileInputRef.current?.click()}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#1e1e28] px-3 text-xs font-medium text-[#e4dfe0] hover:border-[#fb7185]/60 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Upload className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                      <span>Load .SRT/.VTT</span>
+                    </button>
+                  </div>
+                </div>
+
+                {allArTracks.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {allArTracks.map((track) => {
+                      const active = track.id === arSelectedTrackId;
+                      return (
+                        <button
+                          key={track.id}
+                          type="button"
+                          onClick={() => {
+                            setArSelectedTrackId(track.id);
+                            setArSubEnabled(true);
+                          }}
+                          title={track.releaseName}
+                          className={`min-h-[38px] max-w-[260px] truncate rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'border-[#e11d48]/70 bg-[#e11d48]/18 text-white'
+                              : 'border-white/10 bg-[#1c1c25] text-[#b5afb2] hover:border-white/25 hover:text-white'
+                          }`}
+                        >
+                          {track.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {arTracksNote && (
+                  <p className="text-[11px] xl:text-xs text-[#c8b89a]">{arTracksNote}</p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-white/[0.06]">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-[#9e989a] mr-1">Sync offset:</span>
+                    {([-5, -0.5] as const).map((delta) => (
+                      <button
+                        key={delta}
+                        type="button"
+                        onClick={() => setArOffsetSec((v) => Number((v + delta).toFixed(1)))}
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        {delta}s
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setArOffsetSec(0)}
+                      className="min-h-[34px] rounded-md border border-white/10 bg-[#121218] px-2.5 font-semibold text-white tabular-nums cursor-pointer"
+                      title="Reset timing offset to 0s"
+                    >
+                      {arOffsetSec > 0 ? `+${arOffsetSec.toFixed(1)}s` : `${arOffsetSec.toFixed(1)}s`}
+                    </button>
+                    {([0.5, 5] as const).map((delta) => (
+                      <button
+                        key={delta}
+                        type="button"
+                        onClick={() => setArOffsetSec((v) => Number((v + delta).toFixed(1)))}
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        +{delta}s
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="text-[#9e989a] tabular-nums">
+                      {subHasTelemetry
+                        ? `Auto-synced · ${formatPlaybackTime(currentVideoTimeForSub)}`
+                        : `Timer ${formatPlaybackTime(currentVideoTimeForSub)}`}
+                    </span>
+                    {!subHasTelemetry && (
+                      <button
+                        type="button"
+                        onClick={() => syncSubClock(undefined, !subPlaying, false)}
+                        className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[#fb7185]/40 bg-[#e11d48]/15 px-2.5 font-semibold text-white cursor-pointer"
+                      >
+                        {subPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                        <span>{subPlaying ? 'Pause timer' : 'Start timer'}</span>
+                      </button>
+                    )}
+
+                    <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#121218] p-0.5">
+                      {(['sm', 'md', 'lg'] as const).map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setArSubSize(sz)}
+                          className={`min-h-[30px] rounded-md px-2 text-[11px] font-semibold uppercase cursor-pointer ${
+                            arSubSize === sz ? 'bg-[#e11d48] text-white' : 'text-[#9e989a] hover:text-white'
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <p className={`text-xs xl:text-sm leading-relaxed ${!effectiveInfo.url ? 'text-[#fda4af]' : 'text-[#958f93]'}`}>
               {statusText}
