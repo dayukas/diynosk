@@ -151,7 +151,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
       <div
         className={`relative z-10 aspect-[2/3] ${
           rank ? 'flex-1 min-w-0' : 'w-full'
-        } overflow-hidden rounded-lg border bg-[#121216] transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+        } overflow-hidden rounded-lg border bg-[#121216] transition-[transform,border-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
           selectable && selected
             ? 'border-[#e11d48] ring-2 ring-[#e11d48]/70 shadow-[0_14px_34px_rgba(225,29,72,0.28)]'
             : 'border-white/[0.08] group-hover:-translate-y-1 group-hover:border-white/25 group-hover:shadow-[0_18px_40px_rgba(0,0,0,0.65)] group-focus-visible:-translate-y-1 group-focus-visible:border-white/50'

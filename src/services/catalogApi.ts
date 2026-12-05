@@ -86,6 +86,46 @@ export function writeSessionApiCache(key: string, data: unknown): void {
   }
 }
 
+function readPersistentFeedCache<T = any>(key: string, maxAgeMs = 1000 * 60 * 30): T | null {
+  try {
+    const raw = localStorage.getItem('diynosk-feed-v1:' + key);
+    if (!raw) return null;
+    const entry = JSON.parse(raw);
+    if (!entry || Date.now() - Number(entry.savedAt) > maxAgeMs) {
+      return null;
+    }
+    return entry.data as T;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistentFeedCache(key: string, data: unknown): void {
+  try {
+    localStorage.setItem('diynosk-feed-v1:' + key, JSON.stringify({ savedAt: Date.now(), data }));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function getInstantHomeSnapshot(): {
+  tmdb: MediaItem[];
+  anime: MediaItem[];
+  topRated: MediaItem[];
+  newAndAiring: MediaItem[];
+  upcoming: MediaItem[];
+} {
+  const readFeed = (key: string) =>
+    readSessionApiCache<MediaItem[]>(key) || readPersistentFeedCache<MediaItem[]>(key, 1000 * 60 * 60 * 12) || [];
+  return {
+    tmdb: readFeed('home-tmdb'),
+    anime: readFeed('home-anime'),
+    topRated: readFeed('home-top-rated-v1'),
+    newAndAiring: readFeed('home-new-airing-v1'),
+    upcoming: readFeed('home-upcoming-v1'),
+  };
+}
+
 export function isAdultAnimeItem(item?: Partial<MediaItem> | null): boolean {
   if (item?.kind !== 'Anime') return false;
   const genres = (item.genres || []).map((v) => String(v).trim().toLowerCase());
@@ -252,6 +292,7 @@ export async function fetchHomeTMDB(signal?: AbortSignal): Promise<MediaItem[]> 
   const data = await apiJSON(`https://api.themoviedb.org/3/trending/all/week?${params}`, {}, signal);
   const items = (data.results || []).map(normalizeTMDB).filter(Boolean) as MediaItem[];
   writeSessionApiCache('home-tmdb', items);
+  if (items.length) writePersistentFeedCache('home-tmdb', items);
   return items;
 }
 
@@ -272,6 +313,7 @@ export async function fetchHomeAnime(signal?: AbortSignal): Promise<MediaItem[]>
   if (data.errors?.length) throw new Error('AniList GraphQL error');
   const items = (data.data?.Page?.media || []).map(normalizeAniList).filter(Boolean) as MediaItem[];
   writeSessionApiCache('home-anime', items);
+  if (items.length) writePersistentFeedCache('home-anime', items);
   return items;
 }
 
@@ -984,7 +1026,10 @@ export async function fetchTopRatedTMDB(signal?: AbortSignal): Promise<MediaItem
     if (series[i]) mixed.push({ ...series[i], spotlightLabel: 'Top Rated' });
   }
   const unique = mergeApiFeedItems([], mixed).slice(0, 20);
-  if (unique.length) writeSessionApiCache('home-top-rated-v1', unique);
+  if (unique.length) {
+    writeSessionApiCache('home-top-rated-v1', unique);
+    writePersistentFeedCache('home-top-rated-v1', unique);
+  }
   return unique;
 }
 
@@ -1048,7 +1093,10 @@ export async function fetchNewAndAiring(signal?: AbortSignal): Promise<MediaItem
     if (series[i]) mixed.push(series[i]);
   }
   const unique = mergeApiFeedItems([], mixed).slice(0, 24);
-  if (unique.length) writeSessionApiCache('home-new-airing-v1', unique);
+  if (unique.length) {
+    writeSessionApiCache('home-new-airing-v1', unique);
+    writePersistentFeedCache('home-new-airing-v1', unique);
+  }
   return unique;
 }
 
@@ -1070,7 +1118,10 @@ export async function fetchUpcomingTMDB(signal?: AbortSignal): Promise<MediaItem
     .filter(Boolean)
     .map((item: MediaItem) => ({ ...item, spotlightLabel: 'Coming Soon', statusCue: 'Upcoming' }))
     .slice(0, 8);
-  if (items.length) writeSessionApiCache('home-upcoming-v1', items);
+  if (items.length) {
+    writeSessionApiCache('home-upcoming-v1', items);
+    writePersistentFeedCache('home-upcoming-v1', items);
+  }
   return items;
 }
 

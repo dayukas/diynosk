@@ -81,23 +81,14 @@
   animation-play-state: paused;
 }
 
-@keyframes nav-crimson-sweep {
-  0% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
+.nav-active-bar {
+  background: linear-gradient(90deg, #be123c, #e11d48, #fb7185);
+  box-shadow: 0 0 12px rgba(225, 29, 72, 0.78);
 }
 
-.nav-active-bar {
-  background: linear-gradient(90deg, #be123c, #e11d48, #fb7185, #e11d48, #be123c);
-  background-size: 220% 100%;
-  animation: nav-crimson-sweep 3.2s ease-in-out infinite;
-  box-shadow: 0 0 12px rgba(225, 29, 72, 0.85);
+.home-section {
+  content-visibility: auto;
+  contain-intrinsic-size: 360px;
 }
 
 @keyframes heart-pop {

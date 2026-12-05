@@ -16,20 +16,21 @@ import {
   getCachedExplicitAnime,
   getCategoryFeedPageState,
   getExplicitAnimePageState,
+  getInstantHomeSnapshot,
   isAdultAnimeItem,
   mergeApiFeedItems,
   searchCatalog,
 } from './services/catalogApi';
-import {
-  buildBoundedCloudPayload,
-  mergeCloudAndLocalLibrary,
-  observeAuth,
-  saveUserLibraryToCloud,
-  signInWithGoogle,
-  signOutAccount,
-  subscribeUserLibrary,
-  type CloudLibrarySnapshot,
-} from './services/firebase';
+import type { CloudLibrarySnapshot } from './services/firebase';
+
+type FirebaseModule = typeof import('./services/firebase');
+let firebaseModPromise: Promise<FirebaseModule> | null = null;
+const loadFirebaseModule = () => {
+  if (!firebaseModPromise) {
+    firebaseModPromise = import('./services/firebase');
+  }
+  return firebaseModPromise;
+};
 import {
   buildBackupPayload,
   episodeWatchEntryKey,
@@ -136,16 +137,26 @@ function isLikelyTvScreen(): boolean {
 }
 
 export default function App() {
+  const initialHomeSnapshotRef = useRef<ReturnType<typeof getInstantHomeSnapshot> | null>(null);
+  if (!initialHomeSnapshotRef.current) {
+    initialHomeSnapshotRef.current = getInstantHomeSnapshot();
+  }
+  const snap0 = initialHomeSnapshotRef.current;
+
   // Home feed state
-  const [tmdbItems, setTmdbItems] = useState<MediaItem[]>([]);
-  const [animeItems, setAnimeItems] = useState<MediaItem[]>([]);
-  const [topRatedItems, setTopRatedItems] = useState<MediaItem[]>([]);
-  const [newAndAiringItems, setNewAndAiringItems] = useState<MediaItem[]>([]);
-  const [upcomingItems, setUpcomingItems] = useState<MediaItem[]>([]);
+  const [tmdbItems, setTmdbItems] = useState<MediaItem[]>(() => snap0.tmdb);
+  const [animeItems, setAnimeItems] = useState<MediaItem[]>(() => snap0.anime);
+  const [topRatedItems, setTopRatedItems] = useState<MediaItem[]>(() => snap0.topRated);
+  const [newAndAiringItems, setNewAndAiringItems] = useState<MediaItem[]>(() => snap0.newAndAiring);
+  const [upcomingItems, setUpcomingItems] = useState<MediaItem[]>(() => snap0.upcoming);
   const [curatedMood, setCuratedMood] = useState<'top-rated' | 'action-scifi' | 'mystery-thriller'>('top-rated');
   const [categoryItems, setCategoryItems] = useState<MediaItem[]>([]);
-  const [homeLoading, setHomeLoading] = useState(true);
-  const [homeStatus, setHomeStatus] = useState('Loading live titles from TMDB and AniList…');
+  const [homeLoading, setHomeLoading] = useState(() => snap0.tmdb.length === 0 && snap0.anime.length === 0);
+  const [homeStatus, setHomeStatus] = useState(() =>
+    snap0.tmdb.length || snap0.anime.length
+      ? `Live catalogue · ${snap0.tmdb.length} films and series · ${snap0.anime.length} anime titles`
+      : 'Loading live titles from TMDB and AniList…'
+  );
   const [homeStatusError, setHomeStatusError] = useState(false);
 
   // Navigation & view state
@@ -252,50 +263,85 @@ export default function App() {
     });
   }, []);
 
-  // Load initial Home feeds
+  // Load initial Home feeds progressively so Hero & primary rail render immediately
   const loadHome = useCallback(async () => {
-    setHomeLoading(true);
+    const hasWarm =
+      (initialHomeSnapshotRef.current?.tmdb.length ?? 0) > 0 ||
+      (initialHomeSnapshotRef.current?.anime.length ?? 0) > 0;
+    if (!hasWarm) {
+      setHomeLoading(true);
+      setHomeStatus('Loading live films, series, and anime…');
+    }
     setHomeStatusError(false);
-    setHomeStatus('Loading live films, series, and anime…');
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15000);
 
     try {
-      const [tmdbRes, animeRes, topRatedRes, airingRes, upcomingRes] = await Promise.allSettled([
-        fetchHomeTMDB(controller.signal),
-        fetchHomeAnime(controller.signal),
-        fetchTopRatedTMDB(controller.signal),
-        fetchNewAndAiring(controller.signal),
-        fetchUpcomingTMDB(controller.signal),
+      const tmdbPromise = fetchHomeTMDB(controller.signal).then((items) => {
+        if (!controller.signal.aborted && items.length) {
+          setTmdbItems(items);
+          setHomeLoading(false);
+          rememberTitles(items);
+        }
+        return items;
+      });
+      const animePromise = fetchHomeAnime(controller.signal).then((items) => {
+        if (!controller.signal.aborted && items.length) {
+          setAnimeItems(items);
+          setHomeLoading(false);
+          rememberTitles(items);
+        }
+        return items;
+      });
+      const topRatedPromise = fetchTopRatedTMDB(controller.signal).then((items) => {
+        if (!controller.signal.aborted && items.length) {
+          setTopRatedItems(items);
+          rememberTitles(items);
+        }
+        return items;
+      });
+      const airingPromise = fetchNewAndAiring(controller.signal).then((items) => {
+        if (!controller.signal.aborted && items.length) {
+          setNewAndAiringItems(items);
+          rememberTitles(items);
+        }
+        return items;
+      });
+      const upcomingPromise = fetchUpcomingTMDB(controller.signal).then((items) => {
+        if (!controller.signal.aborted && items.length) {
+          setUpcomingItems(items);
+          rememberTitles(items);
+        }
+        return items;
+      });
+
+      const [tmdbRes, animeRes] = await Promise.allSettled([
+        tmdbPromise,
+        animePromise,
+        topRatedPromise,
+        airingPromise,
+        upcomingPromise,
       ]);
       const tmdb = tmdbRes.status === 'fulfilled' ? tmdbRes.value : [];
       const anime = animeRes.status === 'fulfilled' ? animeRes.value : [];
-      const topRated = topRatedRes.status === 'fulfilled' ? topRatedRes.value : [];
-      const airing = airingRes.status === 'fulfilled' ? airingRes.value : [];
-      const upcoming = upcomingRes.status === 'fulfilled' ? upcomingRes.value : [];
 
-      setTmdbItems(tmdb);
-      setAnimeItems(anime);
-      setTopRatedItems(topRated);
-      setNewAndAiringItems(airing);
-      setUpcomingItems(upcoming);
-      rememberTitles([...tmdb, ...anime, ...topRated, ...airing, ...upcoming]);
-
-      if (tmdbRes.status === 'rejected' && animeRes.status === 'rejected') {
+      if (tmdbRes.status === 'rejected' && animeRes.status === 'rejected' && !hasWarm) {
         setHomeStatus('Could not load live titles. Check your connection, then retry.');
         setHomeStatusError(true);
-      } else if (tmdbRes.status === 'rejected') {
+      } else if (tmdbRes.status === 'rejected' && !hasWarm) {
         setHomeStatus(`TMDB is unavailable; showing ${anime.length} live anime titles.`);
         setHomeStatusError(true);
-      } else if (animeRes.status === 'rejected') {
+      } else if (animeRes.status === 'rejected' && !hasWarm) {
         setHomeStatus(`Showing ${tmdb.length} live TMDB titles. AniList is temporarily unavailable.`);
         setHomeStatusError(true);
-      } else {
+      } else if (tmdb.length || anime.length) {
         setHomeStatus(`Live catalogue · ${tmdb.length} films and series · ${anime.length} anime titles`);
       }
     } catch {
-      setHomeStatus('Could not load live titles. Check your connection, then retry.');
-      setHomeStatusError(true);
+      if (!hasWarm) {
+        setHomeStatus('Could not load live titles. Check your connection, then retry.');
+        setHomeStatusError(true);
+      }
     } finally {
       window.clearTimeout(timeout);
       setHomeLoading(false);
@@ -833,127 +879,161 @@ export default function App() {
   };
 
   useEffect(() => {
-    return observeAuth((nextUser) => {
-      setUser(nextUser);
-      if (!nextUser) {
-        cloudHydratedRef.current = false;
-        cloudExistsRef.current = false;
-        lastSyncedSigRef.current = '';
-        setCloudSyncing(false);
-      }
-    });
+    let active = true;
+    let unsub: (() => void) | undefined;
+
+    const initAuth = () => {
+      void loadFirebaseModule()
+        .then((fb) => {
+          if (!active) return;
+          unsub = fb.observeAuth((nextUser) => {
+            setUser(nextUser);
+            if (!nextUser) {
+              cloudHydratedRef.current = false;
+              cloudExistsRef.current = false;
+              lastSyncedSigRef.current = '';
+              setCloudSyncing(false);
+            }
+          });
+        })
+        .catch(() => {
+          // Offline or blocked Firebase; local storage continues normally
+        });
+    };
+
+    const timer = window.setTimeout(initAuth, 120);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      unsub?.();
+    };
   }, []);
 
   useEffect(() => {
     if (!user) return;
+    let active = true;
+    let unsub: (() => void) | undefined;
     setCloudSyncing(true);
-    const unsub = subscribeUserLibrary(
-      user.uid,
-      (remote) => {
-        if (!cloudHydratedRef.current) {
-          cloudHydratedRef.current = true;
-          cloudExistsRef.current = Boolean(remote);
-          const merged = mergeCloudAndLocalLibrary(
-            latestLocalSnapshotRef.current,
-            remote || {
-              watching: [],
-              later: [],
-              favorites: [],
-              history: [],
-              continueProgress: {},
-              watchedEpisodes: {},
-              titleCache: {},
+
+    void loadFirebaseModule()
+      .then((fb) => {
+        if (!active) return;
+        unsub = fb.subscribeUserLibrary(
+          user.uid,
+          (remote) => {
+            if (!cloudHydratedRef.current) {
+              cloudHydratedRef.current = true;
+              cloudExistsRef.current = Boolean(remote);
+              const merged = fb.mergeCloudAndLocalLibrary(
+                latestLocalSnapshotRef.current,
+                remote || {
+                  watching: [],
+                  later: [],
+                  favorites: [],
+                  history: [],
+                  continueProgress: {},
+                  watchedEpisodes: {},
+                  titleCache: {},
+                }
+              );
+              const boundedMerged = fb.buildBoundedCloudPayload(merged);
+              const mergedSig = JSON.stringify(boundedMerged);
+              const remoteSig = remote ? JSON.stringify(fb.buildBoundedCloudPayload(remote)) : '';
+
+              lastSyncedSigRef.current = mergedSig;
+
+              const wSet = new Set(boundedMerged.watching);
+              const lSet = new Set(boundedMerged.later);
+              const fSet = new Set(boundedMerged.favorites);
+              const hSet = new Set(boundedMerged.history);
+              saveList('watching', wSet);
+              saveList('later', lSet);
+              saveList('favorites', fSet);
+              saveList('history', hSet);
+              saveContinueProgress(boundedMerged.continueProgress);
+              saveEpisodeWatchState(boundedMerged.watchedEpisodes);
+              saveTitleCache(boundedMerged.titleCache);
+
+              setWatchingSet(wSet);
+              setLaterSet(lSet);
+              setFavoritesSet(fSet);
+              setHistorySet(hSet);
+              setContinueProgress(boundedMerged.continueProgress);
+              setWatchedMap(boundedMerged.watchedEpisodes);
+              setTitleCache(boundedMerged.titleCache);
+
+              if (!remote || mergedSig !== remoteSig) {
+                void fb
+                  .saveUserLibraryToCloud(user.uid, boundedMerged, Boolean(remote))
+                  .then(() => {
+                    cloudExistsRef.current = true;
+                  })
+                  .catch(() => {
+                    showToast('Cloud sync failed. Changes saved locally.');
+                  })
+                  .finally(() => setCloudSyncing(false));
+              } else {
+                setCloudSyncing(false);
+              }
+              return;
             }
-          );
-          const boundedMerged = buildBoundedCloudPayload(merged);
-          const mergedSig = JSON.stringify(boundedMerged);
-          const remoteSig = remote ? JSON.stringify(buildBoundedCloudPayload(remote)) : '';
 
-          lastSyncedSigRef.current = mergedSig;
+            if (!remote) {
+              setCloudSyncing(false);
+              return;
+            }
 
-          const wSet = new Set(boundedMerged.watching);
-          const lSet = new Set(boundedMerged.later);
-          const fSet = new Set(boundedMerged.favorites);
-          const hSet = new Set(boundedMerged.history);
-          saveList('watching', wSet);
-          saveList('later', lSet);
-          saveList('favorites', fSet);
-          saveList('history', hSet);
-          saveContinueProgress(boundedMerged.continueProgress);
-          saveEpisodeWatchState(boundedMerged.watchedEpisodes);
-          saveTitleCache(boundedMerged.titleCache);
+            const boundedRemote = fb.buildBoundedCloudPayload(remote);
+            const remoteSig = JSON.stringify(boundedRemote);
+            if (remoteSig === lastSyncedSigRef.current) {
+              setCloudSyncing(false);
+              return;
+            }
 
-          setWatchingSet(wSet);
-          setLaterSet(lSet);
-          setFavoritesSet(fSet);
-          setHistorySet(hSet);
-          setContinueProgress(boundedMerged.continueProgress);
-          setWatchedMap(boundedMerged.watchedEpisodes);
-          setTitleCache(boundedMerged.titleCache);
+            lastSyncedSigRef.current = remoteSig;
+            const wSet = new Set(boundedRemote.watching);
+            const lSet = new Set(boundedRemote.later);
+            const fSet = new Set(boundedRemote.favorites);
+            const hSet = new Set(boundedRemote.history);
+            saveList('watching', wSet);
+            saveList('later', lSet);
+            saveList('favorites', fSet);
+            saveList('history', hSet);
+            saveContinueProgress(boundedRemote.continueProgress);
+            saveEpisodeWatchState(boundedRemote.watchedEpisodes);
+            setTitleCache((prev) => {
+              const combined = { ...prev, ...boundedRemote.titleCache };
+              saveTitleCache(combined);
+              return combined;
+            });
 
-          if (!remote || mergedSig !== remoteSig) {
-            void saveUserLibraryToCloud(user.uid, boundedMerged, Boolean(remote))
-              .then(() => {
-                cloudExistsRef.current = true;
-              })
-              .catch(() => {
-                showToast('Cloud sync failed. Changes saved locally.');
-              })
-              .finally(() => setCloudSyncing(false));
-          } else {
+            setWatchingSet(wSet);
+            setLaterSet(lSet);
+            setFavoritesSet(fSet);
+            setHistorySet(hSet);
+            setContinueProgress(boundedRemote.continueProgress);
+            setWatchedMap(boundedRemote.watchedEpisodes);
             setCloudSyncing(false);
+          },
+          () => {
+            setCloudSyncing(false);
+            showToast('Could not read cloud library. Using local storage.');
           }
-          return;
-        }
-
-        if (!remote) {
-          setCloudSyncing(false);
-          return;
-        }
-
-        const boundedRemote = buildBoundedCloudPayload(remote);
-        const remoteSig = JSON.stringify(boundedRemote);
-        if (remoteSig === lastSyncedSigRef.current) {
-          setCloudSyncing(false);
-          return;
-        }
-
-        lastSyncedSigRef.current = remoteSig;
-        const wSet = new Set(boundedRemote.watching);
-        const lSet = new Set(boundedRemote.later);
-        const fSet = new Set(boundedRemote.favorites);
-        const hSet = new Set(boundedRemote.history);
-        saveList('watching', wSet);
-        saveList('later', lSet);
-        saveList('favorites', fSet);
-        saveList('history', hSet);
-        saveContinueProgress(boundedRemote.continueProgress);
-        saveEpisodeWatchState(boundedRemote.watchedEpisodes);
-        setTitleCache((prev) => {
-          const combined = { ...prev, ...boundedRemote.titleCache };
-          saveTitleCache(combined);
-          return combined;
-        });
-
-        setWatchingSet(wSet);
-        setLaterSet(lSet);
-        setFavoritesSet(fSet);
-        setHistorySet(hSet);
-        setContinueProgress(boundedRemote.continueProgress);
-        setWatchedMap(boundedRemote.watchedEpisodes);
+        );
+      })
+      .catch(() => {
         setCloudSyncing(false);
-      },
-      () => {
-        setCloudSyncing(false);
-        showToast('Could not read cloud library. Using local storage.');
-      }
-    );
-    return () => unsub();
+      });
+
+    return () => {
+      active = false;
+      unsub?.();
+    };
   }, [user, showToast]);
 
   useEffect(() => {
     if (!user || !cloudHydratedRef.current) return;
-    const bounded = buildBoundedCloudPayload({
+    const snapshot: CloudLibrarySnapshot = {
       watching: [...watchingSet],
       later: [...laterSet],
       favorites: [...favoritesSet],
@@ -961,24 +1041,29 @@ export default function App() {
       continueProgress,
       watchedEpisodes: watchedMap,
       titleCache,
-    });
-    const sig = JSON.stringify(bounded);
-    if (sig === lastSyncedSigRef.current) return;
+    };
 
     const timer = window.setTimeout(() => {
-      setCloudSyncing(true);
-      lastSyncedSigRef.current = sig;
-      void saveUserLibraryToCloud(user.uid, bounded, cloudExistsRef.current)
-        .then(() => {
-          cloudExistsRef.current = true;
-        })
-        .catch(() => {
-          lastSyncedSigRef.current = '';
-          showToast('Cloud sync failed. Changes saved locally.');
-        })
-        .finally(() => {
-          setCloudSyncing(false);
-        });
+      void loadFirebaseModule().then((fb) => {
+        const bounded = fb.buildBoundedCloudPayload(snapshot);
+        const sig = JSON.stringify(bounded);
+        if (sig === lastSyncedSigRef.current) return;
+
+        setCloudSyncing(true);
+        lastSyncedSigRef.current = sig;
+        void fb
+          .saveUserLibraryToCloud(user.uid, bounded, cloudExistsRef.current)
+          .then(() => {
+            cloudExistsRef.current = true;
+          })
+          .catch(() => {
+            lastSyncedSigRef.current = '';
+            showToast('Cloud sync failed. Changes saved locally.');
+          })
+          .finally(() => {
+            setCloudSyncing(false);
+          });
+      });
     }, 900);
 
     return () => window.clearTimeout(timer);
@@ -987,7 +1072,8 @@ export default function App() {
   const handleSignIn = useCallback(async () => {
     setAuthBusy(true);
     try {
-      await signInWithGoogle();
+      const fb = await loadFirebaseModule();
+      await fb.signInWithGoogle();
       showToast('Signed in · Syncing library across devices');
     } catch (err: any) {
       const code = String(err?.code || '');
@@ -1004,7 +1090,8 @@ export default function App() {
   const handleSignOut = useCallback(async () => {
     setAuthBusy(true);
     try {
-      await signOutAccount();
+      const fb = await loadFirebaseModule();
+      await fb.signOutAccount();
       showToast('Signed out of cloud sync');
     } catch {
       showToast('Could not sign out right now.');
@@ -2295,7 +2382,7 @@ export default function App() {
 
                     {/* Top 10 Ranked Showcase */}
                     {topTenItems.length > 0 && (
-                      <section aria-label="Top 10 right now">
+                      <section aria-label="Top 10 right now" className="home-section">
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
@@ -2359,7 +2446,7 @@ export default function App() {
 
                     {/* New & Airing Now Shelf */}
                     {newAndAiringItems.length > 0 && (
-                      <section aria-label="New and airing now">
+                      <section aria-label="New and airing now" className="home-section">
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
@@ -2411,7 +2498,7 @@ export default function App() {
 
                     {/* Films & Series Shelf */}
                     {tmdbItems.length > 6 && (
-                      <section>
+                      <section className="home-section">
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
@@ -2446,7 +2533,7 @@ export default function App() {
 
                     {/* Curated by Mood / Genre Shelf */}
                     {curatedMoodItems.length > 0 && (
-                      <section aria-label="Curated by mood">
+                      <section aria-label="Curated by mood" className="home-section">
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                           <div className="flex min-w-0 flex-wrap items-center gap-3 sm:gap-4">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
@@ -2532,7 +2619,7 @@ export default function App() {
 
                     {/* Anime Shelf */}
                     {animeItems.length > 0 && (
-                      <section>
+                      <section className="home-section">
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">

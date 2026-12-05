@@ -71,7 +71,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
     let cancelled = false;
 
     const candidates: MediaItem[] = [];
-    for (let offset = 0; offset < Math.min(6, items.length); offset++) {
+    for (let offset = 0; offset < Math.min(2, items.length); offset++) {
       const candidate = items[(safeIndex + offset) % items.length];
       if (candidate?.kind === 'Anime') candidates.push(candidate);
     }
@@ -195,6 +195,8 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                 key={`mob-${rawBackdrop}`}
                 src={rawBackdrop}
                 alt=""
+                fetchPriority="high"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setBackdropError(true)}
                 className="h-full w-full object-cover object-[56%_20%] brightness-[1.06] contrast-[1.05]"
@@ -221,6 +223,8 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                 key={rawBackdrop}
                 src={rawBackdrop}
                 alt=""
+                fetchPriority="high"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onLoad={(e) => {
                   const img = e.currentTarget;
