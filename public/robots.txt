@@ -3,4 +3,4 @@ Allow: /
 Disallow: /library
 Disallow: /watch/
 
-Sitemap: /sitemap.xml
+Sitemap: https://diynosk.ds-yukas.workers.dev/sitemap.xml
