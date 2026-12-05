@@ -246,3 +246,57 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   }
 }
+
+const RECENT_SEARCHES_KEY = 'diynosk-recent-searches-v1';
+const MAX_RECENT_SEARCHES = 6;
+
+export function loadRecentSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map((x) => x.trim())
+      .slice(0, MAX_RECENT_SEARCHES);
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentSearch(query: string): string[] {
+  const clean = String(query || '').trim();
+  if (!clean) return loadRecentSearches();
+  const prev = loadRecentSearches();
+  const next = [clean, ...prev.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(
+    0,
+    MAX_RECENT_SEARCHES
+  );
+  try {
+    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
+export function removeRecentSearch(query: string): string[] {
+  const target = String(query || '').trim().toLowerCase();
+  const next = loadRecentSearches().filter((item) => item.toLowerCase() !== target);
+  try {
+    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
+export function clearRecentSearches(): string[] {
+  try {
+    localStorage.removeItem(RECENT_SEARCHES_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+  return [];
+}
+

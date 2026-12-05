@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Shuffle } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
   fetchCategoryFeed,
@@ -12,6 +12,7 @@ import {
   fetchNextExplicitAnimePage,
   fetchTopRatedTMDB,
   fetchUpcomingTMDB,
+  fetchWeeklyAiringSchedule,
   getCachedCategoryFeed,
   getCachedExplicitAnime,
   getCategoryFeedPageState,
@@ -33,20 +34,25 @@ const loadFirebaseModule = () => {
 };
 import {
   buildBackupPayload,
+  clearRecentSearches,
   episodeWatchEntryKey,
   episodeWatchIdentity,
   loadContinueProgress,
   loadEpisodeWatchState,
   loadList,
+  loadRecentSearches,
   loadTitleCache,
   parseBackupPayload,
+  removeRecentSearch,
   saveContinueProgress,
   saveEpisodeWatchState,
   saveList,
+  saveRecentSearch,
   saveTitleCache,
   type EpisodeWatchMap,
 } from './services/storage';
 import type {
+  AiringScheduleEntry,
   ContinueProgressEntry,
   CurrentPlayerTitle,
   DetailCastMember,
@@ -57,7 +63,7 @@ import type {
   PlayerSourceId,
   SortMode,
 } from './types/media';
-import { TopBar } from './components/TopBar';
+import { TopBar, type SearchQuickPick } from './components/TopBar';
 import { HeroShowcase } from './components/HeroShowcase';
 import { ContinueCard, MediaCard } from './components/MediaCard';
 import { FilterBar } from './components/FilterBar';
@@ -93,6 +99,9 @@ const LegalView = lazy(() =>
 );
 const NotFoundView = lazy(() =>
   import('./components/NotFoundView').then((m) => ({ default: m.NotFoundView }))
+);
+const AiringScheduleSection = lazy(() =>
+  import('./components/AiringScheduleSection').then((m) => ({ default: m.AiringScheduleSection }))
 );
 
 const GENRES = [
@@ -149,6 +158,7 @@ export default function App() {
   const [topRatedItems, setTopRatedItems] = useState<MediaItem[]>(() => snap0.topRated);
   const [newAndAiringItems, setNewAndAiringItems] = useState<MediaItem[]>(() => snap0.newAndAiring);
   const [upcomingItems, setUpcomingItems] = useState<MediaItem[]>(() => snap0.upcoming);
+  const [weeklySchedule, setWeeklySchedule] = useState<AiringScheduleEntry[]>(() => snap0.weeklySchedule);
   const [curatedMood, setCuratedMood] = useState<'top-rated' | 'action-scifi' | 'mystery-thriller'>('top-rated');
   const [categoryItems, setCategoryItems] = useState<MediaItem[]>([]);
   const [homeLoading, setHomeLoading] = useState(() => snap0.tmdb.length === 0 && snap0.anime.length === 0);
@@ -181,6 +191,7 @@ export default function App() {
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchPageActive, setSearchPageActive] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
   const [searchType, setSearchType] = useState<'All' | MediaKind>('All');
   const [searchGenre, setSearchGenre] = useState('All');
   const [searchYear, setSearchYear] = useState('All');
@@ -192,6 +203,7 @@ export default function App() {
   const [searchHasWarning, setSearchHasWarning] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const pendingSearchYearRef = useRef('');
+  const lastSurpriseTitleRef = useRef('');
 
   // Collections & progress
   const [watchingSet, setWatchingSet] = useState<Set<string>>(() => loadList('watching'));
@@ -314,6 +326,13 @@ export default function App() {
         }
         return items;
       });
+      const schedulePromise = fetchWeeklyAiringSchedule(controller.signal).then((entries) => {
+        if (!controller.signal.aborted && entries.length) {
+          setWeeklySchedule(entries);
+          rememberTitles(entries.map((entry) => entry.media));
+        }
+        return entries;
+      });
 
       const [tmdbRes, animeRes] = await Promise.allSettled([
         tmdbPromise,
@@ -321,6 +340,7 @@ export default function App() {
         topRatedPromise,
         airingPromise,
         upcomingPromise,
+        schedulePromise,
       ]);
       const tmdb = tmdbRes.status === 'fulfilled' ? tmdbRes.value : [];
       const anime = animeRes.status === 'fulfilled' ? animeRes.value : [];
@@ -672,6 +692,59 @@ export default function App() {
     }
     return map;
   }, [allBrowsePool, searchItems, titleCache]);
+
+  const becauseYouWatched = useMemo(() => {
+    const candidateAnchorTitles = [
+      ...continueEntries.map((entry) => entry.title),
+      ...[...historySet].reverse(),
+      ...[...favoritesSet].reverse(),
+    ];
+    let anchor: MediaItem | undefined;
+    for (const title of candidateAnchorTitles) {
+      const candidate = libraryLookup.get(title);
+      if (candidate && candidate.genres && candidate.genres.length > 0 && !isAdultAnimeItem(candidate)) {
+        anchor = candidate;
+        break;
+      }
+    }
+    if (!anchor) return null;
+
+    const anchorGenres = new Set(anchor.genres.map((g) => g.toLowerCase()));
+    const watchedOrSaved = new Set([
+      anchor.title,
+      ...watchingSet,
+      ...historySet,
+    ]);
+    const pool = mergeApiFeedItems(
+      [...tmdbItems, ...topRatedItems, ...newAndAiringItems],
+      animeItems.filter((i) => !isAdultAnimeItem(i))
+    );
+
+    const scored = pool
+      .filter((item) => !isAdultAnimeItem(item) && !watchedOrSaved.has(item.title))
+      .map((item) => {
+        const overlap = (item.genres || []).reduce(
+          (acc, g) => acc + (anchorGenres.has(g.toLowerCase()) ? 1 : 0),
+          0
+        );
+        const sameKindBonus = item.kind === anchor!.kind ? 2 : 0;
+        const ratingScore = Number(item.rating || 0) * 0.25;
+        return {
+          item,
+          overlap,
+          score: overlap * 3 + sameKindBonus + ratingScore,
+        };
+      })
+      .filter((entry) => entry.overlap > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.item);
+
+    if (scored.length < 3) return null;
+    return {
+      anchor,
+      items: scored.slice(0, 6),
+    };
+  }, [continueEntries, historySet, favoritesSet, libraryLookup, watchingSet, tmdbItems, topRatedItems, newAndAiringItems, animeItems]);
 
   // Collection toggles
   const toggleCollection = useCallback(
@@ -1387,6 +1460,7 @@ export default function App() {
     setAdvancedOpen(false);
     setSearchType(values.type);
     if (values.query) {
+      setRecentSearches(saveRecentSearch(values.query));
       setSearchGenre(values.genre);
       setSearchYear('All');
       pendingSearchYearRef.current = values.year;
@@ -1408,6 +1482,26 @@ export default function App() {
     setCurrentPage(1);
     setViewMode('home');
   };
+
+  const handleSurpriseMe = useCallback(() => {
+    const activePool = isFilteringHome && filteredBrowseItems.length > 0 ? filteredBrowseItems : allBrowsePool;
+    const safePool = activePool.filter((item) => !isAdultAnimeItem(item) && (item.poster || item.backdrop));
+    if (safePool.length === 0) {
+      showToast('Titles are still loading. Try again in a moment.');
+      return;
+    }
+    const acclaimed = safePool.filter((item) => Number(item.rating || 0) >= 7.0);
+    const basePool = acclaimed.length >= 4 ? acclaimed : safePool;
+    const filteredRepeat =
+      basePool.length > 1
+        ? basePool.filter((item) => item.title !== lastSurpriseTitleRef.current)
+        : basePool;
+    const pick = filteredRepeat[Math.floor(Math.random() * filteredRepeat.length)];
+    if (!pick) return;
+    lastSurpriseTitleRef.current = pick.title;
+    openDetails(pick);
+    showToast(`Surprise pick: ${pick.title}`);
+  }, [isFilteringHome, filteredBrowseItems, allBrowsePool, openDetails, showToast]);
 
   // Pagination logic for browse mode
   const canLoadMoreCategory = useMemo(() => {
@@ -1940,6 +2034,7 @@ export default function App() {
           searchResults={searchItems}
           searchLoading={searchLoading}
           searchPageActive={isSearchActive}
+          recentSearches={recentSearches}
           user={user}
           authBusy={authBusy}
           onSignIn={() => void handleSignIn()}
@@ -1952,11 +2047,39 @@ export default function App() {
             if (!val.trim()) setSearchPageActive(false);
           }}
           onSearchTypeChange={setSearchType}
-          onSelectSearchResult={(item) => openDetails(item)}
+          onSelectSearchResult={(item) => {
+            if (searchQuery.trim()) {
+              setRecentSearches(saveRecentSearch(searchQuery));
+            }
+            openDetails(item);
+          }}
           onSubmitSearch={() => {
             if (!searchQuery.trim()) return;
+            setRecentSearches(saveRecentSearch(searchQuery));
             setSearchPageActive(true);
             setViewMode('home');
+          }}
+          onSelectRecentSearch={(q) => {
+            setRecentSearches(saveRecentSearch(q));
+            setSearchQuery(q);
+            setSearchPageActive(true);
+            setViewMode('home');
+          }}
+          onRemoveRecentSearch={(q) => setRecentSearches(removeRecentSearch(q))}
+          onClearRecentSearches={() => setRecentSearches(clearRecentSearches())}
+          onSelectQuickPick={(pick: SearchQuickPick) => {
+            setSearchQuery('');
+            setSearchPageActive(false);
+            setBrowseType(pick.type);
+            setHomeTrendingBrowse(Boolean(pick.trendingBrowse));
+            setHomeGenre(pick.genre || 'All');
+            setHomeExplicit('All');
+            setHomeYear('All');
+            setHomeRating('0');
+            setHomeSort(pick.sort || 'trending');
+            setCurrentPage(1);
+            setViewMode('home');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           onOpenAdvancedSearch={() => setAdvancedOpen(true)}
           focusSearchNonce={focusSearchNonce}
@@ -2189,6 +2312,7 @@ export default function App() {
                         setHomeSort('trending');
                         setCurrentPage(1);
                       }}
+                      onSurpriseMe={handleSurpriseMe}
                     />
 
                     {browseType === 'Anime' && homeExplicit !== 'All' && (
@@ -2380,6 +2504,44 @@ export default function App() {
                       </section>
                     )}
 
+                    {/* Personalized "Because You Watched …" Shelf */}
+                    {becauseYouWatched && (
+                      <section aria-label={`Because you watched ${becauseYouWatched.anchor.title}`} className="home-section">
+                        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-baseline gap-3">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white truncate">
+                              Because you watched {becauseYouWatched.anchor.title}
+                            </h2>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a] shrink-0">
+                              Matched by genre
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleSurpriseMe}
+                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#121218] px-3 py-1.5 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/65 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <Shuffle className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                            <span>Surprise me</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {becauseYouWatched.items.map((item) => (
+                            <MediaCard
+                              key={`rec-${item.kind}-${item.id}`}
+                              item={item}
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              onOpenDetails={openDetails}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
                     {/* Top 10 Ranked Showcase */}
                     {topTenItems.length > 0 && (
                       <section aria-label="Top 10 right now" className="home-section">
@@ -2496,6 +2658,13 @@ export default function App() {
                       </section>
                     )}
 
+                    {/* Weekly Airing Schedule Shelf */}
+                    {weeklySchedule.length > 0 && (
+                      <Suspense fallback={null}>
+                        <AiringScheduleSection entries={weeklySchedule} onOpenDetails={openDetails} />
+                      </Suspense>
+                    )}
+
                     {/* Films & Series Shelf */}
                     {tmdbItems.length > 6 && (
                       <section className="home-section">
@@ -2572,33 +2741,43 @@ export default function App() {
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setHomeTrendingBrowse(true);
-                              setBrowseType('All');
-                              setHomeExplicit('All');
-                              setHomeYear('All');
-                              if (curatedMood === 'action-scifi') {
-                                setHomeGenre('Action');
-                                setHomeRating('0');
-                                setHomeSort('trending');
-                              } else if (curatedMood === 'mystery-thriller') {
-                                setHomeGenre('Thriller');
-                                setHomeRating('0');
-                                setHomeSort('trending');
-                              } else {
-                                setHomeGenre('All');
-                                setHomeRating('7.5');
-                                setHomeSort('rating');
-                              }
-                              setCurrentPage(1);
-                              window.scrollTo({ top: 0, behavior: 'smooth' });
-                            }}
-                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            Browse collection →
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleSurpriseMe}
+                              className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#121218] px-3 py-1.5 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/65 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Shuffle className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                              <span>Surprise me</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHomeTrendingBrowse(true);
+                                setBrowseType('All');
+                                setHomeExplicit('All');
+                                setHomeYear('All');
+                                if (curatedMood === 'action-scifi') {
+                                  setHomeGenre('Action');
+                                  setHomeRating('0');
+                                  setHomeSort('trending');
+                                } else if (curatedMood === 'mystery-thriller') {
+                                  setHomeGenre('Thriller');
+                                  setHomeRating('0');
+                                  setHomeSort('trending');
+                                } else {
+                                  setHomeGenre('All');
+                                  setHomeRating('7.5');
+                                  setHomeSort('rating');
+                                }
+                                setCurrentPage(1);
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              Browse collection →
+                            </button>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">

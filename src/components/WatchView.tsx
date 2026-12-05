@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Eye,
+  HelpCircle,
   LayoutGrid,
   List,
   Maximize2,
@@ -15,6 +16,7 @@ import {
   RectangleHorizontal,
   RotateCw,
   Share2,
+  SkipForward,
   X,
 } from 'lucide-react';
 import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId, TMDBEpisode, TMDBSeason } from '../types/media';
@@ -81,6 +83,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [frameLoaded, setFrameLoaded] = useState(false);
   const [stallPromptDismissed, setStallPromptDismissed] = useState(false);
   const [showStallHint, setShowStallHint] = useState(false);
+  const [streamHelpOpen, setStreamHelpOpen] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -182,12 +185,28 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setShowStallHint(false);
       return;
     }
-    const delay = frameLoaded ? 12000 : 15000;
+    const delay = frameLoaded ? 9000 : 11000;
     const timer = window.setTimeout(() => {
       setShowStallHint(true);
     }, delay);
     return () => window.clearTimeout(timer);
   }, [embedded, effectiveInfo.url, frameLoaded, playbackConfirmed, stallPromptDismissed, activeStreamKey]);
+
+  const handleTryNextServer = useCallback(() => {
+    if (!nextAvailableServer) return;
+    if (currentTitle.kind === 'Anime' && audioTrack === 'dub') {
+      const nextInfo = getPlayerSourceInfo(nextAvailableServer.id, lockedTitleForUrl, 'dub');
+      if (!nextInfo.supportsDubToggle) {
+        setAudioTrack('sub');
+      }
+    }
+    setActiveSource(nextAvailableServer.id);
+    setEmbedded(true);
+    setStallPromptDismissed(false);
+    setStreamHelpOpen(false);
+    onUpdateTitleState((prev) => ({ ...prev, sourceProvider: nextAvailableServer.id }));
+    onShowToast(`Switched to ${nextAvailableServer.label}`);
+  }, [nextAvailableServer, currentTitle.kind, audioTrack, lockedTitleForUrl, onUpdateTitleState, onShowToast]);
 
   const animePoster = trustedArtworkUrl(currentTitle.poster);
 
@@ -939,47 +958,63 @@ export const WatchView: React.FC<WatchViewProps> = ({
             )}
           </div>
 
-          {/* Non-intrusive Stalled-Stream Suggestion Bar */}
-          {showStallHint && nextAvailableServer && (
+          {/* Stream Troubleshooting & One-Tap Server Fallback Helper */}
+          {(showStallHint || streamHelpOpen || !effectiveInfo.url) && (
             <div
               role="status"
-              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 text-xs xl:text-sm text-amber-100"
+              className="mt-3 rounded-xl border border-amber-500/30 bg-[#17130d] px-4 py-3 text-xs xl:text-sm text-amber-100 space-y-2.5"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
-                <span>Taking a while to start on {effectiveInfo.label}?</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveSource(nextAvailableServer.id);
-                    setEmbedded(true);
-                    onUpdateTitleState((prev) => ({ ...prev, sourceProvider: nextAvailableServer.id }));
-                    onShowToast(`Switched to ${nextAvailableServer.label}`);
-                  }}
-                  className="min-h-[44px] md:min-h-[34px] rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-3 py-1.5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Try {nextAvailableServer.label}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStreamReloadKey((n) => n + 1);
-                    setEmbedded(true);
-                  }}
-                  className="min-h-[44px] md:min-h-[34px] rounded-lg border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs xl:text-sm font-medium text-white hover:bg-white/[0.12] transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Reload
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStallPromptDismissed(true)}
-                  aria-label="Dismiss stream hint"
-                  className="grid h-11 w-11 md:h-8 md:w-8 place-items-center rounded-md text-[#b5afb2] hover:bg-white/[0.08] hover:text-white cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-white">
+                      {!effectiveInfo.url
+                        ? `${effectiveInfo.label} is unavailable for this title.`
+                        : `Not playing on ${effectiveInfo.label}?`}
+                    </p>
+                    <p className="mt-0.5 text-[11px] xl:text-xs text-[#d6ccb4] leading-relaxed">
+                      External video servers can occasionally be slow or blocked by your ISP, DNS, or strict browser
+                      extensions—DIYNOSK is still online. Try another server below or reload the stream.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {nextAvailableServer && (
+                    <button
+                      type="button"
+                      onClick={handleTryNextServer}
+                      className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Try {nextAvailableServer.label}</span>
+                    </button>
+                  )}
+                  {effectiveInfo.url && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStreamReloadKey((n) => n + 1);
+                        setEmbedded(true);
+                      }}
+                      className="min-h-[44px] md:min-h-[36px] rounded-lg border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs xl:text-sm font-medium text-white hover:bg-white/[0.12] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Reload
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStallPromptDismissed(true);
+                      setStreamHelpOpen(false);
+                    }}
+                    aria-label="Dismiss stream help"
+                    className="grid h-11 w-11 md:h-9 md:w-9 place-items-center rounded-md text-[#b5afb2] hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1081,6 +1116,33 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     <span className="hidden sm:inline">Reload</span>
                   </button>
                 )}
+
+                {nextAvailableServer && (
+                  <button
+                    type="button"
+                    onClick={handleTryNextServer}
+                    title={`Not playing? Switch to ${nextAvailableServer.label}`}
+                    className="inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border border-[#fb7185]/35 bg-[#e11d48]/10 px-3.5 text-xs xl:text-sm font-semibold text-[#fda4af] hover:border-[#e11d48] hover:bg-[#e11d48] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Next server</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  aria-expanded={streamHelpOpen}
+                  onClick={() => setStreamHelpOpen((prev) => !prev)}
+                  title="Playback help & troubleshooting"
+                  className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    streamHelpOpen
+                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                      : 'border-white/10 bg-[#16161d] text-[#a8a2a5] hover:border-white/25 hover:text-white'
+                  }`}
+                >
+                  <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Not playing?</span>
+                </button>
               </div>
             </div>
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Check, ChevronDown, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { Check, ChevronDown, RotateCcw, Shuffle, SlidersHorizontal } from 'lucide-react';
 import type { ExplicitMode, MediaKind, SortMode } from '../types/media';
 
 export interface FilterOption {
@@ -147,6 +147,7 @@ interface FilterBarProps {
   onExplicitChange?: (next: ExplicitMode) => void;
   hasActiveFilters: boolean;
   onReset: () => void;
+  onSurpriseMe?: () => void;
 }
 
 const TYPE_TABS: ReadonlyArray<{ value: 'All' | MediaKind; label: string }> = [
@@ -174,6 +175,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   onExplicitChange,
   hasActiveFilters,
   onReset,
+  onSurpriseMe,
 }) => {
   const defaultSort: SortMode = mode === 'search' ? 'relevance' : 'trending';
 
@@ -303,6 +305,17 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           onChange={(val) => onSortChange(val as SortMode)}
           align="right"
         />
+
+        {mode === 'browse' && onSurpriseMe && (
+          <button
+            type="button"
+            onClick={onSurpriseMe}
+            className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] justify-center sm:justify-start items-center gap-1.5 rounded-xl border border-white/[0.12] bg-[#14141a] px-3.5 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/65 hover:bg-[#19131a] hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Shuffle className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+            <span>Surprise me</span>
+          </button>
+        )}
 
         {hasActiveFilters && (
           <button

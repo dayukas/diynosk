@@ -39,6 +39,14 @@ export interface MediaItem {
   spotlightLabel?: string;
   statusCue?: string;
   nextEpisodeNumber?: number;
+  nextAiringAt?: number;
+}
+
+export interface AiringScheduleEntry {
+  id: number;
+  episode: number;
+  airingAt: number;
+  media: MediaItem;
 }
 
 export interface ContinueProgressEntry {

@@ -1,9 +1,39 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, LogIn, Menu, Search, SlidersHorizontal, Star, Tv, User as UserIcon, X } from 'lucide-react';
+import {
+  ArrowUpRight,
+  ChevronDown,
+  Clock,
+  Compass,
+  LogIn,
+  Menu,
+  Search,
+  SlidersHorizontal,
+  Star,
+  Tv,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { MediaItem, MediaKind } from '../types/media';
+import type { MediaItem, MediaKind, SortMode } from '../types/media';
 import { trustedArtworkUrl } from '../services/catalogApi';
 import { PWAInstallButton } from './PWAInstallButton';
+
+export interface SearchQuickPick {
+  label: string;
+  type: 'All' | MediaKind;
+  genre?: string;
+  sort?: SortMode;
+  trendingBrowse?: boolean;
+}
+
+const SEARCH_QUICK_PICKS: ReadonlyArray<SearchQuickPick> = [
+  { label: 'Trending Anime', type: 'Anime', sort: 'trending' },
+  { label: 'Top Rated Films', type: 'Film', sort: 'rating' },
+  { label: 'Action & Sci-Fi', type: 'All', genre: 'Action', trendingBrowse: true },
+  { label: 'Mystery Series', type: 'Series', genre: 'Mystery' },
+  { label: 'Comedy Picks', type: 'All', genre: 'Comedy', trendingBrowse: true },
+  { label: 'Horror & Thriller', type: 'All', genre: 'Thriller', trendingBrowse: true },
+];
 
 interface TopBarProps {
   activeView: 'home' | 'browse' | 'library' | 'detail' | 'player' | 'search';
@@ -14,6 +44,7 @@ interface TopBarProps {
   searchResults?: MediaItem[];
   searchLoading?: boolean;
   searchPageActive?: boolean;
+  recentSearches?: string[];
   user?: User | null;
   authBusy?: boolean;
   onSignIn?: () => void;
@@ -25,6 +56,10 @@ interface TopBarProps {
   onSearchTypeChange: (type: 'All' | MediaKind) => void;
   onSelectSearchResult?: (item: MediaItem) => void;
   onSubmitSearch?: () => void;
+  onSelectRecentSearch?: (query: string) => void;
+  onRemoveRecentSearch?: (query: string) => void;
+  onClearRecentSearches?: () => void;
+  onSelectQuickPick?: (pick: SearchQuickPick) => void;
   onOpenAdvancedSearch: () => void;
   focusSearchNonce?: number;
   onOpenTvMode?: () => void;
@@ -45,6 +80,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   searchResults = [],
   searchLoading = false,
   searchPageActive = false,
+  recentSearches = [],
   user = null,
   authBusy = false,
   onSignIn,
@@ -56,6 +92,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSearchTypeChange,
   onSelectSearchResult,
   onSubmitSearch,
+  onSelectRecentSearch,
+  onRemoveRecentSearch,
+  onClearRecentSearches,
+  onSelectQuickPick,
   onOpenAdvancedSearch,
   focusSearchNonce = 0,
   onOpenTvMode,
@@ -69,6 +109,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const typeWrapRef = useRef<HTMLDivElement>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
+  const mobileSearchContainerRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -105,17 +146,20 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
-      if (typeWrapRef.current && !typeWrapRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (typeWrapRef.current && !typeWrapRef.current.contains(target)) {
         setTypeMenuOpen(false);
       }
-      if (searchContainerRef.current && !searchContainerRef.current.contains(e.target as Node)) {
+      const inDesktopSearch = searchContainerRef.current?.contains(target);
+      const inMobileSearch = mobileSearchContainerRef.current?.contains(target);
+      if (!inDesktopSearch && !inMobileSearch) {
         setDropdownOpen(false);
       }
       if (
         navRef.current &&
         menuBtnRef.current &&
-        !navRef.current.contains(e.target as Node) &&
-        !menuBtnRef.current.contains(e.target as Node)
+        !navRef.current.contains(target) &&
+        !menuBtnRef.current.contains(target)
       ) {
         setMenuOpen(false);
       }
@@ -200,11 +244,109 @@ export const TopBar: React.FC<TopBarProps> = ({
   ];
 
   const renderInstantResultsDropdown = (isMobile = false) => {
-    if (!searchQuery.trim() || !dropdownOpen || searchPageActive) return null;
+    if (!dropdownOpen || searchPageActive) return null;
+    const hasQuery = Boolean(searchQuery.trim());
+
+    if (!hasQuery) {
+      return (
+        <div
+          role="region"
+          aria-label="Recent searches and quick picks"
+          onMouseDown={(e) => e.preventDefault()}
+          className={`absolute ${
+            isMobile ? 'inset-x-3 top-[calc(100%+6px)]' : 'right-0 top-[calc(100%+8px)] w-[min(92vw,420px)]'
+          } z-50 overflow-hidden rounded-xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] p-3 space-y-3.5`}
+        >
+          {recentSearches.length > 0 && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between px-1">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9e989a]">
+                  <Clock className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                  Recent searches
+                </span>
+                {onClearRecentSearches && (
+                  <button
+                    type="button"
+                    onClick={onClearRecentSearches}
+                    className="min-h-[32px] px-1.5 text-[11px] font-medium text-[#9e989a] hover:text-white transition-colors cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1">
+                {recentSearches.map((term) => (
+                  <div
+                    key={term}
+                    className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDropdownOpen(false);
+                        setMobileSearchOpen(false);
+                        inputRef.current?.blur();
+                        mobileInputRef.current?.blur();
+                        onSelectRecentSearch?.(term);
+                      }}
+                      className="flex flex-1 min-w-0 min-h-[44px] items-center gap-2.5 px-2.5 text-left text-xs xl:text-sm font-medium text-[#ece7e8] hover:text-white cursor-pointer"
+                    >
+                      <Search className="h-3.5 w-3.5 shrink-0 text-[#868084]" aria-hidden="true" />
+                      <span className="truncate">{term}</span>
+                    </button>
+                    {onRemoveRecentSearch && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveRecentSearch(term)}
+                        aria-label={`Remove ${term} from recent searches`}
+                        className="grid h-11 w-10 shrink-0 place-items-center text-[#868084] hover:text-[#fb7185] transition-colors cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9e989a]">
+                <Compass className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                Quick picks
+              </span>
+              <span className="text-[11px] text-[#787276]">Instant filter</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {SEARCH_QUICK_PICKS.map((pick) => (
+                <button
+                  key={pick.label}
+                  type="button"
+                  onClick={() => {
+                    setDropdownOpen(false);
+                    setMobileSearchOpen(false);
+                    inputRef.current?.blur();
+                    mobileInputRef.current?.blur();
+                    onSelectQuickPick?.(pick);
+                  }}
+                  className="flex min-h-[44px] items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-left text-xs font-medium text-[#e4dfe0] hover:border-[#e11d48]/50 hover:bg-[#e11d48]/12 hover:text-white transition-colors cursor-pointer"
+                >
+                  <span className="truncate">{pick.label}</span>
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[#868084]" aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div
         role="region"
         aria-label="Instant search results"
+        onMouseDown={(e) => e.preventDefault()}
         className={`absolute ${
           isMobile ? 'inset-x-3 top-[calc(100%+6px)]' : 'right-0 top-[calc(100%+8px)] w-[min(92vw,420px)]'
         } z-50 overflow-hidden rounded-xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.85)]`}
@@ -538,13 +680,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 value={searchQuery}
                 onFocus={() => {
                   setSearchFocused(true);
-                  if (searchQuery.trim()) setDropdownOpen(true);
+                  setDropdownOpen(true);
                 }}
                 onBlur={() => setSearchFocused(false)}
                 onChange={(e) => {
                   const val = e.target.value;
                   onSearchChange(val);
-                  setDropdownOpen(Boolean(val.trim()));
+                  setDropdownOpen(true);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && searchQuery.trim()) {
@@ -655,7 +797,10 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Expandable Full-Width Mobile Search Row (< 640px) */}
       {(mobileSearchOpen || Boolean(searchQuery.trim())) && (
-        <div className="sm:hidden relative border-t border-white/[0.08] bg-[#09090d] px-3 py-2.5">
+        <div
+          ref={mobileSearchContainerRef}
+          className="sm:hidden relative border-t border-white/[0.08] bg-[#09090d] px-3 py-2.5"
+        >
           <div
             role="search"
             className="search-shell flex h-11 w-full items-center rounded-xl border border-white/[0.14] bg-[#121218]"
@@ -678,12 +823,14 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="search"
               value={searchQuery}
               onFocus={() => {
-                if (searchQuery.trim()) setDropdownOpen(true);
+                setSearchFocused(true);
+                setDropdownOpen(true);
               }}
+              onBlur={() => setSearchFocused(false)}
               onChange={(e) => {
                 const val = e.target.value;
                 onSearchChange(val);
-                setDropdownOpen(Boolean(val.trim()));
+                setDropdownOpen(true);
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && searchQuery.trim()) {

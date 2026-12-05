@@ -1,4 +1,5 @@
 import type {
+  AiringScheduleEntry,
   DetailCastMember,
   DetailExtras,
   MediaItem,
@@ -114,15 +115,17 @@ export function getInstantHomeSnapshot(): {
   topRated: MediaItem[];
   newAndAiring: MediaItem[];
   upcoming: MediaItem[];
+  weeklySchedule: AiringScheduleEntry[];
 } {
-  const readFeed = (key: string) =>
-    readSessionApiCache<MediaItem[]>(key) || readPersistentFeedCache<MediaItem[]>(key, 1000 * 60 * 60 * 12) || [];
+  const readFeed = <T = MediaItem>(key: string, maxAgeMs = 1000 * 60 * 60 * 12): T[] =>
+    readSessionApiCache<T[]>(key) || readPersistentFeedCache<T[]>(key, maxAgeMs) || [];
   return {
     tmdb: readFeed('home-tmdb'),
     anime: readFeed('home-anime'),
     topRated: readFeed('home-top-rated-v1'),
     newAndAiring: readFeed('home-new-airing-v1'),
     upcoming: readFeed('home-upcoming-v1'),
+    weeklySchedule: readFeed<AiringScheduleEntry>('home-weekly-schedule-v1', 1000 * 60 * 60 * 3),
   };
 }
 
@@ -209,6 +212,9 @@ export function normalizeAniList(item: any): MediaItem | null {
     genres: item.genres || [],
     episodes: totalEp,
     nextEpisodeNumber: nextEp || undefined,
+    nextAiringAt: item.nextAiringEpisode?.airingAt
+      ? Number(item.nextAiringEpisode.airingAt) * 1000
+      : undefined,
     statusCue: statusCue || undefined,
   };
 }
@@ -1098,6 +1104,66 @@ export async function fetchNewAndAiring(signal?: AbortSignal): Promise<MediaItem
     writePersistentFeedCache('home-new-airing-v1', unique);
   }
   return unique;
+}
+
+export async function fetchWeeklyAiringSchedule(signal?: AbortSignal): Promise<AiringScheduleEntry[]> {
+  const cached = readSessionApiCache<AiringScheduleEntry[]>('home-weekly-schedule-v1');
+  if (cached) return cached;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const start = nowSec - 3600 * 3;
+  const end = nowSec + 7 * 86400;
+
+  const query =
+    'query ($start:Int!,$end:Int!) { Page(page:1,perPage:48) { airingSchedules(airingAt_greater:$start,airingAt_lesser:$end,sort:TIME) { id episode airingAt media { id idMal type format isAdult episodes averageScore genres description startDate { year } bannerImage coverImage { extraLarge large medium } title { english romaji native userPreferred } } } } }';
+
+  const data = await apiJSON(
+    'https://graphql.anilist.co',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables: { start, end } }),
+    },
+    signal
+  );
+
+  if (data.errors?.length) throw new Error('AniList schedule error');
+
+  const rows = Array.isArray(data?.data?.Page?.airingSchedules) ? data.data.Page.airingSchedules : [];
+  const entries: AiringScheduleEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const row of rows) {
+    if (!row?.media || row.media.type !== 'ANIME' || row.media.isAdult) continue;
+    const airingMs = Number(row.airingAt || 0) * 1000;
+    const episode = Number(row.episode || 0);
+    if (!airingMs || !episode) continue;
+    const normalized = normalizeAniList({
+      ...row.media,
+      nextAiringEpisode: { episode, airingAt: row.airingAt },
+    });
+    if (!normalized || isAdultAnimeItem(normalized)) continue;
+    const dedup = `${normalized.id}:${episode}`;
+    if (seen.has(dedup)) continue;
+    seen.add(dedup);
+    entries.push({
+      id: Number(row.id) || Number(normalized.id) * 1000 + episode,
+      episode,
+      airingAt: airingMs,
+      media: {
+        ...normalized,
+        spotlightLabel: 'Scheduled',
+        statusCue: `Ep ${episode}`,
+      },
+    });
+  }
+
+  entries.sort((a, b) => a.airingAt - b.airingAt);
+  if (entries.length) {
+    writeSessionApiCache('home-weekly-schedule-v1', entries);
+    writePersistentFeedCache('home-weekly-schedule-v1', entries);
+  }
+  return entries;
 }
 
 export async function fetchUpcomingTMDB(signal?: AbortSignal): Promise<MediaItem[]> {
