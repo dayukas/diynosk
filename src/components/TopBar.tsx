@@ -318,7 +318,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         scrolled ? 'shadow-[0_14px_40px_rgba(0,0,0,0.75)]' : ''
       }`}
     >
-      <div className="relative mx-auto flex h-16 md:h-[68px] xl:h-[76px] 2xl:h-20 max-w-[1720px] items-center justify-between gap-2.5 sm:gap-3 md:gap-4 lg:gap-6 xl:gap-8 px-3 sm:px-6 lg:px-10 xl:px-14 2xl:px-20">
+      <div className="relative mx-auto flex h-16 md:h-[68px] xl:h-[76px] 2xl:h-20 max-w-[1720px] items-center justify-between gap-2.5 sm:gap-3 md:gap-3 lg:gap-4 xl:gap-5 2xl:gap-7 px-3 sm:px-6 lg:px-8 xl:px-10 2xl:px-16">
         {/* Zone 1: Clean Cinema Brand Wordmark + Mobile Menu Trigger */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
@@ -394,7 +394,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             menuOpen
               ? 'flex flex-col absolute inset-x-3 top-[calc(100%+6px)] p-2.5 gap-1 rounded-2xl bg-[#101016]/98 backdrop-blur-2xl border border-white/[0.12] shadow-2xl z-50'
               : 'hidden'
-          } md:static md:inset-auto md:flex md:h-full md:flex-row md:items-center md:gap-0.5 lg:gap-1.5 xl:gap-2.5 md:bg-transparent md:border-0 md:p-0 md:shadow-none md:min-w-0`}
+          } md:static md:inset-auto md:flex md:h-full md:flex-row md:items-center md:gap-0.5 lg:gap-1 xl:gap-1.5 2xl:gap-2.5 md:bg-transparent md:border-0 md:p-0 md:shadow-none md:shrink-0`}
         >
           {navItems.map((item) => (
             <button
@@ -402,7 +402,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={item.onClick}
               aria-current={item.active ? 'page' : undefined}
-              className={`group relative flex items-center min-h-[44px] md:h-full px-3.5 md:px-1.5 lg:px-3 xl:px-3.5 2xl:px-4 text-[14px] md:text-[12.5px] lg:text-[13.5px] xl:text-[14.5px] 2xl:text-base tracking-[0.01em] whitespace-nowrap shrink-0 rounded-xl md:rounded-none transition-colors duration-150 cursor-pointer ${
+              className={`group relative flex items-center min-h-[44px] md:h-full px-3.5 md:px-1.5 lg:px-2.5 xl:px-3 2xl:px-4 text-[14px] md:text-[12.5px] lg:text-[13.5px] xl:text-[14px] 2xl:text-base tracking-[0.01em] whitespace-nowrap shrink-0 rounded-xl md:rounded-none transition-colors duration-150 cursor-pointer ${
                 item.active
                   ? 'text-white font-semibold bg-white/[0.06] md:bg-transparent'
                   : 'text-[#a8a2a6] font-medium hover:text-white hover:bg-white/[0.04] md:hover:bg-transparent'
@@ -412,7 +412,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
               <span
                 aria-hidden="true"
-                className={`hidden md:block absolute left-2 right-2 lg:left-3 lg:right-3 bottom-0 h-[2.5px] 2xl:h-[3px] rounded-full transition-all duration-200 ${
+                className={`hidden md:block absolute left-2 right-2 lg:left-2.5 lg:right-2.5 bottom-0 h-[2.5px] 2xl:h-[3px] rounded-full transition-all duration-200 ${
                   item.active
                     ? 'nav-active-bar opacity-100 scale-x-100'
                     : 'bg-white/35 opacity-0 scale-x-50 group-hover:opacity-100 group-hover:scale-x-100'
@@ -444,7 +444,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         {/* Zone 3: Unified Spotlight Search Control + Account / Install Actions */}
         <div
           ref={searchContainerRef}
-          className="relative flex items-center justify-end gap-2 sm:gap-2.5 min-w-0 shrink-0"
+          className="relative flex flex-1 items-center justify-end gap-2 sm:gap-2.5 min-w-0"
         >
           {/* Phone Search Toggle (< 640px) */}
           <button
@@ -467,7 +467,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           {/* Tablet / Desktop / TV Inline Spotlight Search (>= 640px) */}
           <div
             role="search"
-            className={`search-shell hidden sm:flex h-11 2xl:h-12 w-[190px] md:w-[168px] lg:w-[245px] xl:w-[325px] 2xl:w-[390px] focus-within:md:w-[190px] focus-within:lg:w-[280px] focus-within:xl:w-[365px] focus-within:2xl:w-[420px] items-center rounded-xl border transition-all duration-200 ${
+            className={`search-shell hidden sm:flex h-11 2xl:h-12 w-full min-w-[140px] max-w-[190px] md:max-w-[180px] lg:max-w-[260px] xl:max-w-[260px] 2xl:max-w-[380px] focus-within:md:max-w-[200px] focus-within:lg:max-w-[290px] focus-within:xl:max-w-[300px] focus-within:2xl:max-w-[420px] items-center rounded-xl border transition-all duration-200 ${
               searchFocused
                 ? 'border-[#e11d48]/70 bg-[#121219] shadow-[0_0_24px_rgba(225,29,72,0.16)]'
                 : 'border-white/[0.11] bg-[#101015] hover:border-white/[0.22] hover:bg-[#14141b]'
