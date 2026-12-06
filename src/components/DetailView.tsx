@@ -572,7 +572,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
             {epLoading && !episodes.length ? (
               <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-4 xl:gap-5">
                 {Array.from({ length: 8 }).map((_, i) => (
-                  <div key={i} className="h-44 animate-pulse rounded-lg border border-white/[0.06] bg-[#121216]" />
+                  <div key={i} className="h-44 skeleton-shimmer rounded-lg border border-white/[0.06] bg-[#121216]" />
                 ))}
               </div>
             ) : (

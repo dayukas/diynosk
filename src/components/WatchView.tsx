@@ -18,6 +18,7 @@ import {
   RotateCw,
   Share2,
   SkipForward,
+  SlidersHorizontal,
   Subtitles,
   Upload,
   X,
@@ -27,12 +28,17 @@ import { fetchAnimeReleasedCount, fetchTMDBSeasonEpisodes, fetchTMDBSeasons, tru
 import { getPlayerSourceInfo } from '../services/playerProviders';
 import {
   decodeSubtitleBytes,
+  evaluateSubtitleMatch,
   fetchAndParseSubtitleTrack,
-  fetchArabicSubtitleTracks,
+  fetchArabicSubtitleBundle,
   findActiveSubtitleCue,
+  findNeighborSubtitleCues,
+  getCachedSubtitleCues,
   parseSubtitlesText,
+  pickBestWorkingArabicTrack,
   type ExternalSubtitleTrack,
   type SubtitleCue,
+  type SubtitleMatchStats,
 } from '../services/subtitles';
 import {
   copyTextToClipboard,
@@ -40,8 +46,13 @@ import {
   episodeWatchIdentity,
   formatPlaybackTime,
   loadArabicSubtitlePrefs,
+  loadSavedSubtitleOffset,
+  loadSavedSubtitleTempo,
   saveArabicSubtitlePrefs,
+  saveSubtitleOffset,
+  saveSubtitleTempo,
   type ArabicSubtitleSize,
+  type ArabicSubtitleStyle,
 } from '../services/storage';
 
 interface WatchViewProps {
@@ -56,11 +67,11 @@ interface WatchViewProps {
 }
 
 const SOURCES: PlayerSourceId[] = [
+  'vidy',
   'vidrift',
   'vidcloud',
   'animeembed',
   'megavid',
-  'vidy',
   'vidnest',
   'vidprime',
   'vidrock',
@@ -79,7 +90,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   onShowToast,
 }) => {
   const [activeSource, setActiveSource] = useState<PlayerSourceId>(
-    currentTitle.sourceProvider || 'vidrift'
+    currentTitle.sourceProvider || (currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy')
   );
   const [embedded, setEmbedded] = useState(true);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
@@ -96,6 +107,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [jumpMessage, setJumpMessage] = useState('');
   const [jumpErr, setJumpErr] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
   const [audioTrack, setAudioTrack] = useState<AnimeAudioTrack>('sub');
@@ -109,6 +121,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
   const [arSubEnabled, setArSubEnabled] = useState(initialSubPrefs.enabled);
   const [arSubSize, setArSubSize] = useState<ArabicSubtitleSize>(initialSubPrefs.size);
+  const [arSubStyle, setArSubStyle] = useState<ArabicSubtitleStyle>(initialSubPrefs.style);
   const [arSubPanelOpen, setArSubPanelOpen] = useState(false);
   const [arTracks, setArTracks] = useState<ExternalSubtitleTrack[]>([]);
   const [arLocalTracks, setArLocalTracks] = useState<ExternalSubtitleTrack[]>([]);
@@ -118,6 +131,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [arCues, setArCues] = useState<SubtitleCue[]>([]);
   const [arCuesLoading, setArCuesLoading] = useState(false);
   const [arOffsetSec, setArOffsetSec] = useState(0);
+  const [arTempo, setArTempo] = useState(1);
+  const [subJumpInput, setSubJumpInput] = useState('');
+  const [arExpectedDurationSec, setArExpectedDurationSec] = useState(0);
+  const [arTrackScores, setArTrackScores] = useState<Record<string, SubtitleMatchStats>>({});
   const [subClockTick, setSubClockTick] = useState(0);
   const [subHasTelemetry, setSubHasTelemetry] = useState(false);
   const [subPlaying, setSubPlaying] = useState(false);
@@ -126,6 +143,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const frameRef = useRef<HTMLIFrameElement>(null);
   const subFileInputRef = useRef<HTMLInputElement>(null);
   const arLocalCuesRef = useRef<Record<string, SubtitleCue[]>>({});
+  const arSelectedTrackIdRef = useRef('');
+  arSelectedTrackIdRef.current = arSelectedTrackId;
   const subClockRef = useRef<{ baseSec: number; capturedAt: number; playing: boolean; hasTelemetry: boolean }>({
     baseSec: 0,
     capturedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
@@ -163,6 +182,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const lockedTitleForUrl = useMemo<CurrentPlayerTitle>(
     () => ({ ...currentTitle, watchedSeconds: lockedResumeSeconds }),
     [
+      currentTitle.title,
       currentTitle.kind,
       currentTitle.source,
       currentTitle.apiId,
@@ -204,7 +224,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   }, [currentTitle.kind, lockedTitleForUrl, audioTrack, effectiveSource]);
 
   useEffect(() => {
-    setActiveSource(currentTitle.sourceProvider || 'vidrift');
+    setActiveSource(currentTitle.sourceProvider || (currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy'));
   }, [currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, currentTitle.malId]);
 
   useEffect(() => {
@@ -234,8 +254,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   }, [activeStreamKey, lockedResumeSeconds]);
 
   useEffect(() => {
-    saveArabicSubtitlePrefs({ enabled: arSubEnabled, size: arSubSize });
-  }, [arSubEnabled, arSubSize]);
+    saveArabicSubtitlePrefs({ enabled: arSubEnabled, size: arSubSize, style: arSubStyle });
+  }, [arSubEnabled, arSubSize, arSubStyle]);
 
   const syncSubClock = useCallback((rawSec: unknown, playingState: boolean, fromTelemetry = true) => {
     const num = Number(rawSec);
@@ -255,14 +275,37 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const allArTracks = useMemo(() => [...arLocalTracks, ...arTracks], [arLocalTracks, arTracks]);
 
+  const arTrackOffsetKey = useMemo(() => {
+    if (!arSelectedTrackId) return '';
+    return [
+      currentTitle.kind,
+      currentTitle.apiId || currentTitle.anilistId || currentTitle.title,
+      currentTitle.season,
+      currentTitle.episode,
+      arSelectedTrackId,
+    ].join(':');
+  }, [
+    currentTitle.kind,
+    currentTitle.apiId,
+    currentTitle.anilistId,
+    currentTitle.title,
+    currentTitle.season,
+    currentTitle.episode,
+    arSelectedTrackId,
+  ]);
+
   // Reset remote & local tracks/cues cleanly when switching title, season, or episode
   useEffect(() => {
     setArTracks([]);
     setArLocalTracks([]);
     setArCues([]);
     setArOffsetSec(0);
+    setArTempo(1);
+    setSubJumpInput('');
     setArSelectedTrackId('');
     setArTracksNote('');
+    setArExpectedDurationSec(0);
+    setArTrackScores({});
   }, [
     currentTitle.kind,
     currentTitle.apiId,
@@ -271,7 +314,41 @@ export const WatchView: React.FC<WatchViewProps> = ({
     currentTitle.episode,
   ]);
 
-  // Fetch Arabic external subtitle tracks when enabled or when Arabic CC panel is opened
+  // Load saved sync offset and tempo whenever the active subtitle track changes
+  useEffect(() => {
+    if (!arTrackOffsetKey) return;
+    setArOffsetSec(loadSavedSubtitleOffset(arTrackOffsetKey));
+    setArTempo(loadSavedSubtitleTempo(arTrackOffsetKey));
+  }, [arTrackOffsetKey]);
+
+  const updateArOffsetSec = useCallback(
+    (updater: number | ((prev: number) => number)) => {
+      setArOffsetSec((prev) => {
+        const raw = typeof updater === 'function' ? updater(prev) : updater;
+        const clamped = Math.max(-600, Math.min(600, Number(raw.toFixed(1))));
+        if (arTrackOffsetKey) saveSubtitleOffset(arTrackOffsetKey, clamped);
+        return clamped;
+      });
+    },
+    [arTrackOffsetKey]
+  );
+
+  const updateArTempo = useCallback(
+    (updater: number | ((prev: number) => number)) => {
+      setArTempo((prev) => {
+        const raw = typeof updater === 'function' ? updater(prev) : updater;
+        const clamped = Math.max(0.9, Math.min(1.1, Number(raw.toFixed(4))));
+        if (arTrackOffsetKey) saveSubtitleTempo(arTrackOffsetKey, clamped);
+        return clamped;
+      });
+    },
+    [arTrackOffsetKey]
+  );
+
+  const effectiveSubDurationSec =
+    currentTitle.durationSeconds > 60 ? currentTitle.durationSeconds : arExpectedDurationSec;
+
+  // Fetch Arabic external subtitle tracks & auto-pick the highest-match working one
   useEffect(() => {
     if (!arSubEnabled && !arSubPanelOpen) return;
     const controller = new AbortController();
@@ -279,22 +356,34 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setArTracksLoading(true);
     setArTracksNote('');
 
-    fetchArabicSubtitleTracks(lockedTitleForUrl, controller.signal)
-      .then((found) => {
+    fetchArabicSubtitleBundle(lockedTitleForUrl, controller.signal)
+      .then(async ({ tracks: found, runtimeSeconds }) => {
         if (cancelled) return;
         setArTracks(found);
-        setArSelectedTrackId((prev) => {
-          if (prev && (prev.startsWith('local:') || found.some((t) => t.id === prev))) return prev;
-          return found[0]?.id || '';
-        });
+        if (runtimeSeconds > 0) setArExpectedDurationSec(runtimeSeconds);
         if (!found.length) {
-          setArTracksNote('No online Arabic match found for this episode yet — upload any .SRT / .VTT file below.');
+          setArTracksNote('No automatic Arabic match found for this episode — load any .SRT / .VTT file below.');
+          return;
+        }
+        const durationForEval = currentTitle.durationSeconds > 60 ? currentTitle.durationSeconds : runtimeSeconds;
+        const best = await pickBestWorkingArabicTrack(found, controller.signal, durationForEval);
+        if (cancelled) return;
+        if (best?.scoresByTrackId) {
+          setArTrackScores((prev) => ({ ...prev, ...best.scoresByTrackId }));
+        }
+        if (arSelectedTrackIdRef.current.startsWith('local:')) return;
+        if (best) {
+          setArSelectedTrackId(best.track.id);
+          setArCues(best.cues);
+        } else {
+          setArSelectedTrackId(found[0].id);
+          setArTracksNote('Could not load those Arabic files. Try switching track or loading a local .SRT/.VTT file.');
         }
       })
       .catch((err) => {
         if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
           setArTracks([]);
-          setArTracksNote('Could not reach subtitle index. You can still upload a local .SRT / .VTT file.');
+          setArTracksNote('Could not reach subtitle index. You can still load a local .SRT / .VTT file.');
         }
       })
       .finally(() => {
@@ -315,7 +404,18 @@ export const WatchView: React.FC<WatchViewProps> = ({
       return;
     }
     if (selected.source === 'Local file') {
-      setArCues(arLocalCuesRef.current[selected.id] || []);
+      const localCues = arLocalCuesRef.current[selected.id] || [];
+      setArCues(localCues);
+      const localStats = evaluateSubtitleMatch(localCues, effectiveSubDurationSec);
+      if (localStats) setArTrackScores((prev) => ({ ...prev, [selected.id]: localStats }));
+      return;
+    }
+    const cached = getCachedSubtitleCues(selected.url);
+    if (cached) {
+      setArCues(cached);
+      setArCuesLoading(false);
+      const cachedStats = evaluateSubtitleMatch(cached, effectiveSubDurationSec);
+      if (cachedStats) setArTrackScores((prev) => ({ ...prev, [selected.id]: cachedStats }));
       return;
     }
     const controller = new AbortController();
@@ -325,6 +425,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
       .then((cues) => {
         if (!cancelled) {
           setArCues(cues);
+          const stats = evaluateSubtitleMatch(cues, effectiveSubDurationSec);
+          if (stats) setArTrackScores((prev) => ({ ...prev, [selected.id]: stats }));
           if (!cues.length) {
             setArTracksNote('That subtitle file had no readable lines. Try another track below.');
           }
@@ -344,7 +446,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [arSelectedTrackId, allArTracks]);
+  }, [arSelectedTrackId, allArTracks, effectiveSubDurationSec]);
 
   // High-frequency local ticker while subtitles are active
   useEffect(() => {
@@ -358,14 +460,33 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const currentVideoTimeForSub = useMemo(() => {
     void subClockTick;
     const c = subClockRef.current;
-    const elapsed = c.playing ? (performance.now() - c.capturedAt) / 1000 : 0;
+    const rawElapsed = c.playing ? Math.max(0, (performance.now() - c.capturedAt) / 1000) : 0;
+    // If telemetry stops arriving (e.g. Vidy paused/buffering without pause event), freeze clock after 1.3s
+    const elapsed = c.hasTelemetry ? Math.min(1.3, rawElapsed) : rawElapsed;
     return Math.max(0, c.baseSec + elapsed);
   }, [subClockTick, subPlaying]);
 
+  const effectiveSubLookupTime = currentVideoTimeForSub * arTempo + arOffsetSec;
+
   const activeArabicCue = useMemo(() => {
     if (!arSubEnabled || !arCues.length) return null;
-    return findActiveSubtitleCue(arCues, currentVideoTimeForSub + arOffsetSec);
-  }, [arSubEnabled, arCues, currentVideoTimeForSub, arOffsetSec]);
+    return findActiveSubtitleCue(arCues, effectiveSubLookupTime);
+  }, [arSubEnabled, arCues, effectiveSubLookupTime]);
+
+  const neighborArabicCues = useMemo(() => {
+    if (!arCues.length || (!arSubEnabled && !arSubPanelOpen)) return { prev: null, next: null };
+    return findNeighborSubtitleCues(arCues, effectiveSubLookupTime);
+  }, [arCues, arSubEnabled, arSubPanelOpen, effectiveSubLookupTime]);
+
+  const selectedArTrack = useMemo(
+    () => allArTracks.find((t) => t.id === arSelectedTrackId) || null,
+    [allArTracks, arSelectedTrackId]
+  );
+
+  const activeSubMatch = useMemo(
+    () => evaluateSubtitleMatch(arCues, effectiveSubDurationSec),
+    [arCues, effectiveSubDurationSec]
+  );
 
   const handleLocalSubtitleUpload = useCallback(
     async (file: File | null | undefined) => {
@@ -380,7 +501,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         }
         const id = `local:${file.name}:${Date.now()}`;
         arLocalCuesRef.current[id] = cues;
-        const cleanName = file.name.replace(/\.(srt|vtt)$/i, '');
+        const cleanName = file.name.replace(/\.(srt|vtt|ass|ssa)$/i, '');
         const track: ExternalSubtitleTrack = {
           id,
           label: `Local · ${cleanName.slice(0, 28)}`,
@@ -557,7 +678,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       const frame = frameRef.current;
-      if (!frame || event.source !== frame.contentWindow || !event.data) return;
+      if (!frame || !event.data) return;
+      const win = frame.contentWindow;
+      const srcWin = event.source as Window | null;
+      if (!win || (srcWin !== win && srcWin?.parent !== win)) return;
 
       let parsedPayload: unknown = event.data;
       if (typeof parsedPayload === 'string') {
@@ -574,20 +698,26 @@ export const WatchView: React.FC<WatchViewProps> = ({
         (event.origin === 'https://www.vidy.st' || event.origin === 'https://vidy.st') &&
         effectiveSource === 'vidy'
       ) {
-        if (msg.type !== 'PLAYER_EVENT') return;
-        const data = msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, any>) : {};
-        const eventName = String(data.event || '').toLowerCase();
-        if (!['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) return;
+        const data =
+          msg.type === 'PLAYER_EVENT' && msg.data && typeof msg.data === 'object'
+            ? (msg.data as Record<string, any>)
+            : msg.data && typeof msg.data === 'object'
+              ? (msg.data as Record<string, any>)
+              : msg;
+        const eventName = String(data.event || msg.event || msg.type || '').toLowerCase();
+        if (!['play', 'playing', 'pause', 'paused', 'seeked', 'timeupdate', 'progress', 'ended'].includes(eventName)) return;
+        const reportedTime = data.currentTime ?? data.timestamp ?? data.time ?? msg.currentTime ?? msg.time;
+        const isPlaying = eventName !== 'pause' && eventName !== 'paused' && eventName !== 'ended';
         setPlaybackConfirmed(true);
-        syncSubClock(data.currentTime ?? data.timestamp, eventName !== 'pause' && eventName !== 'ended');
+        syncSubClock(reportedTime, isPlaying);
         onProgressTick(
           {
             season: data.season,
             episode: data.episode,
-            currentTime: data.currentTime ?? data.timestamp,
-            duration: data.duration,
+            currentTime: reportedTime,
+            duration: data.duration ?? msg.duration,
           },
-          eventName !== 'timeupdate' && eventName !== 'play'
+          eventName !== 'timeupdate' && eventName !== 'progress' && eventName !== 'play' && eventName !== 'playing'
         );
         if (eventName === 'ended') triggerEnded();
         return;
@@ -905,6 +1035,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const toggleFullscreen = useCallback(async () => {
     const stage = stageRef.current;
     if (!stage) return;
+    if (pseudoFullscreen) {
+      setPseudoFullscreen(false);
+      return;
+    }
     try {
       if (document.fullscreenElement) {
         await document.exitFullscreen();
@@ -913,14 +1047,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (typeof stage.requestFullscreen === 'function') {
         await stage.requestFullscreen();
       } else {
-        onShowToast('Full screen is not supported in this browser.');
+        setPseudoFullscreen(true);
       }
     } catch {
-      onShowToast('Full screen is unavailable for this player.');
+      setPseudoFullscreen((prev) => !prev);
     }
-  }, [onShowToast]);
+  }, [pseudoFullscreen]);
 
-  // Keyboard shortcuts (N next ep, P prev ep, T theater, F fullscreen, R reload)
+  // Keyboard shortcuts (N next ep, P prev ep, T theater, F fullscreen, S subtitles, R reload)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -946,6 +1080,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
       } else if (key === 'f') {
         e.preventDefault();
         void toggleFullscreen();
+      } else if (key === 's') {
+        e.preventDefault();
+        setArSubEnabled((v) => {
+          const next = !v;
+          onShowToast(next ? 'Arabic subtitles ON' : 'Arabic subtitles OFF');
+          return next;
+        });
       } else if (key === 'r' && effectiveInfo.url) {
         e.preventDefault();
         setStreamReloadKey((n) => n + 1);
@@ -971,10 +1112,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const statusText = !effectiveInfo.url
     ? `${effectiveInfo.reason} Switch server or reload if playback stalls.`
     : effectiveInfo.subtitleMode === 'arabic_auto'
-      ? `${effectiveInfo.label} · Arabic subtitles requested by default when available · Shortcuts: N next, P prev, T theater, F fullscreen, R reload.`
+      ? `${effectiveInfo.label} · Arabic subtitles requested by default when available · Shortcuts: N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
       : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
         ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift requests Arabic automatically) · Click the speaker icon inside Vidy if muted.`
-        : `${effectiveInfo.label} · Select Arabic in the player CC menu if available (${currentTitle.kind === 'Anime' ? 'VidRift' : 'VidRift, VidSrc & VidRock'} request Arabic by default) · Shortcuts: N next, P prev, T theater, F fullscreen, R reload.`;
+        : `${effectiveInfo.label} · Select Arabic in the player CC menu if available (${currentTitle.kind === 'Anime' ? 'VidRift' : 'VidRift, VidSrc & VidRock'} request Arabic by default) · Shortcuts: N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
 
   const watchedCountInSeason = Object.keys(watchedSet).filter((k) =>
     currentTitle.kind === 'Anime'
@@ -1067,6 +1208,25 @@ export const WatchView: React.FC<WatchViewProps> = ({
             <RectangleHorizontal className="h-4 w-4" />
             <span>{theaterMode ? 'Split view' : 'Theater'}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => void toggleFullscreen()}
+            title="Fullscreen with external Arabic subtitles (F)"
+            aria-label={isFullscreen || pseudoFullscreen ? 'Exit fullscreen' : 'Fullscreen with subtitles'}
+            className={`inline-flex min-h-[44px] xl:min-h-[46px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              isFullscreen || pseudoFullscreen
+                ? 'border-[#e11d48]/60 bg-[#e11d48]/15 text-white'
+                : 'border-white/10 bg-[#121216] text-[#d4ced0] hover:border-white/25 hover:text-white'
+            }`}
+          >
+            {isFullscreen || pseudoFullscreen ? (
+              <Minimize2 className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">{isFullscreen || pseudoFullscreen ? 'Exit full' : 'Fullscreen'}</span>
+          </button>
         </div>
       </div>
 
@@ -1082,8 +1242,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
         <div className="min-w-0 flex flex-col">
           <div
             ref={stageRef}
-            className="relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.1] bg-[#040406] grid place-items-center shadow-[0_24px_70px_rgba(0,0,0,0.85)]"
+            className={
+              pseudoFullscreen
+                ? 'fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black grid place-items-center'
+                : 'relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.1] bg-[#040406] grid place-items-center shadow-[0_24px_70px_rgba(0,0,0,0.85)]'
+            }
           >
+            {pseudoFullscreen && (
+              <button
+                type="button"
+                onClick={() => setPseudoFullscreen(false)}
+                aria-label="Exit fullscreen"
+                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/75 px-3 text-xs font-semibold text-white backdrop-blur-md hover:bg-black cursor-pointer"
+              >
+                <Minimize2 className="h-4 w-4" aria-hidden="true" />
+                <span>Exit</span>
+              </button>
+            )}
             {embedded && effectiveInfo.url ? (
               <iframe
                 ref={frameRef}
@@ -1140,7 +1315,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 <div
                   dir="rtl"
                   lang="ar"
-                  className={`max-w-[94%] sm:max-w-[82%] rounded-lg bg-black/80 px-3.5 py-1.5 sm:px-4 sm:py-2 text-center font-semibold text-white whitespace-pre-line shadow-[0_6px_24px_rgba(0,0,0,0.9)] backdrop-blur-[2px] leading-relaxed ${
+                  className={`max-w-[94%] sm:max-w-[82%] rounded-lg px-3.5 py-1.5 sm:px-4 sm:py-2 text-center font-semibold text-white leading-relaxed ${
+                    arSubStyle === 'clean'
+                      ? 'bg-transparent [text-shadow:0_2px_4px_rgba(0,0,0,0.98),0_0_12px_rgba(0,0,0,0.92),0_0_2px_rgba(0,0,0,1)]'
+                      : 'bg-black/80 shadow-[0_6px_24px_rgba(0,0,0,0.9)] backdrop-blur-[2px]'
+                  } ${
                     arSubSize === 'sm'
                       ? 'text-xs sm:text-sm xl:text-base'
                       : arSubSize === 'lg'
@@ -1148,7 +1327,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         : 'text-sm sm:text-lg xl:text-xl'
                   }`}
                 >
-                  {activeArabicCue.text}
+                  {activeArabicCue.text.split('\n').map((line, i) => (
+                    <span key={i} dir="auto" className="block [unicode-bidi:plaintext]">
+                      {line}
+                    </span>
+                  ))}
                 </div>
               </div>
             )}
@@ -1383,31 +1566,47 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  aria-expanded={arSubPanelOpen}
-                  onClick={() => {
-                    const nextOpen = !arSubPanelOpen;
-                    setArSubPanelOpen(nextOpen);
-                    if (nextOpen && !arSubEnabled) {
-                      setArSubEnabled(true);
-                    }
-                  }}
-                  title="External Arabic Subtitles (Films, Series & Anime)"
-                  className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    arSubEnabled
-                      ? 'border-[#e11d48]/70 bg-[#e11d48]/18 text-white'
-                      : arSubPanelOpen
-                        ? 'border-white/25 bg-[#1b1b24] text-white'
-                        : 'border-white/10 bg-[#16161d] text-[#d4ced0] hover:border-white/25 hover:text-white'
-                  }`}
-                >
-                  <Subtitles className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                  <span>Arabic CC</span>
-                  {arSubEnabled && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#fb7185]" aria-hidden="true" />
-                  )}
-                </button>
+                <div className="inline-flex items-center rounded-xl border border-white/10 bg-[#16161d] p-0.5">
+                  <button
+                    type="button"
+                    aria-pressed={arSubEnabled}
+                    onClick={() => {
+                      const next = !arSubEnabled;
+                      setArSubEnabled(next);
+                      onShowToast(next ? 'Arabic subtitles ON' : 'Arabic subtitles OFF');
+                    }}
+                    title="One-tap Arabic subtitles (Films, Series & Anime)"
+                    className={`inline-flex min-h-[42px] lg:h-[38px] xl:h-[42px] items-center gap-1.5 rounded-lg px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                      arSubEnabled
+                        ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.38)]'
+                        : 'text-[#d4ced0] hover:text-white'
+                    }`}
+                  >
+                    <Subtitles className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {arSubEnabled
+                        ? activeSubMatch
+                          ? `Arabic Sub · ${activeSubMatch.matchPercent}%`
+                          : 'Arabic Sub · ON'
+                        : 'Arabic Sub'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-expanded={arSubPanelOpen}
+                    aria-label="Arabic subtitle settings and upload"
+                    title="Switch subtitle track, adjust timing sync, or upload .SRT/.VTT"
+                    onClick={() => setArSubPanelOpen((prev) => !prev)}
+                    className={`grid min-h-[42px] lg:h-[38px] xl:h-[42px] w-10 place-items-center rounded-lg transition-colors cursor-pointer ${
+                      arSubPanelOpen
+                        ? 'bg-white/10 text-white'
+                        : 'text-[#9e989a] hover:text-white'
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
 
                 <button
                   type="button"
@@ -1426,57 +1625,165 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             </div>
 
-            {/* External Arabic Subtitles Controls Drawer */}
-            {arSubPanelOpen && (
+            {/* Compact Live Arabic Subtitle Quick Bar (shown whenever Arabic Sub is ON or Settings clicked) */}
+            {(arSubEnabled || arSubPanelOpen) && (
               <div
                 role="region"
-                aria-label="External Arabic subtitle controls"
-                className="rounded-xl border border-white/[0.1] bg-[#15151d] p-3.5 space-y-3"
+                aria-label="Arabic subtitle controls"
+                className="rounded-xl border border-white/[0.1] bg-[#15151d] px-3.5 py-2.5 space-y-2.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="text-xs xl:text-sm font-semibold text-white">
-                      External Arabic Subtitles
-                    </span>
-                    <span className="text-[11px] text-[#9e989a] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                    <span className="text-xs font-semibold text-white">Arabic Subtitles</span>
+
+                    {activeSubMatch && (
+                      <div
+                        title={`Sub covers ${formatPlaybackTime(activeSubMatch.coveredSeconds)} of ${formatPlaybackTime(activeSubMatch.expectedSeconds)} (${Math.round(activeSubMatch.arabicRatio * 100)}% Arabic script)`}
+                        className="inline-flex items-center gap-2 rounded-md border border-white/10 bg-[#1b1b24] px-2 py-1 text-[11px] tabular-nums"
+                      >
+                        <span
+                          className={`font-bold ${
+                            activeSubMatch.matchPercent >= 85
+                              ? 'text-emerald-400'
+                              : activeSubMatch.matchPercent >= 55
+                                ? 'text-amber-300'
+                                : 'text-[#fb7185]'
+                          }`}
+                        >
+                          {activeSubMatch.matchPercent}% match
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-12 overflow-hidden rounded-full bg-white/10"
+                        >
+                          <span
+                            className={`block h-full rounded-full ${
+                              activeSubMatch.matchPercent >= 85
+                                ? 'bg-emerald-400'
+                                : activeSubMatch.matchPercent >= 55
+                                  ? 'bg-amber-400'
+                                  : 'bg-[#e11d48]'
+                            }`}
+                            style={{ width: `${activeSubMatch.matchPercent}%` }}
+                          />
+                        </span>
+                        <span className="hidden sm:inline text-[#9e989a]">
+                          {formatPlaybackTime(activeSubMatch.coveredSeconds)} / {formatPlaybackTime(activeSubMatch.expectedSeconds)}
+                        </span>
+                      </div>
+                    )}
+
+                    <span className="text-[11px] text-[#b5afb2] tabular-nums">
                       {arTracksLoading
-                        ? 'Searching Arabic tracks…'
+                        ? 'Finding Arabic subtitles…'
                         : arCuesLoading
-                          ? 'Loading subtitle cues…'
+                          ? 'Loading lines…'
                           : allArTracks.length > 0
-                            ? `${allArTracks.length} Arabic track${allArTracks.length === 1 ? '' : 's'} ready${arCues.length ? ` · ${arCues.length} lines` : ''}`
+                            ? `${arCues.length ? `${arCues.length} lines` : 'Ready'} · ${
+                                subHasTelemetry
+                                  ? `Synced ${formatPlaybackTime(currentVideoTimeForSub)}`
+                                  : `Timer ${formatPlaybackTime(currentVideoTimeForSub)}`
+                              }`
                             : 'No auto-match'}
                     </span>
+
+                    {!subHasTelemetry && allArTracks.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => syncSubClock(undefined, !subPlaying, false)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[#fb7185]/45 bg-[#e11d48]/15 px-2.5 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          {subPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                          <span>{subPlaying ? 'Pause' : 'Start sync'}</span>
+                        </button>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const raw = subJumpInput.trim();
+                            if (!raw) return;
+                            const parts = raw.split(':').map((p) => Number(p.trim()));
+                            let sec = NaN;
+                            if (parts.length === 1 && Number.isFinite(parts[0]) && parts[0] >= 0) {
+                              sec = parts[0];
+                            } else if (
+                              parts.length === 2 &&
+                              Number.isFinite(parts[0]) &&
+                              Number.isFinite(parts[1]) &&
+                              parts[0] >= 0 &&
+                              parts[1] >= 0 &&
+                              parts[1] < 60
+                            ) {
+                              sec = parts[0] * 60 + parts[1];
+                            } else if (
+                              parts.length === 3 &&
+                              Number.isFinite(parts[0]) &&
+                              Number.isFinite(parts[1]) &&
+                              Number.isFinite(parts[2]) &&
+                              parts[0] >= 0 &&
+                              parts[1] >= 0 &&
+                              parts[1] < 60 &&
+                              parts[2] >= 0 &&
+                              parts[2] < 60
+                            ) {
+                              sec = parts[0] * 3600 + parts[1] * 60 + parts[2];
+                            }
+                            if (!Number.isFinite(sec)) {
+                              onShowToast('Enter time like 12:30 or 1:05:00.');
+                              return;
+                            }
+                            syncSubClock(sec, true, false);
+                            setSubJumpInput('');
+                            onShowToast(`Subtitle timer jumped to ${formatPlaybackTime(sec)}`);
+                          }}
+                          className="inline-flex items-center gap-1"
+                        >
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={subJumpInput}
+                            onChange={(e) => setSubJumpInput(e.target.value)}
+                            placeholder="mm:ss"
+                            aria-label="Jump subtitle timer to timestamp (mm:ss)"
+                            className="h-[34px] w-[72px] rounded-md border border-white/12 bg-[#1c1c26] px-2 text-[11px] text-white placeholder-[#7d777a] tabular-nums focus:border-[#e11d48] focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="min-h-[34px] rounded-md border border-white/12 bg-[#1c1c25] px-2 text-[11px] font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white cursor-pointer"
+                          >
+                            Jump
+                          </button>
+                        </form>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      aria-pressed={arSubEnabled}
-                      onClick={() => setArSubEnabled((prev) => !prev)}
-                      className={`min-h-[40px] rounded-lg px-3 text-xs font-semibold transition-colors cursor-pointer ${
-                        arSubEnabled
-                          ? 'bg-[#e11d48] text-white'
-                          : 'border border-white/15 bg-[#1e1e28] text-[#d4ced0] hover:text-white'
-                      }`}
-                    >
-                      {arSubEnabled ? 'Overlay ON' : 'Overlay OFF'}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={toggleFullscreen}
-                      title="Use theater fullscreen (F) so external Arabic subtitles remain visible over fullscreen video"
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#1e1e28] px-3 text-xs font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
-                    >
-                      {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                      <span>{isFullscreen ? 'Exit Full' : 'Full w/ Sub (F)'}</span>
-                    </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {allArTracks.length > 0 && (
+                      <select
+                        aria-label="Select Arabic subtitle track"
+                        value={arSelectedTrackId}
+                        onChange={(e) => {
+                          setArSelectedTrackId(e.target.value);
+                          setArSubEnabled(true);
+                        }}
+                        className="min-h-[36px] max-w-[230px] rounded-lg border border-white/12 bg-[#1c1c26] px-2.5 text-xs text-white focus:border-[#e11d48]"
+                      >
+                        {allArTracks.map((t) => {
+                          const score = arTrackScores[t.id];
+                          return (
+                            <option key={t.id} value={t.id}>
+                              {score ? `${t.label} · ${score.matchPercent}%` : t.label}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
 
                     <input
                       ref={subFileInputRef}
                       type="file"
-                      accept=".srt,.vtt,text/vtt,application/x-subrip"
+                      accept=".srt,.vtt,.ass,.ssa,text/vtt,application/x-subrip"
                       className="hidden"
                       onChange={(e) => {
                         void handleLocalSubtitleUpload(e.target.files?.[0]);
@@ -1486,110 +1793,250 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     <button
                       type="button"
                       onClick={() => subFileInputRef.current?.click()}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#1e1e28] px-3 text-xs font-medium text-[#e4dfe0] hover:border-[#fb7185]/60 hover:text-white transition-colors cursor-pointer"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#1e1e28] px-2.5 text-xs font-medium text-[#e4dfe0] hover:border-[#fb7185]/60 hover:text-white transition-colors cursor-pointer"
                     >
                       <Upload className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                      <span>Load .SRT/.VTT</span>
+                      <span>Upload .SRT</span>
                     </button>
-                  </div>
-                </div>
 
-                {allArTracks.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {allArTracks.map((track) => {
-                      const active = track.id === arSelectedTrackId;
-                      return (
-                        <button
-                          key={track.id}
-                          type="button"
-                          onClick={() => {
-                            setArSelectedTrackId(track.id);
-                            setArSubEnabled(true);
-                          }}
-                          title={track.releaseName}
-                          className={`min-h-[38px] max-w-[260px] truncate rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
-                            active
-                              ? 'border-[#e11d48]/70 bg-[#e11d48]/18 text-white'
-                              : 'border-white/10 bg-[#1c1c25] text-[#b5afb2] hover:border-white/25 hover:text-white'
-                          }`}
-                        >
-                          {track.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {arTracksNote && (
-                  <p className="text-[11px] xl:text-xs text-[#c8b89a]">{arTracksNote}</p>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-white/[0.06]">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-[#9e989a] mr-1">Sync offset:</span>
-                    {([-5, -0.5] as const).map((delta) => (
-                      <button
-                        key={delta}
-                        type="button"
-                        onClick={() => setArOffsetSec((v) => Number((v + delta).toFixed(1)))}
-                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
-                      >
-                        {delta}s
-                      </button>
-                    ))}
                     <button
                       type="button"
-                      onClick={() => setArOffsetSec(0)}
-                      className="min-h-[34px] rounded-md border border-white/10 bg-[#121218] px-2.5 font-semibold text-white tabular-nums cursor-pointer"
-                      title="Reset timing offset to 0s"
+                      onClick={() => void toggleFullscreen()}
+                      title="Use this Fullscreen button (or F) so Arabic subtitles stay visible"
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-white/12 bg-[#1e1e28] px-2.5 text-xs font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
                     >
-                      {arOffsetSec > 0 ? `+${arOffsetSec.toFixed(1)}s` : `${arOffsetSec.toFixed(1)}s`}
+                      {isFullscreen || pseudoFullscreen ? (
+                        <Minimize2 className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                      ) : (
+                        <Maximize2 className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                      )}
+                      <span>{isFullscreen || pseudoFullscreen ? 'Exit (F)' : 'Full (F)'}</span>
                     </button>
-                    {([0.5, 5] as const).map((delta) => (
-                      <button
-                        key={delta}
-                        type="button"
-                        onClick={() => setArOffsetSec((v) => Number((v + delta).toFixed(1)))}
-                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
-                      >
-                        +{delta}s
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                    <span className="text-[#9e989a] tabular-nums">
-                      {subHasTelemetry
-                        ? `Auto-synced · ${formatPlaybackTime(currentVideoTimeForSub)}`
-                        : `Timer ${formatPlaybackTime(currentVideoTimeForSub)}`}
-                    </span>
-                    {!subHasTelemetry && (
-                      <button
-                        type="button"
-                        onClick={() => syncSubClock(undefined, !subPlaying, false)}
-                        className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[#fb7185]/40 bg-[#e11d48]/15 px-2.5 font-semibold text-white cursor-pointer"
-                      >
-                        {subPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                        <span>{subPlaying ? 'Pause timer' : 'Start timer'}</span>
-                      </button>
-                    )}
-
-                    <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#121218] p-0.5">
-                      {(['sm', 'md', 'lg'] as const).map((sz) => (
-                        <button
-                          key={sz}
-                          type="button"
-                          onClick={() => setArSubSize(sz)}
-                          className={`min-h-[30px] rounded-md px-2 text-[11px] font-semibold uppercase cursor-pointer ${
-                            arSubSize === sz ? 'bg-[#e11d48] text-white' : 'text-[#9e989a] hover:text-white'
-                          }`}
-                        >
-                          {sz}
-                        </button>
-                      ))}
-                    </div>
                   </div>
                 </div>
+
+                {arTracksNote && (
+                  <p className="text-[11px] text-[#c8b89a]">{arTracksNote}</p>
+                )}
+
+                {arCues.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-[#9e989a] mr-0.5">Speech sync:</span>
+                      <button
+                        type="button"
+                        onClick={() => updateArOffsetSec((v) => v + 2)}
+                        title="Show subtitles 2 seconds earlier"
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        « Earlier 2s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateArOffsetSec((v) => v + 0.5)}
+                        title="Show subtitles 0.5s earlier"
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        -0.5s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateArOffsetSec(0);
+                          onShowToast('Subtitle sync reset to 0s');
+                        }}
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#121218] px-2.5 font-semibold text-white tabular-nums cursor-pointer"
+                        title="Reset timing offset to 0s"
+                      >
+                        {Math.abs(arOffsetSec) < 0.05
+                          ? 'In sync'
+                          : arOffsetSec > 0
+                            ? `${arOffsetSec.toFixed(1)}s earlier`
+                            : `${Math.abs(arOffsetSec).toFixed(1)}s later`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateArOffsetSec((v) => v - 0.5)}
+                        title="Delay subtitles by 0.5s"
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        +0.5s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateArOffsetSec((v) => v - 2)}
+                        title="Delay subtitles by 2 seconds"
+                        className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        Later 2s »
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {neighborArabicCues.prev && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = neighborArabicCues.prev!;
+                            updateArOffsetSec(target.start - currentVideoTimeForSub * arTempo);
+                            if (!subHasTelemetry && !subPlaying) syncSubClock(undefined, true, false);
+                            onShowToast('Synced to previous spoken line');
+                          }}
+                          title={`Snap back to: "${neighborArabicCues.prev.text.replace(/\n/g, ' ')}"`}
+                          className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2.5 font-medium text-[#d4ced0] hover:border-white/30 hover:text-white cursor-pointer"
+                        >
+                          Prev line
+                        </button>
+                      )}
+                      {neighborArabicCues.next && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = neighborArabicCues.next!;
+                            updateArOffsetSec(target.start - currentVideoTimeForSub * arTempo);
+                            if (!subHasTelemetry && !subPlaying) syncSubClock(undefined, true, false);
+                            onShowToast('Synced to spoken line');
+                          }}
+                          title={`Click the moment they speak: "${neighborArabicCues.next.text.replace(/\n/g, ' ')}"`}
+                          className="inline-flex min-h-[34px] max-w-[230px] items-center gap-1.5 rounded-md border border-[#fb7185]/45 bg-[#e11d48]/15 px-2.5 font-semibold text-white hover:bg-[#e11d48]/30 cursor-pointer"
+                        >
+                          <span className="shrink-0">Next line now:</span>
+                          <span dir="rtl" className="truncate font-normal text-[#fda4af]">
+                            {neighborArabicCues.next.text.replace(/\n/g, ' ')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {arSubPanelOpen && (
+                  <div className="space-y-2.5 pt-2 border-t border-white/[0.06]">
+                    {selectedArTrack?.releaseName && (
+                      <p className="truncate text-[11px] text-[#9e989a]" title={selectedArTrack.releaseName}>
+                        Release: <span className="text-[#d4ced0]">{selectedArTrack.releaseName}</span>
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-[#9e989a] mr-0.5">Big jump:</span>
+                        {([30, 10] as const).map((delta) => (
+                          <button
+                            key={`early-${delta}`}
+                            type="button"
+                            onClick={() => updateArOffsetSec((v) => v + delta)}
+                            className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                          >
+                            Earlier {delta}s
+                          </button>
+                        ))}
+                        {([10, 30] as const).map((delta) => (
+                          <button
+                            key={`late-${delta}`}
+                            type="button"
+                            onClick={() => updateArOffsetSec((v) => v - delta)}
+                            className="min-h-[34px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                          >
+                            Later {delta}s
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#121218] p-0.5 text-[11px]">
+                          <span className="px-2 text-[#9e989a]">Style</span>
+                          {([
+                            { id: 'boxed', label: 'Box' },
+                            { id: 'clean', label: 'Clean' },
+                          ] as const).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setArSubStyle(opt.id)}
+                              className={`min-h-[30px] rounded-md px-2 font-semibold cursor-pointer ${
+                                arSubStyle === opt.id ? 'bg-[#e11d48] text-white' : 'text-[#9e989a] hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#121218] p-0.5 text-[11px]">
+                          <span className="px-2 text-[#9e989a]">Size</span>
+                          {(['sm', 'md', 'lg'] as const).map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() => setArSubSize(sz)}
+                              className={`min-h-[30px] rounded-md px-2 font-semibold uppercase cursor-pointer ${
+                                arSubSize === sz ? 'bg-[#e11d48] text-white' : 'text-[#9e989a] hover:text-white'
+                              }`}
+                            >
+                              {sz}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-[#9e989a] mr-0.5">Tempo (FPS):</span>
+                      <button
+                        type="button"
+                        onClick={() => updateArTempo(0.96)}
+                        title="Fix 25fps PAL drift (-4%)"
+                        className={`min-h-[32px] rounded-md border px-2 font-medium cursor-pointer tabular-nums ${
+                          Math.abs(arTempo - 0.96) < 0.002
+                            ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
+                            : 'border-white/10 bg-[#1c1c25] text-[#e4dfe0] hover:border-white/30'
+                        }`}
+                      >
+                        -4% PAL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateArTempo((v) => v - 0.001)}
+                        title="Slow subtitle drift by 0.1%"
+                        className="min-h-[32px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        -0.1%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateArTempo(1);
+                          onShowToast('Subtitle tempo reset to 1.000x');
+                        }}
+                        title="Reset subtitle speed to 1.000x"
+                        className="min-h-[32px] rounded-md border border-white/10 bg-[#121218] px-2.5 font-semibold text-white cursor-pointer tabular-nums"
+                      >
+                        {arTempo.toFixed(3)}x
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateArTempo((v) => v + 0.001)}
+                        title="Speed subtitle drift by 0.1%"
+                        className="min-h-[32px] rounded-md border border-white/10 bg-[#1c1c25] px-2 font-medium text-[#e4dfe0] hover:border-white/30 cursor-pointer tabular-nums"
+                      >
+                        +0.1%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateArTempo(1.0417)}
+                        title="Fix 23.976fps vs 25fps drift (+4.2%)"
+                        className={`min-h-[32px] rounded-md border px-2 font-medium cursor-pointer tabular-nums ${
+                          Math.abs(arTempo - 1.0417) < 0.002
+                            ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
+                            : 'border-white/10 bg-[#1c1c25] text-[#e4dfe0] hover:border-white/30'
+                        }`}
+                      >
+                        +4% PAL
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

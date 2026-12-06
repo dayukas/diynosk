@@ -35,9 +35,12 @@ const loadFirebaseModule = () => {
 import {
   buildBackupPayload,
   clearRecentSearches,
+  dismissAllEpisodeAlertKeys,
+  dismissEpisodeAlertKey,
   episodeWatchEntryKey,
   episodeWatchIdentity,
   loadContinueProgress,
+  loadDismissedEpisodeAlerts,
   loadEpisodeWatchState,
   loadList,
   loadRecentSearches,
@@ -51,6 +54,7 @@ import {
   saveTitleCache,
   type EpisodeWatchMap,
 } from './services/storage';
+import { computeListEpisodeAlerts, type EpisodeAlert } from './services/episodeAlerts';
 import type {
   AiringScheduleEntry,
   ContinueProgressEntry,
@@ -102,6 +106,9 @@ const NotFoundView = lazy(() =>
 );
 const AiringScheduleSection = lazy(() =>
   import('./components/AiringScheduleSection').then((m) => ({ default: m.AiringScheduleSection }))
+);
+const EpisodeAlertsSection = lazy(() =>
+  import('./components/EpisodeAlertsSection').then((m) => ({ default: m.EpisodeAlertsSection }))
 );
 
 const GENRES = [
@@ -216,6 +223,10 @@ export default function App() {
   );
   const [watchedMap, setWatchedMap] = useState<EpisodeWatchMap>(() => loadEpisodeWatchState());
   const [confirmClearContinue, setConfirmClearContinue] = useState(false);
+  const [episodeAlerts, setEpisodeAlerts] = useState<EpisodeAlert[]>([]);
+  const [dismissedEpisodeAlerts, setDismissedEpisodeAlerts] = useState<Set<string>>(() =>
+    loadDismissedEpisodeAlerts()
+  );
 
   // Active detail & player state
   const [detailStack, setDetailStack] = useState<MediaItem[]>([]);
@@ -692,6 +703,77 @@ export default function App() {
     }
     return map;
   }, [allBrowsePool, searchItems, titleCache]);
+
+  // Compute New Episode Out alerts for Series & Anime in user's lists
+  useEffect(() => {
+    const hasList =
+      continueEntries.length > 0 ||
+      watchingSet.size > 0 ||
+      laterSet.size > 0 ||
+      favoritesSet.size > 0;
+    if (!hasList) {
+      setEpisodeAlerts([]);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void computeListEpisodeAlerts({
+        continueEntries,
+        watchingSet,
+        laterSet,
+        favoritesSet,
+        libraryLookup,
+        watchedMap,
+        continueProgress,
+        weeklySchedule,
+        signal: controller.signal,
+      })
+        .then((nextAlerts) => {
+          if (!controller.signal.aborted) {
+            setEpisodeAlerts(nextAlerts);
+          }
+        })
+        .catch(() => {
+          // ignore silent background refresh failures
+        });
+    }, 350);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    continueEntries,
+    watchingSet,
+    laterSet,
+    favoritesSet,
+    libraryLookup,
+    watchedMap,
+    continueProgress,
+    weeklySchedule,
+  ]);
+
+  const visibleEpisodeAlerts = useMemo(
+    () => episodeAlerts.filter((a) => !dismissedEpisodeAlerts.has(a.alertKey)),
+    [episodeAlerts, dismissedEpisodeAlerts]
+  );
+
+  const episodeAlertsByTitle = useMemo(() => {
+    const map = new Map<string, EpisodeAlert>();
+    for (const alert of visibleEpisodeAlerts) {
+      if (!map.has(alert.title)) map.set(alert.title, alert);
+    }
+    return map;
+  }, [visibleEpisodeAlerts]);
+
+  const handleDismissEpisodeAlert = useCallback((alertKey: string) => {
+    setDismissedEpisodeAlerts(dismissEpisodeAlertKey(alertKey));
+  }, []);
+
+  const handleDismissAllEpisodeAlerts = useCallback((alertKeys: string[]) => {
+    setDismissedEpisodeAlerts(dismissAllEpisodeAlertKeys(alertKeys));
+  }, []);
 
   const becauseYouWatched = useMemo(() => {
     const candidateAnchorTitles = [
@@ -1236,7 +1318,7 @@ export default function App() {
         title: item.title,
         kind: item.kind,
         source: item.source || '',
-        sourceProvider: (saved?.provider || (item.kind === 'Anime' ? 'vidrift' : 'vidrift')) as PlayerSourceId,
+        sourceProvider: (saved?.provider || (item.kind === 'Anime' ? 'vidrift' : 'vidy')) as PlayerSourceId,
         watchedSeconds: watched,
         durationSeconds: duration,
         resumePending: watched > 0,
@@ -2386,6 +2468,19 @@ export default function App() {
                   </section>
                 ) : (
                   <>
+                    {/* New Episode Out Alerts for Watchlist */}
+                    {visibleEpisodeAlerts.length > 0 && (
+                      <Suspense fallback={null}>
+                        <EpisodeAlertsSection
+                          alerts={visibleEpisodeAlerts}
+                          onWatchEpisode={(item, season, episode) => openPlayer(item, season, episode)}
+                          onOpenDetails={openDetails}
+                          onDismissAlert={handleDismissEpisodeAlert}
+                          onDismissAll={handleDismissAllEpisodeAlerts}
+                        />
+                      </Suspense>
+                    )}
+
                     {/* Continue Watching Shelf */}
                     {continueEntries.length > 0 && (
                       <section ref={continueSectionRef} aria-label="Continue watching" className="scroll-mt-24">
@@ -2425,35 +2520,41 @@ export default function App() {
                         </div>
 
                         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
-                          {continueEntries.map((entry) => (
-                            <ContinueCard
-                              key={entry.title}
-                              entry={entry}
-                              onOpenDetails={(e) =>
-                                openDetails({
-                                  ...e,
-                                  backdrop: e.backdrop || '',
-                                  genres: e.genres || [],
-                                })
-                              }
-                              onResume={(e) => openPlayer(e)}
-                              onRemove={(title) => {
-                                setWatchingSet((prev) => {
-                                  const next = new Set(prev);
-                                  next.delete(title);
-                                  saveList('watching', next);
-                                  return next;
-                                });
-                                setContinueProgress((prev) => {
-                                  const next = { ...prev };
-                                  delete next[title];
-                                  saveContinueProgress(next);
-                                  return next;
-                                });
-                                showToast('Removed from Continue Watching');
-                              }}
-                            />
-                          ))}
+                          {continueEntries.map((entry) => {
+                            const epAlert = episodeAlertsByTitle.get(entry.title);
+                            return (
+                              <ContinueCard
+                                key={entry.title}
+                                entry={entry}
+                                newEpisodeCue={
+                                  epAlert ? `New · ${epAlert.episodeLabel} · ${epAlert.recencyLabel}` : undefined
+                                }
+                                onOpenDetails={(e) =>
+                                  openDetails({
+                                    ...e,
+                                    backdrop: e.backdrop || '',
+                                    genres: e.genres || [],
+                                  })
+                                }
+                                onResume={(e) => openPlayer(e)}
+                                onRemove={(title) => {
+                                  setWatchingSet((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(title);
+                                    saveList('watching', next);
+                                    return next;
+                                  });
+                                  setContinueProgress((prev) => {
+                                    const next = { ...prev };
+                                    delete next[title];
+                                    saveContinueProgress(next);
+                                    return next;
+                                  });
+                                  showToast('Removed from Continue Watching');
+                                }}
+                              />
+                            );
+                          })}
                         </div>
                       </section>
                     )}
@@ -2859,6 +2960,7 @@ export default function App() {
               history: historySet,
             }}
             titleLookup={libraryLookup}
+            episodeAlerts={visibleEpisodeAlerts}
             user={user}
             cloudSyncing={cloudSyncing}
             authBusy={authBusy}
@@ -2868,6 +2970,9 @@ export default function App() {
             onSelectTab={setActiveLibraryTab}
             onBrowseTitles={handleGoHome}
             onOpenDetails={openDetails}
+            onWatchEpisode={(item, season, episode) => openPlayer(item, season, episode)}
+            onDismissEpisodeAlert={handleDismissEpisodeAlert}
+            onDismissAllEpisodeAlerts={handleDismissAllEpisodeAlerts}
             onToggleFavorite={(t) => toggleCollection('favorites', t)}
             onToggleLater={(t) => toggleCollection('later', t)}
             onRemoveItems={removeFromLibraryTab}
@@ -3039,6 +3144,7 @@ export default function App() {
             }}
             onClose={() => setAdvancedOpen(false)}
             onSubmit={handleAdvancedSubmit}
+            onShowToast={showToast}
           />
         )}
 
@@ -3067,6 +3173,11 @@ export default function App() {
             open={tvOverlayOpen}
             continueEntries={continueEntries}
             trendingItems={tmdbItems}
+            animeItems={animeItems}
+            topRatedItems={topRatedItems}
+            favoritesSet={favoritesSet}
+            laterSet={laterSet}
+            libraryLookup={libraryLookup}
             onContinueWatching={handleTvJumpContinue}
             onTrending={handleTvJumpTrending}
             onSearch={handleTvJumpSearch}
@@ -3074,10 +3185,16 @@ export default function App() {
               setTvOverlayOpen(false);
               openPlayer(entry);
             }}
+            onPlayItem={(item) => {
+              setTvOverlayOpen(false);
+              openPlayer(item);
+            }}
             onOpenTitle={(item) => {
               setTvOverlayOpen(false);
               openDetails(item);
             }}
+            onSurpriseMe={handleSurpriseMe}
+            onShowToast={showToast}
             onClose={() => setTvOverlayOpen(false)}
           />
         )}

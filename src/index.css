@@ -47,7 +47,13 @@
     box-shadow: none !important;
   }
 
-  .search-shell:focus-within {
+  [data-search-input]::-webkit-search-cancel-button,
+  [data-search-input]::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  html[data-input-mode="keyboard"] .search-shell:focus-within {
     outline: 2.5px solid #ffffff;
     outline-offset: 2px;
     box-shadow: 0 0 0 5px rgba(225, 29, 72, 0.75), 0 0 28px rgba(225, 29, 72, 0.25);
@@ -56,7 +62,7 @@
   @media (min-width: 1280px) {
     :where(a, button, input, select, textarea, [tabindex]):focus-visible,
     html[data-input-mode="keyboard"] :where(a, button, input, select, textarea, [tabindex]):focus,
-    .search-shell:focus-within {
+    html[data-input-mode="keyboard"] .search-shell:focus-within {
       outline-width: 3px;
       outline-offset: 3px;
       box-shadow: 0 0 0 6px rgba(225, 29, 72, 0.88), 0 16px 38px rgba(0, 0, 0, 0.82);

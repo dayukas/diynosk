@@ -1,11 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Check,
   ChevronDown,
   Clock,
   Compass,
   LogIn,
   Menu,
+  Mic,
   Search,
   SlidersHorizontal,
   Star,
@@ -16,6 +18,7 @@ import {
 import type { User } from 'firebase/auth';
 import type { MediaItem, MediaKind, SortMode } from '../types/media';
 import { trustedArtworkUrl } from '../services/catalogApi';
+import { useVoiceSearch } from '../hooks/useVoiceSearch';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export interface SearchQuickPick {
@@ -106,14 +109,45 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [scrolled, setScrolled] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [hoveredNavIdx, setHoveredNavIdx] = useState<number | null>(null);
+  const [activePill, setActivePill] = useState<{ left: number; width: number; ready: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+  });
+  const [activePillAnimate, setActivePillAnimate] = useState(false);
+  const [hoverPill, setHoverPill] = useState<{ left: number; width: number; visible: boolean }>({
+    left: 0,
+    width: 0,
+    visible: false,
+  });
 
   const typeWrapRef = useRef<HTMLDivElement>(null);
-  const searchContainerRef = useRef<HTMLDivElement>(null);
+  const desktopSearchBoxRef = useRef<HTMLDivElement>(null);
   const mobileSearchContainerRef = useRef<HTMLDivElement>(null);
+  const mobileSearchToggleRef = useRef<HTMLButtonElement>(null);
   const navRef = useRef<HTMLElement>(null);
+  const navItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const mobileInputRef = useRef<HTMLInputElement>(null);
+
+  const {
+    isListening: voiceListening,
+    toggleListening: toggleVoiceSearch,
+    stopListening: stopVoiceSearch,
+  } = useVoiceSearch({
+    onTranscript: (text, isFinal) => {
+      onSearchChange(text);
+      setDropdownOpen(true);
+      if (isFinal) {
+        onShowToast?.(`Heard “${text}”`);
+      }
+    },
+    onError: (msg) => {
+      onShowToast?.(msg);
+    },
+  });
 
   useEffect(() => {
     const onScroll = () => {
@@ -126,7 +160,11 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   useEffect(() => {
     if (mobileSearchOpen) {
-      window.setTimeout(() => mobileInputRef.current?.focus(), 40);
+      const timer = window.setTimeout(() => {
+        mobileInputRef.current?.focus();
+        setDropdownOpen(true);
+      }, 40);
+      return () => window.clearTimeout(timer);
     }
   }, [mobileSearchOpen]);
 
@@ -145,15 +183,17 @@ export const TopBar: React.FC<TopBarProps> = ({
   }, [focusSearchNonce]);
 
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
+    const onDocPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (typeWrapRef.current && !typeWrapRef.current.contains(target)) {
         setTypeMenuOpen(false);
       }
-      const inDesktopSearch = searchContainerRef.current?.contains(target);
+      const inDesktopSearch = desktopSearchBoxRef.current?.contains(target);
       const inMobileSearch = mobileSearchContainerRef.current?.contains(target);
-      if (!inDesktopSearch && !inMobileSearch) {
+      const inMobileToggle = mobileSearchToggleRef.current?.contains(target);
+      if (!inDesktopSearch && !inMobileSearch && !inMobileToggle) {
         setDropdownOpen(false);
+        setSearchFocused(false);
       }
       if (
         navRef.current &&
@@ -164,14 +204,17 @@ export const TopBar: React.FC<TopBarProps> = ({
         setMenuOpen(false);
       }
     };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (typeMenuOpen || menuOpen || dropdownOpen || mobileSearchOpen) {
+        if (typeMenuOpen || menuOpen || dropdownOpen || mobileSearchOpen || voiceListening) {
           e.preventDefault();
+          stopVoiceSearch();
           setTypeMenuOpen(false);
           setMenuOpen(false);
           setDropdownOpen(false);
-          if (!searchQuery.trim()) setMobileSearchOpen(false);
+          setMobileSearchOpen(false);
+          setSearchFocused(false);
           inputRef.current?.blur();
           mobileInputRef.current?.blur();
         }
@@ -192,13 +235,14 @@ export const TopBar: React.FC<TopBarProps> = ({
         }
       }
     };
-    document.addEventListener('click', onDocClick);
+
+    document.addEventListener('pointerdown', onDocPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [typeMenuOpen, menuOpen, dropdownOpen, mobileSearchOpen, searchQuery]);
+  }, [typeMenuOpen, menuOpen, dropdownOpen, mobileSearchOpen, voiceListening, stopVoiceSearch]);
 
   const navItems: Array<{ label: string; active: boolean; onClick: () => void }> = [
     {
@@ -243,19 +287,72 @@ export const TopBar: React.FC<TopBarProps> = ({
     },
   ];
 
+  const activeNavIdx = navItems.findIndex((item) => item.active);
+
+  const measureNavPills = useCallback(() => {
+    if (menuOpen) return;
+    if (activeNavIdx >= 0) {
+      const btn = navItemRefs.current[activeNavIdx];
+      if (btn && btn.offsetWidth > 0) {
+        setActivePill({ left: btn.offsetLeft, width: btn.offsetWidth, ready: true });
+      }
+    } else {
+      setActivePill((prev) => (prev.ready ? { ...prev, ready: false } : prev));
+    }
+
+    if (hoveredNavIdx !== null && hoveredNavIdx !== activeNavIdx) {
+      const hBtn = navItemRefs.current[hoveredNavIdx];
+      if (hBtn && hBtn.offsetWidth > 0) {
+        setHoverPill({ left: hBtn.offsetLeft, width: hBtn.offsetWidth, visible: true });
+        return;
+      }
+    }
+    const fallbackBtn = activeNavIdx >= 0 ? navItemRefs.current[activeNavIdx] : null;
+    if (fallbackBtn && fallbackBtn.offsetWidth > 0) {
+      setHoverPill({ left: fallbackBtn.offsetLeft, width: fallbackBtn.offsetWidth, visible: false });
+    } else {
+      setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+    }
+  }, [activeNavIdx, hoveredNavIdx, menuOpen]);
+
+  useLayoutEffect(() => {
+    measureNavPills();
+  }, [measureNavPills]);
+
+  useEffect(() => {
+    if (!activePill.ready || activePillAnimate) return;
+    const raf = window.requestAnimationFrame(() => setActivePillAnimate(true));
+    return () => window.cancelAnimationFrame(raf);
+  }, [activePill.ready, activePillAnimate]);
+
+  useEffect(() => {
+    const navEl = navRef.current;
+    if (!navEl) return;
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => measureNavPills());
+      ro.observe(navEl);
+    }
+    document.fonts?.ready?.then(() => measureNavPills()).catch(() => {});
+    return () => {
+      ro?.disconnect();
+    };
+  }, [measureNavPills]);
+
   const renderInstantResultsDropdown = (isMobile = false) => {
     if (!dropdownOpen || searchPageActive) return null;
     const hasQuery = Boolean(searchQuery.trim());
+
+    const posClass = isMobile
+      ? 'inset-x-0 top-[calc(100%+6px)] max-h-[min(60dvh,390px)] overflow-y-auto overscroll-contain'
+      : 'right-0 top-[calc(100%+10px)] w-[min(calc(100vw-24px),410px)] max-h-[min(72vh,460px)] overflow-y-auto overscroll-contain';
 
     if (!hasQuery) {
       return (
         <div
           role="region"
           aria-label="Recent searches and quick picks"
-          onMouseDown={(e) => e.preventDefault()}
-          className={`absolute ${
-            isMobile ? 'inset-x-3 top-[calc(100%+6px)]' : 'right-0 top-[calc(100%+8px)] w-[min(92vw,420px)]'
-          } z-50 overflow-hidden rounded-xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] p-3 space-y-3.5`}
+          className={`absolute ${posClass} z-50 rounded-2xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.88)] p-3 space-y-3.5`}
         >
           {recentSearches.length > 0 && (
             <div>
@@ -278,18 +375,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                 {recentSearches.map((term) => (
                   <div
                     key={term}
-                    className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] transition-colors"
+                    className="flex items-center gap-1 rounded-xl hover:bg-white/[0.05] transition-colors"
                   >
                     <button
                       type="button"
                       onClick={() => {
                         setDropdownOpen(false);
                         setMobileSearchOpen(false);
+                        setSearchFocused(false);
                         inputRef.current?.blur();
                         mobileInputRef.current?.blur();
                         onSelectRecentSearch?.(term);
                       }}
-                      className="flex flex-1 min-w-0 min-h-[44px] items-center gap-2.5 px-2.5 text-left text-xs xl:text-sm font-medium text-[#ece7e8] hover:text-white cursor-pointer"
+                      className="flex flex-1 min-w-0 min-h-[42px] items-center gap-2.5 px-2.5 text-left text-xs xl:text-sm font-medium text-[#ece7e8] hover:text-white cursor-pointer"
                     >
                       <Search className="h-3.5 w-3.5 shrink-0 text-[#868084]" aria-hidden="true" />
                       <span className="truncate">{term}</span>
@@ -299,7 +397,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                         type="button"
                         onClick={() => onRemoveRecentSearch(term)}
                         aria-label={`Remove ${term} from recent searches`}
-                        className="grid h-11 w-10 shrink-0 place-items-center text-[#868084] hover:text-[#fb7185] transition-colors cursor-pointer"
+                        className="grid h-10 w-10 shrink-0 place-items-center text-[#868084] hover:text-[#fb7185] transition-colors cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -326,11 +424,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                   onClick={() => {
                     setDropdownOpen(false);
                     setMobileSearchOpen(false);
+                    setSearchFocused(false);
                     inputRef.current?.blur();
                     mobileInputRef.current?.blur();
                     onSelectQuickPick?.(pick);
                   }}
-                  className="flex min-h-[44px] items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-left text-xs font-medium text-[#e4dfe0] hover:border-[#e11d48]/50 hover:bg-[#e11d48]/12 hover:text-white transition-colors cursor-pointer"
+                  className="flex min-h-[42px] items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-left text-xs font-medium text-[#e4dfe0] hover:border-[#e11d48]/50 hover:bg-[#e11d48]/12 hover:text-white transition-colors cursor-pointer"
                 >
                   <span className="truncate">{pick.label}</span>
                   <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[#868084]" aria-hidden="true" />
@@ -346,10 +445,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div
         role="region"
         aria-label="Instant search results"
-        onMouseDown={(e) => e.preventDefault()}
-        className={`absolute ${
-          isMobile ? 'inset-x-3 top-[calc(100%+6px)]' : 'right-0 top-[calc(100%+8px)] w-[min(92vw,420px)]'
-        } z-50 overflow-hidden rounded-xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.85)]`}
+        className={`absolute ${posClass} z-50 rounded-2xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.88)]`}
       >
         {searchLoading ? (
           <div className="p-2.5 space-y-2" aria-busy="true">
@@ -365,7 +461,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         ) : searchResults.length > 0 ? (
           <>
-            <div className="max-h-[380px] overflow-y-auto p-1.5 space-y-1">
+            <div className="p-1.5 space-y-1">
               {searchResults.slice(0, 6).map((item, idx) => {
                 const thumb = trustedArtworkUrl(item.poster);
                 const kindLabel = item.kind === 'Film' ? 'Movie' : item.kind;
@@ -377,11 +473,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                     onClick={() => {
                       setDropdownOpen(false);
                       setMobileSearchOpen(false);
+                      setSearchFocused(false);
                       onSelectSearchResult?.(item);
                     }}
-                    className="flex w-full min-h-[52px] items-center gap-3 rounded-lg p-2 text-left hover:bg-white/[0.06] transition-colors cursor-pointer group"
+                    className="flex w-full min-h-[52px] items-center gap-3 rounded-xl p-2 text-left hover:bg-white/[0.06] transition-colors cursor-pointer group"
                   >
-                    <div className="h-14 w-10 shrink-0 overflow-hidden rounded-md border border-white/[0.08] bg-[#17171f]">
+                    <div className="h-14 w-10 shrink-0 overflow-hidden rounded-lg border border-white/[0.08] bg-[#17171f]">
                       {thumb ? (
                         <img
                           src={thumb}
@@ -422,9 +519,10 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={() => {
                 setDropdownOpen(false);
                 setMobileSearchOpen(false);
+                setSearchFocused(false);
                 onSubmitSearch?.();
               }}
-              className="flex w-full min-h-[44px] items-center justify-between border-t border-white/[0.08] bg-white/[0.02] px-3.5 py-2.5 text-xs xl:text-sm font-semibold text-[#fb7185] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+              className="sticky bottom-0 flex w-full min-h-[44px] items-center justify-between border-t border-white/[0.08] bg-[#101016]/98 px-3.5 py-2.5 text-xs xl:text-sm font-semibold text-[#fb7185] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer rounded-b-2xl"
             >
               <span className="truncate">
                 See all {searchResults.length} results for “{searchQuery.trim()}”
@@ -442,6 +540,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={() => {
                 setDropdownOpen(false);
                 setMobileSearchOpen(false);
+                setSearchFocused(false);
                 onSubmitSearch?.();
               }}
               className="mt-2 min-h-[44px] px-3 text-xs font-semibold text-[#fb7185] hover:text-white transition-colors cursor-pointer"
@@ -455,22 +554,25 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
-    <header
-      className={`sticky top-0 z-40 w-full bg-[#070709] border-b border-white/[0.08] transition-shadow duration-200 ${
-        scrolled ? 'shadow-[0_14px_40px_rgba(0,0,0,0.75)]' : ''
-      }`}
-    >
-      <div className="relative mx-auto flex h-16 md:h-[68px] xl:h-[76px] 2xl:h-20 max-w-[1720px] items-center justify-between gap-2.5 sm:gap-3 md:gap-3 lg:gap-4 xl:gap-5 2xl:gap-7 px-3 sm:px-6 lg:px-8 xl:px-10 2xl:px-16">
+    <header className="sticky top-0 z-40 w-full px-2.5 sm:px-5 lg:px-8 pt-2 pb-1.5 bg-gradient-to-b from-[#070709]/95 via-[#070709]/75 to-transparent pointer-events-none">
+      <div
+        className={`pointer-events-auto relative mx-auto flex h-[50px] sm:h-[54px] xl:h-[58px] max-w-[1680px] items-center justify-between gap-2 sm:gap-3 lg:gap-4 px-2 sm:px-3.5 lg:px-4.5 rounded-2xl border transition-all duration-200 ${
+          scrolled
+            ? 'border-white/[0.13] bg-[#0b0b11]/94 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl'
+            : 'border-white/[0.08] bg-[#0a0a0f]/86 shadow-[0_8px_28px_rgba(0,0,0,0.45)] backdrop-blur-xl'
+        }`}
+      >
         {/* Zone 1: Clean Cinema Brand Wordmark + Mobile Menu Trigger */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             ref={menuBtnRef}
             type="button"
-            className="md:hidden inline-flex h-11 w-11 items-center justify-center rounded-xl text-[#f4f1f0] hover:bg-white/[0.08] transition-colors cursor-pointer"
+            className="md:hidden inline-flex h-10 w-10 items-center justify-center rounded-xl text-[#f4f1f0] hover:bg-white/[0.08] transition-colors cursor-pointer"
             aria-label={menuOpen ? 'Close menu' : 'Open menu'}
             aria-expanded={menuOpen}
             onClick={() => {
               setMobileSearchOpen(false);
+              setDropdownOpen(false);
               setMenuOpen((prev) => !prev);
             }}
           >
@@ -485,13 +587,13 @@ export const TopBar: React.FC<TopBarProps> = ({
               onGoHome();
             }}
             aria-label="Diynosk home"
-            className="group font-display inline-flex min-h-[44px] items-center gap-2 sm:gap-2.5 rounded-lg px-1 py-1 text-base sm:text-lg md:text-[19px] xl:text-[22px] 2xl:text-2xl font-bold tracking-[0.14em] sm:tracking-[0.16em] text-white whitespace-nowrap shrink-0"
+            className="group font-display inline-flex h-10 items-center gap-2 rounded-xl px-1 text-[15px] sm:text-base xl:text-[18px] font-bold tracking-[0.14em] text-white whitespace-nowrap shrink-0"
           >
             <svg
               viewBox="0 0 40 40"
               fill="none"
               aria-hidden="true"
-              className="h-8 w-8 sm:h-9 sm:w-9 2xl:h-10 2xl:w-10 shrink-0 transition-transform duration-200 group-hover:scale-105 group-hover:drop-shadow-[0_0_12px_rgba(225,29,72,0.55)]"
+              className="h-7 w-7 sm:h-7.5 sm:w-7.5 xl:h-8 xl:w-8 shrink-0 transition-transform duration-200 group-hover:scale-105 group-hover:drop-shadow-[0_0_12px_rgba(225,29,72,0.55)]"
             >
               <defs>
                 <linearGradient id="diynoskDemonStroke" x1="20" y1="2" x2="20" y2="38" gradientUnits="userSpaceOnUse">
@@ -528,38 +630,68 @@ export const TopBar: React.FC<TopBarProps> = ({
           </a>
         </div>
 
-        {/* Zone 2: Clean Architectural Nav Links (Collapsible Mobile Menu + Tablet/Desktop/TV Row) */}
+        {/* Zone 2: Fluid Shared-Layout Nav Rail */}
         <nav
           ref={navRef}
           aria-label="Primary navigation"
+          onMouseLeave={() => setHoveredNavIdx(null)}
           className={`${
             menuOpen
-              ? 'flex flex-col absolute inset-x-3 top-[calc(100%+6px)] p-2.5 gap-1 rounded-2xl bg-[#101016]/98 backdrop-blur-2xl border border-white/[0.12] shadow-2xl z-50'
+              ? 'flex flex-col absolute inset-x-0 top-[calc(100%+8px)] p-2.5 gap-1 rounded-2xl bg-[#101016]/98 backdrop-blur-2xl border border-white/[0.12] shadow-2xl z-50'
               : 'hidden'
-          } md:static md:inset-auto md:flex md:h-full md:flex-row md:items-center md:gap-0.5 lg:gap-1 xl:gap-1.5 2xl:gap-2.5 md:bg-transparent md:border-0 md:p-0 md:shadow-none md:shrink-0`}
+          } md:relative md:inset-auto md:flex md:flex-row md:items-center md:gap-0.5 lg:gap-1 md:rounded-full md:border md:border-white/[0.07] md:bg-white/[0.025] md:p-1 md:shadow-none md:shrink-0`}
         >
-          {navItems.map((item) => (
+          {/* Smoothly gliding hover pill (desktop/tablet) */}
+          {!menuOpen && (
+            <span
+              aria-hidden="true"
+              style={{
+                width: `${hoverPill.width}px`,
+                transform: `translate3d(${hoverPill.left}px, -50%, 0)`,
+              }}
+              className={`hidden md:block pointer-events-none absolute left-0 top-1/2 h-8 xl:h-[34px] rounded-full bg-white/[0.06] transition-[transform,width,opacity] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                hoverPill.visible ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          )}
+
+          {/* Smoothly gliding active crimson pill + rose indicator (desktop/tablet) */}
+          {!menuOpen && activePill.ready && (
+            <span
+              aria-hidden="true"
+              style={{
+                width: `${activePill.width}px`,
+                transform: `translate3d(${activePill.left}px, -50%, 0)`,
+              }}
+              className={`hidden md:flex pointer-events-none absolute left-0 top-1/2 h-8 xl:h-[34px] items-end justify-center rounded-full border border-white/[0.11] bg-gradient-to-b from-white/[0.11] to-white/[0.05] shadow-[0_4px_16px_rgba(0,0,0,0.45),0_0_20px_rgba(225,29,72,0.12)] ${
+                activePillAnimate
+                  ? 'transition-[transform,width,opacity] duration-[340ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
+                  : ''
+              }`}
+            >
+              <span className="h-[2px] w-6 rounded-full nav-active-bar translate-y-[1px]" />
+            </span>
+          )}
+
+          {navItems.map((item, idx) => (
             <button
               key={item.label}
+              ref={(el) => {
+                navItemRefs.current[idx] = el;
+              }}
               type="button"
               onClick={item.onClick}
+              onMouseEnter={() => setHoveredNavIdx(idx)}
+              onFocus={() => setHoveredNavIdx(idx)}
+              onBlur={() => setHoveredNavIdx((prev) => (prev === idx ? null : prev))}
               aria-current={item.active ? 'page' : undefined}
-              className={`group relative flex items-center min-h-[44px] md:h-full px-3.5 md:px-1.5 lg:px-2.5 xl:px-3 2xl:px-4 text-[14px] md:text-[12.5px] lg:text-[13.5px] xl:text-[14px] 2xl:text-base tracking-[0.01em] whitespace-nowrap shrink-0 rounded-xl md:rounded-none transition-colors duration-150 cursor-pointer ${
+              className={`relative z-10 flex items-center min-h-[44px] md:min-h-[32px] md:h-8 xl:h-[34px] px-3.5 md:px-2.5 lg:px-3 xl:px-3.5 2xl:px-4 text-[14px] md:text-[12.5px] lg:text-[13px] xl:text-[13.5px] 2xl:text-[14px] tracking-[0.01em] whitespace-nowrap shrink-0 rounded-xl md:rounded-full transition-[color,transform] duration-200 active:scale-[0.96] cursor-pointer ${
                 item.active
-                  ? 'text-white font-semibold bg-white/[0.06] md:bg-transparent'
+                  ? 'text-white font-semibold bg-white/[0.08] md:bg-transparent'
                   : 'text-[#a8a2a6] font-medium hover:text-white hover:bg-white/[0.04] md:hover:bg-transparent'
               }`}
             >
-              <span className="relative z-10">{item.label}</span>
-
-              <span
-                aria-hidden="true"
-                className={`hidden md:block absolute left-2 right-2 lg:left-2.5 lg:right-2.5 bottom-0 h-[2.5px] 2xl:h-[3px] rounded-full transition-all duration-200 ${
-                  item.active
-                    ? 'nav-active-bar opacity-100 scale-x-100'
-                    : 'bg-white/35 opacity-0 scale-x-50 group-hover:opacity-100 group-hover:scale-x-100'
-                }`}
-              />
+              <span>{item.label}</span>
             </button>
           ))}
 
@@ -576,6 +708,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <SlidersHorizontal className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
                 <span>Advanced search &amp; filters</span>
               </button>
+              {onOpenTvMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenTvMode();
+                  }}
+                  className="flex min-h-[44px] items-center gap-2.5 rounded-xl px-3.5 text-[14px] font-medium text-[#d4cfd1] hover:bg-white/[0.06] hover:text-white cursor-pointer"
+                >
+                  <Tv className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+                  <span>TV Mode</span>
+                </button>
+              )}
               <div className="px-1">
                 <PWAInstallButton variant="button" onInstalledToast={onShowToast} />
               </div>
@@ -583,180 +728,216 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </nav>
 
-        {/* Zone 3: Unified Spotlight Search Control + Account / Install Actions */}
-        <div
-          ref={searchContainerRef}
-          className="relative flex flex-1 items-center justify-end gap-2 sm:gap-2.5 min-w-0"
-        >
+        {/* Zone 3: Unified Spotlight Search Control + TV / Account Actions */}
+        <div className="relative flex flex-1 items-center justify-end gap-1.5 sm:gap-2 min-w-0">
           {/* Phone Search Toggle (< 640px) */}
           <button
+            ref={mobileSearchToggleRef}
             type="button"
             onClick={() => {
               setMenuOpen(false);
-              setMobileSearchOpen((prev) => !prev);
+              if (mobileSearchOpen) {
+                stopVoiceSearch();
+                setMobileSearchOpen(false);
+                setDropdownOpen(false);
+                setSearchFocused(false);
+              } else {
+                setMobileSearchOpen(true);
+              }
             }}
             aria-expanded={mobileSearchOpen}
             aria-label={mobileSearchOpen ? 'Close search' : 'Search titles'}
-            className={`sm:hidden grid h-11 w-11 shrink-0 place-items-center rounded-xl border transition-colors cursor-pointer ${
+            className={`sm:hidden relative grid h-10 w-10 shrink-0 place-items-center rounded-full border transition-colors cursor-pointer ${
               mobileSearchOpen || searchQuery.trim()
-                ? 'border-[#e11d48]/70 bg-[#181219] text-white'
-                : 'border-white/[0.12] bg-[#101016] text-[#e4dfe0] hover:border-white/25'
+                ? 'border-[#e11d48]/75 bg-[#181219] text-white'
+                : 'border-white/[0.12] bg-[#121219] text-[#e4dfe0] hover:border-white/25'
             }`}
           >
             {mobileSearchOpen ? <X className="h-4 w-4" /> : <Search className="h-4 w-4" />}
+            {!mobileSearchOpen && searchQuery.trim() && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[#e11d48]"
+              />
+            )}
           </button>
 
           {/* Tablet / Desktop / TV Inline Spotlight Search (>= 640px) */}
-          <div
-            role="search"
-            className={`search-shell hidden sm:flex h-11 2xl:h-12 w-full min-w-[140px] max-w-[190px] md:max-w-[180px] lg:max-w-[260px] xl:max-w-[260px] 2xl:max-w-[380px] focus-within:md:max-w-[200px] focus-within:lg:max-w-[290px] focus-within:xl:max-w-[300px] focus-within:2xl:max-w-[420px] items-center rounded-xl border transition-all duration-200 ${
-              searchFocused
-                ? 'border-[#e11d48]/70 bg-[#121219] shadow-[0_0_24px_rgba(225,29,72,0.16)]'
-                : 'border-white/[0.11] bg-[#101015] hover:border-white/[0.22] hover:bg-[#14141b]'
-            }`}
-          >
-            <div ref={typeWrapRef} className="relative h-full flex items-center shrink-0">
-              <button
-                type="button"
-                onClick={() => setTypeMenuOpen((prev) => !prev)}
-                aria-haspopup="listbox"
-                aria-expanded={typeMenuOpen}
-                aria-label={`Search category: ${SEARCH_LABELS[searchType]}`}
-                className="inline-flex h-full items-center gap-1.5 px-2.5 lg:px-3 text-xs xl:text-[13px] font-medium text-[#e4dfe0] border-r border-white/[0.08] hover:text-white whitespace-nowrap cursor-pointer"
-              >
-                <span>{SEARCH_LABELS[searchType]}</span>
-                <ChevronDown className="h-3.5 w-3.5 text-[#9e989a]" />
-              </button>
-
-              {typeMenuOpen && (
-                <div
-                  role="listbox"
-                  aria-label="Search category"
-                  className="absolute left-0 top-[calc(100%+8px)] z-50 w-52 rounded-xl border border-white/[0.12] bg-[#121218]/98 backdrop-blur-2xl p-1.5 shadow-2xl"
+          <div ref={desktopSearchBoxRef} className="relative hidden sm:block flex-1 min-w-0 max-w-[230px] md:max-w-[220px] lg:max-w-[265px] xl:max-w-[295px] 2xl:max-w-[355px]">
+            <div
+              role="search"
+              className={`search-shell flex h-9 xl:h-[38px] w-full items-center rounded-full border transition-colors duration-150 ${
+                searchFocused || voiceListening
+                  ? 'border-[#e11d48]/80 bg-[#13131b] shadow-[0_0_22px_rgba(225,29,72,0.22)]'
+                  : 'border-white/[0.11] bg-[#121218] hover:border-white/[0.22] hover:bg-[#16161f]'
+              }`}
+            >
+              <div ref={typeWrapRef} className="relative h-full flex items-center shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTypeMenuOpen((prev) => !prev)}
+                  aria-haspopup="listbox"
+                  aria-expanded={typeMenuOpen}
+                  aria-label={`Search category: ${SEARCH_LABELS[searchType]}`}
+                  className="inline-flex h-full items-center gap-1 pl-3 pr-2 text-xs font-medium text-[#e4dfe0] border-r border-white/[0.08] hover:text-white whitespace-nowrap rounded-l-full cursor-pointer"
                 >
-                  {(['All', 'Film', 'Series', 'Anime'] as const).map((type) => (
+                  <span>{SEARCH_LABELS[searchType]}</span>
+                  <ChevronDown className="h-3 w-3 text-[#9e989a]" />
+                </button>
+
+                {typeMenuOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Search category"
+                    className="absolute left-0 top-[calc(100%+10px)] z-50 w-52 rounded-2xl border border-white/[0.12] bg-[#121218]/98 backdrop-blur-2xl p-1.5 shadow-2xl"
+                  >
+                    {(['All', 'Film', 'Series', 'Anime'] as const).map((type) => (
+                      <button
+                        key={type}
+                        type="button"
+                        role="option"
+                        aria-selected={searchType === type}
+                        onClick={() => {
+                          onSearchTypeChange(type);
+                          setTypeMenuOpen(false);
+                        }}
+                        className={`flex w-full min-h-[42px] items-center justify-between rounded-xl px-3 py-2 text-left text-[13px] transition-colors cursor-pointer ${
+                          searchType === type
+                            ? 'bg-[#e11d48]/18 text-white font-semibold'
+                            : 'text-[#d4cfd1] hover:bg-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        <span>{type === 'All' ? 'All titles' : SEARCH_LABELS[type]}</span>
+                        {searchType === type && <Check className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />}
+                      </button>
+                    ))}
+                    <div className="my-1.5 h-px bg-white/[0.08]" />
                     <button
-                      key={type}
                       type="button"
-                      role="option"
-                      aria-selected={searchType === type}
                       onClick={() => {
-                        onSearchTypeChange(type);
                         setTypeMenuOpen(false);
+                        setDropdownOpen(false);
+                        onOpenAdvancedSearch();
                       }}
-                      className={`flex w-full min-h-[44px] items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] transition-colors cursor-pointer ${
-                        searchType === type
-                          ? 'bg-[#e11d48]/18 text-white font-semibold'
-                          : 'text-[#d4cfd1] hover:bg-white/[0.06] hover:text-white'
-                      }`}
+                      className="flex w-full min-h-[42px] items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-[#e4dfe0] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
                     >
-                      <span>{type === 'All' ? 'All titles' : SEARCH_LABELS[type]}</span>
-                      {searchType === type && <span className="h-1.5 w-1.5 rounded-full bg-[#e11d48]" />}
+                      <SlidersHorizontal className="h-3.5 w-3.5 text-[#fb7185]" />
+                      <span>Advanced search</span>
                     </button>
-                  ))}
-                  <div className="my-1.5 h-px bg-white/[0.08]" />
+                  </div>
+                )}
+              </div>
+
+              <div className="relative flex flex-1 items-center min-w-0 pl-2 pr-1">
+                <Search className="h-3.5 w-3.5 shrink-0 text-[#9e989a]" aria-hidden="true" />
+                <input
+                  ref={inputRef}
+                  data-search-input="true"
+                  type="search"
+                  value={searchQuery}
+                  onFocus={() => {
+                    setSearchFocused(true);
+                    setDropdownOpen(true);
+                  }}
+                  onBlur={() => setSearchFocused(false)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    onSearchChange(val);
+                    setDropdownOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && searchQuery.trim()) {
+                      e.preventDefault();
+                      stopVoiceSearch();
+                      setDropdownOpen(false);
+                      setSearchFocused(false);
+                      inputRef.current?.blur();
+                      onSubmitSearch?.();
+                    }
+                  }}
+                  aria-label="Search titles"
+                  placeholder={voiceListening ? 'Listening… speak now' : 'Search titles…'}
+                  autoComplete="off"
+                  className="w-full min-w-0 bg-transparent pl-2 pr-1 text-xs xl:text-[13px] text-white placeholder:text-[#868084]"
+                />
+
+                {searchQuery ? (
                   <button
                     type="button"
                     onClick={() => {
-                      setTypeMenuOpen(false);
+                      stopVoiceSearch();
+                      onSearchChange('');
                       setDropdownOpen(false);
-                      onOpenAdvancedSearch();
                     }}
-                    className="flex w-full min-h-[44px] items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] text-[#e4dfe0] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+                    aria-label="Clear search text"
+                    className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[#a8a2a5] hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
                   >
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#fb7185]" />
-                    <span>Advanced search</span>
+                    <X className="h-3.5 w-3.5" />
                   </button>
-                </div>
-              )}
-            </div>
-
-            <div className="relative flex flex-1 items-center min-w-0 pl-2.5 pr-1.5">
-              <Search className="h-3.5 w-3.5 2xl:h-4 2xl:w-4 shrink-0 text-[#9e989a]" aria-hidden="true" />
-              <input
-                ref={inputRef}
-                data-search-input="true"
-                type="search"
-                value={searchQuery}
-                onFocus={() => {
-                  setSearchFocused(true);
-                  setDropdownOpen(true);
-                }}
-                onBlur={() => setSearchFocused(false)}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  onSearchChange(val);
-                  setDropdownOpen(true);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && searchQuery.trim()) {
-                    e.preventDefault();
-                    setDropdownOpen(false);
-                    inputRef.current?.blur();
-                    onSubmitSearch?.();
-                  }
-                }}
-                aria-label="Search titles"
-                placeholder="Search titles…"
-                autoComplete="off"
-                className="w-full min-w-0 bg-transparent pl-2 pr-1 text-xs xl:text-sm text-white placeholder:text-[#868084]"
-              />
-
-              {searchQuery ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSearchChange('');
-                    setDropdownOpen(false);
-                  }}
-                  aria-label="Clear search text"
-                  className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-[#a8a2a5] hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              ) : (
-                <>
-                  {!searchFocused && (
+                ) : (
+                  !searchFocused && !voiceListening && (
                     <kbd
                       aria-hidden="true"
-                      className="hidden xl:inline-flex items-center justify-center rounded border border-white/[0.12] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-[#8e888a] mr-1 select-none shrink-0"
+                      className="hidden xl:inline-flex items-center justify-center rounded-md border border-white/[0.12] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-[#8e888a] mr-0.5 select-none shrink-0"
                     >
                       /
                     </kbd>
-                  )}
+                  )
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDropdownOpen(true);
+                    toggleVoiceSearch();
+                  }}
+                  aria-pressed={voiceListening}
+                  aria-label={voiceListening ? 'Stop voice search' : 'Search by voice'}
+                  title={voiceListening ? 'Stop listening' : 'Voice search'}
+                  className={`grid h-7 w-7 shrink-0 place-items-center rounded-full transition-colors cursor-pointer ${
+                    voiceListening
+                      ? 'bg-[#e11d48] text-white animate-pulse shadow-[0_0_12px_rgba(225,29,72,0.75)]'
+                      : 'text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185]'
+                  }`}
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                </button>
+
+                {!searchQuery && (
                   <button
                     type="button"
                     onClick={() => {
+                      stopVoiceSearch();
                       setDropdownOpen(false);
                       onOpenAdvancedSearch();
                     }}
                     title="Advanced search filters"
                     aria-label="Open advanced search filters"
-                    className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185] transition-colors cursor-pointer"
+                    className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185] transition-colors cursor-pointer"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
                   </button>
-                </>
-              )}
+                )}
+              </div>
             </div>
-          </div>
 
-          {renderInstantResultsDropdown(false)}
+            {renderInstantResultsDropdown(false)}
+          </div>
 
           {onOpenTvMode && (
             <button
               type="button"
               onClick={onOpenTvMode}
-              title="Open TV Mode quick launcher"
-              aria-label="Open TV Mode quick launcher"
-              className="hidden xl:inline-flex h-11 shrink-0 items-center gap-2 rounded-xl border border-white/[0.12] bg-[#101016] px-3.5 text-xs xl:text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:bg-[#181318] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title="Open TV Mode 10-foot launcher"
+              aria-label="Open TV Mode launcher"
+              className="hidden lg:inline-flex h-9 xl:h-[38px] w-9 xl:w-9 2xl:w-auto shrink-0 items-center justify-center gap-1.5 rounded-full border border-white/[0.12] bg-[#121219] px-0 2xl:px-3.5 text-xs font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:bg-[#1a131a] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Tv className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
-              <span>TV Mode</span>
+              <Tv className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+              <span className="hidden 2xl:inline">TV Mode</span>
             </button>
           )}
 
-          <div className="hidden xl:flex items-center shrink-0">
+          <div className="hidden 2xl:flex items-center shrink-0">
             <PWAInstallButton variant="compact" onInstalledToast={onShowToast} />
           </div>
 
@@ -766,7 +947,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={onOpenLibrary}
               title={`Signed in as ${user.displayName || user.email || 'Account'} · Open library`}
               aria-label="Open synced library"
-              className="grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded-xl border border-[#e11d48]/50 bg-[#14141b] text-white hover:border-[#e11d48] transition-colors cursor-pointer"
+              className="grid h-10 w-10 sm:h-9 sm:w-9 xl:h-[38px] xl:w-[38px] shrink-0 place-items-center overflow-hidden rounded-full border border-[#e11d48]/55 bg-[#14141b] text-white hover:border-[#e11d48] transition-colors cursor-pointer"
             >
               {user.photoURL ? (
                 <img
@@ -786,30 +967,34 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={onSignIn}
               aria-label={authBusy ? 'Signing in' : 'Sign in'}
               title="Sign in with Google to sync your watch history and favorites across devices"
-              className="inline-flex h-11 w-11 lg:w-auto shrink-0 items-center justify-center gap-2 rounded-xl border border-white/[0.12] bg-[#101016] px-0 lg:px-3.5 xl:px-4 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/70 hover:bg-[#181318] hover:text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex h-10 sm:h-9 xl:h-[38px] w-10 sm:w-9 lg:w-auto shrink-0 items-center justify-center gap-1.5 rounded-full border border-white/[0.12] bg-[#121219] px-0 lg:px-3.5 text-xs font-semibold text-[#f4f1f0] hover:border-[#e11d48]/70 hover:bg-[#1a131a] hover:text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <LogIn className="h-4 w-4 lg:h-3.5 lg:w-3.5 text-[#fb7185]" aria-hidden="true" />
+              <LogIn className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
               <span className="hidden lg:inline">{authBusy ? 'Signing in…' : 'Sign in'}</span>
             </button>
           ) : null}
         </div>
       </div>
 
-      {/* Expandable Full-Width Mobile Search Row (< 640px) */}
-      {(mobileSearchOpen || Boolean(searchQuery.trim())) && (
+      {/* Expandable Sleek Mobile Search Bar (< 640px) */}
+      {mobileSearchOpen && (
         <div
           ref={mobileSearchContainerRef}
-          className="sm:hidden relative border-t border-white/[0.08] bg-[#09090d] px-3 py-2.5"
+          className="pointer-events-auto sm:hidden relative mx-auto mt-1.5 max-w-[1680px] rounded-2xl border border-white/[0.12] bg-[#0b0b11]/96 backdrop-blur-2xl px-2.5 py-2 shadow-[0_14px_36px_rgba(0,0,0,0.75)]"
         >
           <div
             role="search"
-            className="search-shell flex h-11 w-full items-center rounded-xl border border-white/[0.14] bg-[#121218]"
+            className={`search-shell flex h-11 w-full items-center rounded-full border transition-colors ${
+              searchFocused || voiceListening
+                ? 'border-[#e11d48]/80 bg-[#14141d] shadow-[0_0_20px_rgba(225,29,72,0.22)]'
+                : 'border-white/[0.12] bg-[#121219]'
+            }`}
           >
             <select
               aria-label="Search category"
               value={searchType}
               onChange={(e) => onSearchTypeChange(e.target.value as 'All' | MediaKind)}
-              className="h-full bg-transparent pl-3 pr-2 text-xs font-medium text-[#e4dfe0] border-r border-white/[0.08] rounded-l-xl"
+              className="h-full bg-transparent pl-3.5 pr-2 text-xs font-medium text-[#e4dfe0] border-r border-white/[0.08] rounded-l-full"
             >
               <option value="All" className="bg-[#121218]">All</option>
               <option value="Film" className="bg-[#121218]">Movies</option>
@@ -821,6 +1006,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               ref={mobileInputRef}
               data-search-input="true"
               type="search"
+              enterKeyHint="search"
               value={searchQuery}
               onFocus={() => {
                 setSearchFocused(true);
@@ -835,27 +1021,48 @@ export const TopBar: React.FC<TopBarProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && searchQuery.trim()) {
                   e.preventDefault();
+                  stopVoiceSearch();
                   setDropdownOpen(false);
                   setMobileSearchOpen(false);
+                  setSearchFocused(false);
                   mobileInputRef.current?.blur();
                   onSubmitSearch?.();
                 }
               }}
               aria-label="Search titles"
-              placeholder="Search titles…"
+              placeholder={voiceListening ? 'Listening… speak now' : 'Search titles…'}
               autoComplete="off"
-              className="flex-1 min-w-0 bg-transparent px-3 text-sm text-white placeholder:text-[#868084]"
+              className="flex-1 min-w-0 bg-transparent px-3 text-base text-white placeholder:text-[#868084]"
             />
+
+            <button
+              type="button"
+              onClick={() => {
+                setDropdownOpen(true);
+                toggleVoiceSearch();
+              }}
+              aria-pressed={voiceListening}
+              aria-label={voiceListening ? 'Stop voice search' : 'Search by voice'}
+              className={`grid h-9 w-9 shrink-0 place-items-center rounded-full transition-colors cursor-pointer ${
+                voiceListening
+                  ? 'bg-[#e11d48] text-white animate-pulse shadow-[0_0_12px_rgba(225,29,72,0.75)]'
+                  : 'text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185]'
+              }`}
+            >
+              <Mic className="h-4 w-4" />
+            </button>
 
             {searchQuery ? (
               <button
                 type="button"
                 onClick={() => {
+                  stopVoiceSearch();
                   onSearchChange('');
-                  setDropdownOpen(false);
+                  setDropdownOpen(true);
+                  mobileInputRef.current?.focus();
                 }}
                 aria-label="Clear search text"
-                className="grid h-11 w-11 shrink-0 place-items-center text-[#a8a2a5] hover:text-white cursor-pointer"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[#a8a2a5] hover:text-white cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -863,11 +1070,13 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  stopVoiceSearch();
                   setMobileSearchOpen(false);
+                  setDropdownOpen(false);
                   onOpenAdvancedSearch();
                 }}
                 aria-label="Open advanced search filters"
-                className="grid h-11 w-11 shrink-0 place-items-center text-[#9e989a] hover:text-[#fb7185] cursor-pointer"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[#9e989a] hover:text-[#fb7185] cursor-pointer"
               >
                 <SlidersHorizontal className="h-4 w-4" />
               </button>

@@ -5,7 +5,8 @@
   "description": "Browse movies, series, and anime from a live catalogue. Save titles and continue where you left off.",
   "type": "module",
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

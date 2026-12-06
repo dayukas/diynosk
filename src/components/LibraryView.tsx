@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CheckSquare, Cloud, Download, LogIn, LogOut, Trash2, Upload, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { LibraryTab, MediaItem } from '../types/media';
+import type { EpisodeAlert } from '../services/episodeAlerts';
+import { EpisodeAlertsSection } from './EpisodeAlertsSection';
 import { MediaCard } from './MediaCard';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -9,6 +11,7 @@ interface LibraryViewProps {
   activeTab: LibraryTab;
   collections: Record<LibraryTab, Set<string>>;
   titleLookup: Map<string, MediaItem>;
+  episodeAlerts?: EpisodeAlert[];
   user?: User | null;
   cloudSyncing?: boolean;
   authBusy?: boolean;
@@ -18,6 +21,9 @@ interface LibraryViewProps {
   onSelectTab: (tab: LibraryTab) => void;
   onBrowseTitles: () => void;
   onOpenDetails: (item: MediaItem) => void;
+  onWatchEpisode?: (item: MediaItem, season: number, episode: number) => void;
+  onDismissEpisodeAlert?: (alertKey: string) => void;
+  onDismissAllEpisodeAlerts?: (alertKeys: string[]) => void;
   onToggleFavorite: (item: MediaItem) => void;
   onToggleLater: (item: MediaItem) => void;
   onRemoveItems: (tab: LibraryTab, titles: string[]) => void;
@@ -60,6 +66,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   activeTab,
   collections,
   titleLookup,
+  episodeAlerts = [],
   user = null,
   cloudSyncing = false,
   authBusy = false,
@@ -69,6 +76,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onSelectTab,
   onBrowseTitles,
   onOpenDetails,
+  onWatchEpisode,
+  onDismissEpisodeAlert,
+  onDismissAllEpisodeAlerts,
   onToggleFavorite,
   onToggleLater,
   onRemoveItems,
@@ -80,6 +90,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [selectedTitles, setSelectedTitles] = useState<Set<string>>(new Set());
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const alertByTitle = new Map<string, EpisodeAlert>();
+  for (const alert of episodeAlerts) {
+    if (!alertByTitle.has(alert.title)) alertByTitle.set(alert.title, alert);
+  }
 
   const meta = TAB_META[activeTab];
   let titles = [...collections[activeTab]];
@@ -232,6 +247,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       </div>
 
+      {episodeAlerts.length > 0 && onWatchEpisode && onDismissEpisodeAlert && onDismissAllEpisodeAlerts && (
+        <div className="mt-6">
+          <EpisodeAlertsSection
+            compactHeading
+            alerts={episodeAlerts}
+            onWatchEpisode={onWatchEpisode}
+            onOpenDetails={onOpenDetails}
+            onDismissAlert={onDismissEpisodeAlert}
+            onDismissAll={onDismissAllEpisodeAlerts}
+          />
+        </div>
+      )}
+
       {/* Underline Tabs */}
       <div className="mt-2 flex items-center gap-5 sm:gap-6 overflow-x-auto no-scrollbar border-b border-white/[0.08]" role="tablist">
         {(['watching', 'later', 'favorites', 'history'] as LibraryTab[]).map((tab) => {
@@ -352,21 +380,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
       {items.length > 0 ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
-          {items.map((item) => (
-            <MediaCard
-              key={`${item.kind}:${item.title}`}
-              item={item}
-              isFavorite={collections.favorites.has(item.title)}
-              isLater={collections.later.has(item.title)}
-              selectable={selectMode}
-              selected={selectedTitles.has(item.title)}
-              onToggleSelect={toggleSelectItem}
-              onRemove={(target) => onRemoveItems(activeTab, [target.title])}
-              onOpenDetails={onOpenDetails}
-              onToggleFavorite={onToggleFavorite}
-              onToggleLater={onToggleLater}
-            />
-          ))}
+          {items.map((item) => {
+            const alert = alertByTitle.get(item.title);
+            return (
+              <MediaCard
+                key={`${item.kind}:${item.title}`}
+                item={item}
+                subtitleOverride={alert ? `New · ${alert.episodeLabel} · ${alert.recencyLabel}` : undefined}
+                highlightSubtitle={Boolean(alert)}
+                isFavorite={collections.favorites.has(item.title)}
+                isLater={collections.later.has(item.title)}
+                selectable={selectMode}
+                selected={selectedTitles.has(item.title)}
+                onToggleSelect={toggleSelectItem}
+                onRemove={(target) => onRemoveItems(activeTab, [target.title])}
+                onOpenDetails={onOpenDetails}
+                onToggleFavorite={onToggleFavorite}
+                onToggleLater={onToggleLater}
+              />
+            );
+          })}
         </div>
       ) : (
         <div className="py-20 text-center">

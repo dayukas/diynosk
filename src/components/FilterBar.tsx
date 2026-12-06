@@ -152,7 +152,7 @@ interface FilterBarProps {
 
 const TYPE_TABS: ReadonlyArray<{ value: 'All' | MediaKind; label: string }> = [
   { value: 'All', label: 'All' },
-  { value: 'Film', label: 'Films' },
+  { value: 'Film', label: 'Movies' },
   { value: 'Series', label: 'Series' },
   { value: 'Anime', label: 'Anime' },
 ];
@@ -219,46 +219,57 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     { value: 'Adult', label: 'Adult (18+)', shortLabel: 'Adult' },
   ];
 
+  const showCategoryTabs = mode === 'search' || typeValue === 'All';
+
   return (
     <div
       className="flex min-w-0 flex-col xl:flex-row xl:items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#0e0e13]/95 p-2.5 sm:p-3 xl:p-3.5"
       role="region"
       aria-label="Filter controls"
     >
-      {/* Segmented Category Switcher */}
-      <div className="flex min-w-0 items-center gap-2">
-        <div
-          className="grid grid-cols-4 w-full sm:w-auto sm:inline-flex items-center gap-1 rounded-xl border border-white/[0.06] bg-[#070709] p-1 shrink-0"
-          role="group"
-          aria-label="Filter by category"
-        >
-          {TYPE_TABS.map((tab) => {
-            const active = typeValue === tab.value;
-            return (
-              <button
-                key={tab.value}
-                type="button"
-                aria-pressed={active}
-                onClick={() => onTypeChange(tab.value)}
-                className={`min-h-[44px] lg:min-h-[38px] rounded-lg px-2 sm:px-3.5 xl:px-4 text-xs xl:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.35)]'
-                    : 'text-[#9e989a] hover:bg-white/[0.05] hover:text-white'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+      {/* Segmented Category Switcher (shown on Search results or All-category browse; omitted when already inside Movies/Series/Anime) */}
+      {showCategoryTabs ? (
+        <div className="flex min-w-0 items-center gap-2">
+          <div
+            className="grid grid-cols-4 w-full sm:w-auto sm:inline-flex items-center gap-1 rounded-xl border border-white/[0.06] bg-[#070709] p-1 shrink-0"
+            role="group"
+            aria-label="Filter by category"
+          >
+            {TYPE_TABS.map((tab) => {
+              const active = typeValue === tab.value;
+              return (
+                <button
+                  key={tab.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onTypeChange(tab.value)}
+                  className={`min-h-[44px] lg:min-h-[38px] rounded-lg px-2 sm:px-3.5 xl:px-4 text-xs xl:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.35)]'
+                      : 'text-[#9e989a] hover:bg-white/[0.05] hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="hidden xl:inline-flex items-center gap-2 pl-1 text-xs xl:text-sm font-medium text-[#9e989a] whitespace-nowrap shrink-0">
+          <SlidersHorizontal className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+          <span>Filter {typeValue === 'Film' ? 'Movies' : typeValue}</span>
+        </div>
+      )}
 
       {/* Dropdown Controls (Clean 2x2 grid on Phone, inline wrap on Tablet/TV) */}
-      <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
-        <span className="hidden 2xl:inline-flex items-center gap-1.5 pr-1 text-xs font-medium text-[#7d777a] whitespace-nowrap">
-          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-          Refine
-        </span>
+      <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 xl:flex-1 xl:justify-end">
+        {showCategoryTabs && (
+          <span className="hidden 2xl:inline-flex items-center gap-1.5 pr-1 text-xs font-medium text-[#7d777a] whitespace-nowrap">
+            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            Refine
+          </span>
+        )}
 
         <FilterSelect
           label="Genre"

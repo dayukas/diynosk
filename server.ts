@@ -1,0 +1,81 @@
+import express from 'express';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+import dotenv from 'dotenv';
+import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT) || 3000;
+const app = express();
+const httpServer = http.createServer(app);
+
+async function sendWebResponse(res: express.Response, webRes: Response) {
+  res.status(webRes.status);
+  webRes.headers.forEach((value, key) => {
+    res.setHeader(key, value);
+  });
+  const buf = Buffer.from(await webRes.arrayBuffer());
+  res.send(buf);
+}
+
+app.get('/api/subtitles', async (req, res) => {
+  try {
+    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
+    const webRes = await handleSubtitleSearchRequest(url, {
+      SUBDL_API_KEY: process.env.SUBDL_API_KEY,
+      WYZIE_API_KEY: process.env.WYZIE_API_KEY,
+    });
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to search subtitles.' });
+  }
+});
+
+app.get('/api/subtitles/file', async (req, res) => {
+  try {
+    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
+    const webRes = await handleSubtitleFileRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to fetch subtitle file.' });
+  }
+});
+
+async function startServer() {
+  const distDir = path.resolve(import.meta.dirname, 'dist');
+  const indexHtml = path.join(distDir, 'index.html');
+  const isDevCommand =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.execArgv.some((arg) => arg.includes('tsx'));
+  const useProdStatic =
+    process.env.NODE_ENV === 'production' || (!isDevCommand && fs.existsSync(indexHtml));
+
+  if (!useProdStatic) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (_req, res) => {
+      if (fs.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res.status(404).send('Build output missing.');
+      }
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`DIYNOSK server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

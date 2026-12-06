@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, X } from 'lucide-react';
+import { ArrowRight, Mic, X } from 'lucide-react';
 import type { MediaKind, SortMode } from '../types/media';
+import { useVoiceSearch } from '../hooks/useVoiceSearch';
 
 export interface AdvancedSearchValues {
   query: string;
@@ -16,6 +17,7 @@ interface AdvancedSearchModalProps {
   initialValues: AdvancedSearchValues;
   onClose: () => void;
   onSubmit: (values: AdvancedSearchValues) => void;
+  onShowToast?: (msg: string) => void;
 }
 
 const GENRES = [
@@ -38,6 +40,7 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
   initialValues,
   onClose,
   onSubmit,
+  onShowToast,
 }) => {
   const [query, setQuery] = useState(initialValues.query);
   const [type, setType] = useState<'All' | MediaKind>(initialValues.type);
@@ -46,6 +49,16 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
   const [rating, setRating] = useState(initialValues.rating);
   const [sort, setSort] = useState<SortMode>(initialValues.sort);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const { isListening, toggleListening, stopListening } = useVoiceSearch({
+    onTranscript: (text) => {
+      setQuery(text);
+    },
+    onError: (msg) => {
+      setErrorMsg(msg);
+      onShowToast?.(msg);
+    },
+  });
 
   useEffect(() => {
     if (open) {
@@ -72,6 +85,7 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    stopListening();
     const cleanQuery = query.trim();
     const cleanYear = year.trim();
     if (!cleanQuery && type === 'All' && genre === 'All' && !cleanYear && rating === '0' && sort === 'trending') {
@@ -125,14 +139,31 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
         <form onSubmit={handleSubmit} className="space-y-4">
           <label className="block space-y-1.5 text-xs xl:text-sm font-medium text-[#c8c2c4]">
             <span>Title or keyword</span>
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Try a title, franchise, or keyword"
-              autoFocus
-              className="h-11 xl:h-12 w-full rounded-lg border border-white/15 bg-[#19191f] px-3 text-sm xl:text-base text-white placeholder:text-[#7e787b] focus:border-[#e11d48]"
-            />
+            <div className="relative flex items-center">
+              <input
+                data-search-input="true"
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={isListening ? 'Listening… speak now' : 'Try a title, franchise, or keyword'}
+                autoFocus
+                className="h-11 xl:h-12 w-full rounded-lg border border-white/15 bg-[#19191f] pl-3 pr-11 text-sm xl:text-base text-white placeholder:text-[#7e787b] focus:border-[#e11d48]"
+              />
+              <button
+                type="button"
+                onClick={toggleListening}
+                aria-pressed={isListening}
+                aria-label={isListening ? 'Stop voice input' : 'Dictate keyword by voice'}
+                title={isListening ? 'Stop listening' : 'Speak keyword'}
+                className={`absolute right-1.5 grid h-8 w-8 place-items-center rounded-md transition-colors cursor-pointer ${
+                  isListening
+                    ? 'bg-[#e11d48] text-white animate-pulse'
+                    : 'text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185]'
+                }`}
+              >
+                <Mic className="h-4 w-4" />
+              </button>
+            </div>
           </label>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">

@@ -11,6 +11,7 @@ interface MediaCardProps {
   priority?: 'high' | 'auto' | 'lazy';
   rank?: number;
   subtitleOverride?: string;
+  highlightSubtitle?: boolean;
   selectable?: boolean;
   selected?: boolean;
   onToggleSelect?: (item: MediaItem) => void;
@@ -27,6 +28,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   priority = 'lazy',
   rank,
   subtitleOverride,
+  highlightSubtitle = false,
   selectable = false,
   selected = false,
   onToggleSelect,
@@ -294,7 +296,11 @@ export const MediaCard: React.FC<MediaCardProps> = ({
           <h3 className="font-display text-[14.5px] xl:text-[15.5px] 2xl:text-[17px] font-bold leading-snug tracking-tight text-white line-clamp-2 drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)]">
             {item.title}
           </h3>
-          <p className="mt-1 truncate text-[11px] xl:text-xs 2xl:text-[13px] font-medium text-[#c5bfc2]">
+          <p
+            className={`mt-1 truncate text-[11px] xl:text-xs 2xl:text-[13px] ${
+              highlightSubtitle ? 'font-semibold text-[#fb7185]' : 'font-medium text-[#c5bfc2]'
+            }`}
+          >
             {subLine}
           </p>
         </div>
@@ -305,6 +311,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
 
 interface ContinueCardProps {
   entry: ContinueProgressEntry;
+  newEpisodeCue?: string;
   onOpenDetails: (entry: ContinueProgressEntry) => void;
   onResume: (entry: ContinueProgressEntry) => void;
   onRemove: (title: string) => void;
@@ -312,6 +319,7 @@ interface ContinueCardProps {
 
 export const ContinueCard: React.FC<ContinueCardProps> = ({
   entry,
+  newEpisodeCue,
   onOpenDetails,
   onResume,
   onRemove,
@@ -392,6 +400,11 @@ export const ContinueCard: React.FC<ContinueCardProps> = ({
         </button>
 
         <div className="pointer-events-none absolute inset-x-3 bottom-2.5 z-10">
+          {newEpisodeCue && (
+            <p className="mb-0.5 truncate text-[11px] font-semibold text-[#fb7185] drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)] tabular-nums">
+              {newEpisodeCue}
+            </p>
+          )}
           <h3 className="font-display text-sm xl:text-[15px] 2xl:text-base font-bold leading-tight text-white truncate drop-shadow">
             {entry.title}
           </h3>

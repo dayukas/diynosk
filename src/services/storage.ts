@@ -301,10 +301,12 @@ export function clearRecentSearches(): string[] {
 }
 
 export type ArabicSubtitleSize = 'sm' | 'md' | 'lg';
+export type ArabicSubtitleStyle = 'boxed' | 'clean';
 
 export interface ArabicSubtitlePrefs {
   enabled: boolean;
   size: ArabicSubtitleSize;
+  style: ArabicSubtitleStyle;
 }
 
 const AR_SUB_PREFS_KEY = 'diynosk-ar-sub-prefs-v1';
@@ -312,16 +314,19 @@ const AR_SUB_PREFS_KEY = 'diynosk-ar-sub-prefs-v1';
 export function loadArabicSubtitlePrefs(): ArabicSubtitlePrefs {
   try {
     const raw = localStorage.getItem(AR_SUB_PREFS_KEY);
-    if (!raw) return { enabled: false, size: 'md' };
+    if (!raw) return { enabled: false, size: 'md', style: 'boxed' };
     const parsed = JSON.parse(raw);
     const size: ArabicSubtitleSize =
       parsed?.size === 'sm' || parsed?.size === 'lg' ? parsed.size : 'md';
+    const style: ArabicSubtitleStyle =
+      parsed?.style === 'clean' ? 'clean' : 'boxed';
     return {
       enabled: Boolean(parsed?.enabled),
       size,
+      style,
     };
   } catch {
-    return { enabled: false, size: 'md' };
+    return { enabled: false, size: 'md', style: 'boxed' };
   }
 }
 
@@ -333,4 +338,116 @@ export function saveArabicSubtitlePrefs(prefs: ArabicSubtitlePrefs): void {
   }
 }
 
+const AR_SUB_OFFSETS_KEY = 'diynosk-sub-offsets-v1';
+const AR_SUB_TEMPO_KEY = 'diynosk-sub-tempos-v1';
+
+export function loadSavedSubtitleOffset(trackKey: string): number {
+  if (!trackKey) return 0;
+  try {
+    const raw = localStorage.getItem(AR_SUB_OFFSETS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    const val = Number(map?.[trackKey]);
+    return Number.isFinite(val) ? Math.max(-600, Math.min(600, val)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveSubtitleOffset(trackKey: string, offsetSec: number): void {
+  if (!trackKey) return;
+  try {
+    const raw = localStorage.getItem(AR_SUB_OFFSETS_KEY);
+    const prev = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    const next: Record<string, number> = { ...(prev || {}) };
+    if (Math.abs(offsetSec) < 0.05) {
+      delete next[trackKey];
+    } else {
+      next[trackKey] = Number(offsetSec.toFixed(1));
+    }
+    const keys = Object.keys(next);
+    if (keys.length > 40) {
+      for (const oldKey of keys.slice(0, keys.length - 40)) {
+        delete next[oldKey];
+      }
+    }
+    localStorage.setItem(AR_SUB_OFFSETS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadSavedSubtitleTempo(trackKey: string): number {
+  if (!trackKey) return 1;
+  try {
+    const raw = localStorage.getItem(AR_SUB_TEMPO_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    const val = Number(map?.[trackKey]);
+    return Number.isFinite(val) && val >= 0.9 && val <= 1.1 ? Number(val.toFixed(4)) : 1;
+  } catch {
+    return 1;
+  }
+}
+
+export function saveSubtitleTempo(trackKey: string, tempo: number): void {
+  if (!trackKey) return;
+  try {
+    const raw = localStorage.getItem(AR_SUB_TEMPO_KEY);
+    const prev = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    const next: Record<string, number> = { ...(prev || {}) };
+    if (Math.abs(tempo - 1) < 0.0005) {
+      delete next[trackKey];
+    } else {
+      next[trackKey] = Number(tempo.toFixed(4));
+    }
+    const keys = Object.keys(next);
+    if (keys.length > 40) {
+      for (const oldKey of keys.slice(0, keys.length - 40)) {
+        delete next[oldKey];
+      }
+    }
+    localStorage.setItem(AR_SUB_TEMPO_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const DISMISSED_EP_ALERTS_KEY = 'diynosk-dismissed-ep-alerts-v1';
+
+export function loadDismissedEpisodeAlerts(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DISMISSED_EP_ALERTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(
+      Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0) : []
+    );
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export function dismissEpisodeAlertKey(alertKey: string): Set<string> {
+  const prev = loadDismissedEpisodeAlerts();
+  prev.add(alertKey);
+  const bounded = [...prev].slice(-80);
+  try {
+    localStorage.setItem(DISMISSED_EP_ALERTS_KEY, JSON.stringify(bounded));
+  } catch {
+    // ignore storage quota errors
+  }
+  return new Set(bounded);
+}
+
+export function dismissAllEpisodeAlertKeys(alertKeys: string[]): Set<string> {
+  const prev = loadDismissedEpisodeAlerts();
+  for (const key of alertKeys) {
+    if (key) prev.add(key);
+  }
+  const bounded = [...prev].slice(-80);
+  try {
+    localStorage.setItem(DISMISSED_EP_ALERTS_KEY, JSON.stringify(bounded));
+  } catch {
+    // ignore storage quota errors
+  }
+  return new Set(bounded);
+}
 
