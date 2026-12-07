@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, RotateCcw, Shuffle, SlidersHorizontal } from 'lucide-react';
+import { ORIGIN_LANGUAGE_OPTIONS } from '../services/catalogApi';
 import type { ExplicitMode, MediaKind, SortMode } from '../types/media';
 
 export interface FilterOption {
@@ -136,6 +137,8 @@ interface FilterBarProps {
   genre: string;
   genres: string[];
   onGenreChange: (next: string) => void;
+  origin?: string;
+  onOriginChange?: (next: string) => void;
   year: string;
   years: string[];
   onYearChange: (next: string) => void;
@@ -164,6 +167,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   genre,
   genres,
   onGenreChange,
+  origin = 'All',
+  onOriginChange,
   year,
   years,
   onYearChange,
@@ -183,6 +188,12 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     { value: 'All', label: 'Any genre', shortLabel: 'All' },
     ...genres.map((g) => ({ value: g, label: g })),
   ];
+
+  const originOptions: FilterOption[] = ORIGIN_LANGUAGE_OPTIONS.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+    shortLabel: opt.value === 'All' ? 'All' : opt.label.split(' ')[0],
+  }));
 
   const yearOptions: FilterOption[] = [
     { value: 'All', label: 'Any year', shortLabel: 'All' },
@@ -220,6 +231,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   ];
 
   const showCategoryTabs = mode === 'search' || typeValue === 'All';
+  const showExplicitFilter = mode === 'browse' && typeValue === 'Anime' && Boolean(onExplicitChange);
+  const showOriginFilter = Boolean(onOriginChange) && typeValue !== 'Anime';
 
   return (
     <div
@@ -279,7 +292,18 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           onChange={onGenreChange}
         />
 
-        {mode === 'browse' && typeValue === 'Anime' && onExplicitChange && (
+        {showOriginFilter && onOriginChange && (
+          <FilterSelect
+            label="Origin"
+            value={origin}
+            defaultValue="All"
+            options={originOptions}
+            onChange={onOriginChange}
+            mobileRight
+          />
+        )}
+
+        {showExplicitFilter && onExplicitChange && (
           <FilterSelect
             label="Content"
             value={explicit}
@@ -296,7 +320,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           defaultValue="All"
           options={yearOptions}
           onChange={onYearChange}
-          mobileRight={!(mode === 'browse' && typeValue === 'Anime' && onExplicitChange)}
+          mobileRight={!(showExplicitFilter || showOriginFilter)}
         />
 
         <FilterSelect
@@ -305,7 +329,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           defaultValue="0"
           options={ratingOptions}
           onChange={onRatingChange}
-          mobileRight={Boolean(mode === 'browse' && typeValue === 'Anime' && onExplicitChange)}
+          mobileRight={showExplicitFilter || showOriginFilter}
         />
 
         <FilterSelect

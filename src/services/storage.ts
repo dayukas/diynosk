@@ -1,4 +1,11 @@
-import type { ContinueProgressEntry, LibraryTab, MediaItem } from '../types/media';
+import type {
+  ContinueProgressEntry,
+  CustomUserList,
+  LibraryTab,
+  MediaItem,
+  PersonalRatingsMap,
+  PersonalReaction,
+} from '../types/media';
 
 const DEMO_TITLES = new Set([
   'The Last Signal',
@@ -127,6 +134,8 @@ export interface DiynoskBackupPayload {
   continueProgress: Record<string, ContinueProgressEntry>;
   watchedEpisodes: EpisodeWatchMap;
   titleCache: Record<string, MediaItem>;
+  ratings?: PersonalRatingsMap;
+  customLists?: CustomUserList[];
 }
 
 export function buildBackupPayload(params: {
@@ -137,6 +146,8 @@ export function buildBackupPayload(params: {
   continueProgress: Record<string, ContinueProgressEntry>;
   watchedEpisodes: EpisodeWatchMap;
   titleCache: Record<string, MediaItem>;
+  ratings?: PersonalRatingsMap;
+  customLists?: CustomUserList[];
 }): DiynoskBackupPayload {
   return {
     version: 1,
@@ -150,7 +161,53 @@ export function buildBackupPayload(params: {
     continueProgress: params.continueProgress,
     watchedEpisodes: params.watchedEpisodes,
     titleCache: params.titleCache,
+    ratings: params.ratings,
+    customLists: params.customLists,
   };
+}
+
+export function sanitizePersonalRatings(raw: unknown): PersonalRatingsMap {
+  const out: PersonalRatingsMap = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim().slice(0, 300);
+    if (!key || DEMO_TITLES.has(key)) continue;
+    if (v === 'love' || v === 'like' || v === 'dislike') {
+      out[key] = v as PersonalReaction;
+      if (Object.keys(out).length >= 500) break;
+    }
+  }
+  return out;
+}
+
+export function sanitizeCustomLists(raw: unknown): CustomUserList[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomUserList[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Partial<CustomUserList>;
+    const id = String(rec.id || '').trim().slice(0, 64);
+    const name = String(rec.name || '').trim().slice(0, 80);
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const seenItems = new Set<string>();
+    const items: string[] = [];
+    if (Array.isArray(rec.items)) {
+      for (const rawItem of rec.items) {
+        const title = String(rawItem || '').trim().slice(0, 300);
+        if (!title || DEMO_TITLES.has(title) || seenItems.has(title)) continue;
+        seenItems.add(title);
+        items.push(title);
+        if (items.length >= 250) break;
+      }
+    }
+    const createdAt = Number(rec.createdAt) || Date.now();
+    const updatedAt = Number(rec.updatedAt) || createdAt;
+    out.push({ id, name, items, createdAt, updatedAt });
+    if (out.length >= 30) break;
+  }
+  return out;
 }
 
 export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null {
@@ -196,6 +253,8 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
     const later = sanitizeList(listsObj.later);
     const favorites = sanitizeList(listsObj.favorites);
     const history = sanitizeList(listsObj.history);
+    const ratings = sanitizePersonalRatings(parsed.ratings);
+    const customLists = sanitizeCustomLists(parsed.customLists);
 
     if (
       !watching.length &&
@@ -204,7 +263,9 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
       !history.length &&
       !Object.keys(continueProgress).length &&
       !Object.keys(watchedEpisodes).length &&
-      !Object.keys(titleCache).length
+      !Object.keys(titleCache).length &&
+      !Object.keys(ratings).length &&
+      !customLists.length
     ) {
       return null;
     }
@@ -216,6 +277,8 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
       continueProgress,
       watchedEpisodes,
       titleCache,
+      ratings,
+      customLists,
     };
   } catch {
     return null;
@@ -300,8 +363,8 @@ export function clearRecentSearches(): string[] {
   return [];
 }
 
-export type ArabicSubtitleSize = 'sm' | 'md' | 'lg';
-export type ArabicSubtitleStyle = 'boxed' | 'clean';
+export type ArabicSubtitleSize = 'sm' | 'md' | 'lg' | 'xl';
+export type ArabicSubtitleStyle = 'boxed' | 'clean' | 'outline';
 
 export interface ArabicSubtitlePrefs {
   enabled: boolean;
@@ -317,9 +380,9 @@ export function loadArabicSubtitlePrefs(): ArabicSubtitlePrefs {
     if (!raw) return { enabled: false, size: 'md', style: 'boxed' };
     const parsed = JSON.parse(raw);
     const size: ArabicSubtitleSize =
-      parsed?.size === 'sm' || parsed?.size === 'lg' ? parsed.size : 'md';
+      parsed?.size === 'sm' || parsed?.size === 'lg' || parsed?.size === 'xl' ? parsed.size : 'md';
     const style: ArabicSubtitleStyle =
-      parsed?.style === 'clean' ? 'clean' : 'boxed';
+      parsed?.style === 'clean' || parsed?.style === 'outline' ? parsed.style : 'boxed';
     return {
       enabled: Boolean(parsed?.enabled),
       size,
@@ -449,5 +512,64 @@ export function dismissAllEpisodeAlertKeys(alertKeys: string[]): Set<string> {
     // ignore storage quota errors
   }
   return new Set(bounded);
+}
+
+export type TvModePreference = 'auto' | 'tv' | 'standard';
+const TV_MODE_PREF_KEY = 'diynosk-tv-mode-pref-v1';
+
+export function loadTvModePreference(): TvModePreference {
+  try {
+    const val = localStorage.getItem(TV_MODE_PREF_KEY);
+    if (val === 'tv' || val === 'standard') return val;
+    return 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function saveTvModePreference(pref: TvModePreference): void {
+  try {
+    if (pref === 'auto') localStorage.removeItem(TV_MODE_PREF_KEY);
+    else localStorage.setItem(TV_MODE_PREF_KEY, pref);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const PERSONAL_RATINGS_KEY = 'diynosk-personal-ratings-v1';
+const CUSTOM_LISTS_KEY = 'diynosk-custom-lists-v1';
+
+export function loadPersonalRatings(): PersonalRatingsMap {
+  try {
+    const raw = localStorage.getItem(PERSONAL_RATINGS_KEY);
+    return sanitizePersonalRatings(raw ? JSON.parse(raw) : {});
+  } catch {
+    return {};
+  }
+}
+
+export function savePersonalRatings(ratings: PersonalRatingsMap): void {
+  try {
+    localStorage.setItem(PERSONAL_RATINGS_KEY, JSON.stringify(sanitizePersonalRatings(ratings)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadCustomLists(): CustomUserList[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_LISTS_KEY);
+    return sanitizeCustomLists(raw ? JSON.parse(raw) : []);
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomLists(lists: CustomUserList[]): void {
+  try {
+    localStorage.setItem(CUSTOM_LISTS_KEY, JSON.stringify(sanitizeCustomLists(lists)));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 

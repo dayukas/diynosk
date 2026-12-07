@@ -17,7 +17,7 @@ export default {
     }
 
     if (url.pathname === '/api/subtitles/file' && request.method === 'GET') {
-      return handleSubtitleFileRequest(url);
+      return handleSubtitleFileRequest(url, env);
     }
 
     return env.ASSETS.fetch(request);

@@ -36,7 +36,10 @@ app.get('/api/subtitles', async (req, res) => {
 app.get('/api/subtitles/file', async (req, res) => {
   try {
     const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
-    const webRes = await handleSubtitleFileRequest(url);
+    const webRes = await handleSubtitleFileRequest(url, {
+      SUBDL_API_KEY: process.env.SUBDL_API_KEY,
+      WYZIE_API_KEY: process.env.WYZIE_API_KEY,
+    });
     await sendWebResponse(res, webRes);
   } catch {
     res.status(500).json({ error: 'Failed to fetch subtitle file.' });

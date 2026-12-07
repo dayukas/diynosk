@@ -1,23 +1,54 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  Bell,
   Bookmark,
+  Check,
   Film,
   Flame,
+  Heart,
   History,
   Home,
   Info,
+  Layers,
   Mic,
   Play,
+  PlayCircle,
   Search,
   Shuffle,
   Sparkles,
   Star,
+  ThumbsDown,
+  ThumbsUp,
   Tv,
   X,
 } from 'lucide-react';
-import type { ContinueProgressEntry, MediaItem, MediaKind } from '../types/media';
-import { isAdultAnimeItem, searchCatalog, trustedArtworkUrl } from '../services/catalogApi';
-import { formatPlaybackTime } from '../services/storage';
+import type {
+  ContinueProgressEntry,
+  FranchisePart,
+  MediaItem,
+  MediaKind,
+  PersonalRatingsMap,
+  PersonalReaction,
+  TMDBEpisode,
+  TMDBSeason,
+} from '../types/media';
+import type { EpisodeAlert } from '../services/episodeAlerts';
+import {
+  fetchAnimeReleasedCount,
+  fetchDetailExtras,
+  fetchTMDBSeasonEpisodes,
+  fetchTMDBSeasons,
+  isAdultAnimeItem,
+  searchCatalog,
+  trustedArtworkUrl,
+} from '../services/catalogApi';
+import {
+  episodeWatchEntryKey,
+  episodeWatchIdentity,
+  formatPlaybackTime,
+  type EpisodeWatchMap,
+} from '../services/storage';
 import { useVoiceSearch } from '../hooks/useVoiceSearch';
 
 type TVTab = 'home' | 'movies' | 'series' | 'anime' | 'library' | 'search';
@@ -25,20 +56,28 @@ type TVTab = 'home' | 'movies' | 'series' | 'anime' | 'library' | 'search';
 interface TVModeOverlayProps {
   open: boolean;
   continueEntries: ContinueProgressEntry[];
+  episodeAlerts: EpisodeAlert[];
   trendingItems: MediaItem[];
+  newAndAiringItems: MediaItem[];
   animeItems: MediaItem[];
   topRatedItems: MediaItem[];
   favoritesSet: Set<string>;
   laterSet: Set<string>;
+  watchingSet: Set<string>;
   libraryLookup: Map<string, MediaItem>;
-  onContinueWatching: () => void;
-  onTrending: () => void;
-  onSearch: () => void;
+  watchedMap: EpisodeWatchMap;
+  continueProgress: Record<string, ContinueProgressEntry>;
+  personalRatings?: PersonalRatingsMap;
+  onRateTitle?: (item: MediaItem, reaction: PersonalReaction | null) => void;
+  onToggleFavorite: (item: MediaItem) => void;
+  onToggleLater: (item: MediaItem) => void;
+  onWatchEpisode: (item: MediaItem, season: number, episode: number) => void;
   onResumeEntry: (entry: ContinueProgressEntry) => void;
   onPlayItem: (item: MediaItem) => void;
-  onOpenTitle: (item: MediaItem) => void;
-  onSurpriseMe: () => void;
+  onOpenTrailer: (item: MediaItem) => void;
+  onSurpriseMe: () => MediaItem | null;
   onShowToast?: (msg: string) => void;
+  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
   onClose: () => void;
 }
 
@@ -54,6 +93,8 @@ const TV_SEARCH_QUICK_TERMS = [
   'Inception',
   'One Piece',
 ];
+
+const ANIME_EP_CHUNK = 48;
 
 function dedupeMedia(items: MediaItem[]): MediaItem[] {
   const seen = new Set<string>();
@@ -75,32 +116,405 @@ function formatClockTime(date: Date): string {
   }
 }
 
+// Isolated clock component so 30s ticks never re-render rails or cards
+const TvClock: React.FC = React.memo(() => {
+  const [label, setLabel] = useState(() => formatClockTime(new Date()));
+
+  useEffect(() => {
+    setLabel(formatClockTime(new Date()));
+    const id = window.setInterval(() => setLabel(formatClockTime(new Date())), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  if (!label) return null;
+  return (
+    <span className="hidden sm:inline-block px-2 text-base xl:text-lg font-semibold text-[#d4ced0] tabular-nums">
+      {label}
+    </span>
+  );
+});
+
+interface TvPosterCardProps {
+  item: MediaItem;
+  railCard: boolean;
+  onFocusItem: (item: MediaItem) => void;
+  onSelectItem: (item: MediaItem) => void;
+}
+
+const TvPosterCard: React.FC<TvPosterCardProps> = React.memo(
+  ({ item, railCard, onFocusItem, onSelectItem }) => {
+    const poster = trustedArtworkUrl(item.poster) || trustedArtworkUrl(item.backdrop);
+    const kindLabel = item.kind === 'Film' ? 'Movie' : item.kind;
+
+    return (
+      <button
+        type="button"
+        data-spatial-card="true"
+        onFocus={() => onFocusItem(item)}
+        onMouseEnter={() => onFocusItem(item)}
+        onClick={() => onSelectItem(item)}
+        className={`group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.1] bg-[#111117] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-white/40 focus:scale-[1.03] focus:border-white cursor-pointer ${
+          railCard ? 'w-[172px] sm:w-[190px] xl:w-[216px] shrink-0' : ''
+        }`}
+      >
+        <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#17171f]">
+          {poster ? (
+            <img
+              src={poster}
+              alt={item.title}
+              loading="lazy"
+              decoding="async"
+              referrerPolicy="no-referrer"
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="grid h-full w-full place-items-center text-xl font-bold text-[#fb7185]">
+              {item.title.slice(0, 2).toUpperCase()}
+            </div>
+          )}
+          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#08080c] via-transparent to-transparent opacity-85" />
+          {item.rating && (
+            <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1 text-xs font-bold text-white tabular-nums">
+              <Star className="h-3.5 w-3.5 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
+              {item.rating}
+            </span>
+          )}
+        </div>
+
+        <div className="p-3 space-y-0.5">
+          <p className="truncate text-sm xl:text-base font-bold text-white group-hover:text-[#fb7185] group-focus:text-[#fb7185]">
+            {item.title}
+          </p>
+          <p className="truncate text-xs text-[#9e989a] tabular-nums">
+            {[kindLabel, item.year].filter(Boolean).join(' · ')}
+          </p>
+        </div>
+      </button>
+    );
+  }
+);
+
+interface TvHorizontalRailProps {
+  title: string;
+  icon: React.ReactNode;
+  items: MediaItem[];
+  keyPrefix: string;
+  onFocusItem: (item: MediaItem) => void;
+  onSelectItem: (item: MediaItem) => void;
+}
+
+const TvHorizontalRail: React.FC<TvHorizontalRailProps> = React.memo(
+  ({ title, icon, items, keyPrefix, onFocusItem, onSelectItem }) => {
+    if (!items.length) return null;
+    return (
+      <section aria-label={title} className="space-y-3 home-section">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            {icon}
+            <h2 className="font-display text-xl xl:text-2xl font-bold text-white">{title}</h2>
+          </div>
+          <span className="text-xs sm:text-sm text-[#8e888a] tabular-nums">
+            {items.length} titles
+          </span>
+        </div>
+        <div
+          data-tv-rail="true"
+          className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-2 px-1 -mx-1"
+        >
+          {items.map((item) => (
+            <TvPosterCard
+              key={`${keyPrefix}:${item.kind}:${item.apiId || item.anilistId || item.id || item.title}`}
+              item={item}
+              railCard
+              onFocusItem={onFocusItem}
+              onSelectItem={onSelectItem}
+            />
+          ))}
+        </div>
+      </section>
+    );
+  }
+);
+
+interface TvAlertCardProps {
+  alert: EpisodeAlert;
+  onFocusItem: (item: MediaItem) => void;
+  onWatchEpisode: (item: MediaItem, season: number, episode: number) => void;
+}
+
+const TvAlertCard: React.FC<TvAlertCardProps> = React.memo(
+  ({ alert, onFocusItem, onWatchEpisode }) => {
+    const artwork = trustedArtworkUrl(alert.item.backdrop || alert.item.poster);
+    return (
+      <button
+        type="button"
+        data-spatial-card="true"
+        onFocus={() => onFocusItem(alert.item)}
+        onMouseEnter={() => onFocusItem(alert.item)}
+        onClick={() => onWatchEpisode(alert.item, alert.season, alert.episode)}
+        className="group relative aspect-[16/9] w-[290px] sm:w-[330px] xl:w-[360px] shrink-0 overflow-hidden rounded-xl border border-[#e11d48]/45 bg-[#141019] text-left transition-transform duration-150 hover:-translate-y-0.5 focus:scale-[1.03] focus:border-white cursor-pointer"
+      >
+        {artwork && (
+          <img
+            src={artwork}
+            alt={alert.title}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="h-full w-full object-cover opacity-80"
+          />
+        )}
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070709] via-[#070709]/45 to-transparent" />
+        <div className="absolute inset-x-0 bottom-0 p-4 space-y-1">
+          <p className="flex items-center gap-1.5 text-xs font-bold text-[#fb7185] tabular-nums">
+            <Play className="h-3.5 w-3.5 fill-current shrink-0" aria-hidden="true" />
+            <span>{alert.episodeLabel} · {alert.recencyLabel}</span>
+          </p>
+          <p className="truncate text-base xl:text-lg font-bold text-white">{alert.title}</p>
+        </div>
+      </button>
+    );
+  }
+);
+
+interface TvContinueCardProps {
+  entry: ContinueProgressEntry;
+  onFocusContinue: (entry: ContinueProgressEntry) => void;
+  onResumeEntry: (entry: ContinueProgressEntry) => void;
+}
+
+const TvContinueCard: React.FC<TvContinueCardProps> = React.memo(
+  ({ entry, onFocusContinue, onResumeEntry }) => {
+    const artwork = trustedArtworkUrl(entry.backdrop || entry.poster);
+    const pct = entry.durationSeconds
+      ? Math.min(99, Math.max(4, Math.round((entry.watchedSeconds / entry.durationSeconds) * 100)))
+      : 0;
+
+    return (
+      <button
+        type="button"
+        data-spatial-card="true"
+        onFocus={() => onFocusContinue(entry)}
+        onMouseEnter={() => onFocusContinue(entry)}
+        onClick={() => onResumeEntry(entry)}
+        className="group relative aspect-[16/9] w-[290px] sm:w-[330px] xl:w-[360px] shrink-0 overflow-hidden rounded-xl border border-white/[0.12] bg-[#121218] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-white/40 focus:scale-[1.03] focus:border-white cursor-pointer"
+      >
+        {artwork ? (
+          <img
+            src={artwork}
+            alt={entry.title}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="h-full w-full object-cover opacity-85"
+          />
+        ) : (
+          <div className="h-full w-full bg-[#171720]" />
+        )}
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070709] via-[#070709]/45 to-transparent" />
+        <div className="absolute inset-x-0 bottom-0 p-4 space-y-1.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[#fb7185] tabular-nums">
+            <Play className="h-3.5 w-3.5 fill-current shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              {entry.kind === 'Film'
+                ? 'Resume movie'
+                : `S${entry.season || 1} · E${entry.episode || 1}`}
+            </span>
+          </div>
+          <p className="truncate text-base xl:text-lg font-bold text-white">{entry.title}</p>
+          {pct > 0 && (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+              <div className="h-full rounded-full bg-[#e11d48]" style={{ width: `${pct}%` }} />
+            </div>
+          )}
+        </div>
+      </button>
+    );
+  }
+);
+
+interface TvHomeRailsProps {
+  episodeAlerts: EpisodeAlert[];
+  continueEntries: ContinueProgressEntry[];
+  trendingItems: MediaItem[];
+  newAndAiringItems: MediaItem[];
+  topRatedItems: MediaItem[];
+  animePool: MediaItem[];
+  onFocusItem: (item: MediaItem) => void;
+  onFocusContinue: (entry: ContinueProgressEntry) => void;
+  onSelectItem: (item: MediaItem) => void;
+  onWatchEpisode: (item: MediaItem, season: number, episode: number) => void;
+  onResumeEntry: (entry: ContinueProgressEntry) => void;
+}
+
+// Memoized home rails block so changing the spotlight hero NEVER re-renders 80+ poster cards
+const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
+  ({
+    episodeAlerts,
+    continueEntries,
+    trendingItems,
+    newAndAiringItems,
+    topRatedItems,
+    animePool,
+    onFocusItem,
+    onFocusContinue,
+    onSelectItem,
+    onWatchEpisode,
+    onResumeEntry,
+  }) => {
+    const visibleAlerts = useMemo(() => episodeAlerts.slice(0, 8), [episodeAlerts]);
+    const visibleContinue = useMemo(() => continueEntries.slice(0, 10), [continueEntries]);
+    const visibleTrending = useMemo(() => trendingItems.slice(0, 14), [trendingItems]);
+    const visibleAiring = useMemo(() => newAndAiringItems.slice(0, 14), [newAndAiringItems]);
+    const visibleTop = useMemo(() => topRatedItems.slice(0, 14), [topRatedItems]);
+    const visibleAnime = useMemo(() => animePool.slice(0, 14), [animePool]);
+
+    const trendIcon = useMemo(() => <Flame className="h-5 w-5 text-[#fbbf24]" aria-hidden="true" />, []);
+    const airingIcon = useMemo(() => <Tv className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />, []);
+    const topIcon = useMemo(() => <Star className="h-5 w-5 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />, []);
+    const animeIcon = useMemo(() => <Sparkles className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />, []);
+
+    return (
+      <>
+        {visibleAlerts.length > 0 && (
+          <section aria-label="New episodes for your list" className="space-y-3 home-section">
+            <div className="flex items-center gap-2.5">
+              <Bell className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
+              <h2 className="font-display text-xl xl:text-2xl font-bold text-white">
+                New Episodes For Your List
+              </h2>
+            </div>
+            <div
+              data-tv-rail="true"
+              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-2 px-1 -mx-1"
+            >
+              {visibleAlerts.map((alert) => (
+                <TvAlertCard
+                  key={`tv-alert-${alert.alertKey}`}
+                  alert={alert}
+                  onFocusItem={onFocusItem}
+                  onWatchEpisode={onWatchEpisode}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {visibleContinue.length > 0 && (
+          <section aria-label="Continue watching" className="space-y-3 home-section">
+            <div className="flex items-center gap-2.5">
+              <History className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
+              <h2 className="font-display text-xl xl:text-2xl font-bold text-white">Continue Watching</h2>
+            </div>
+            <div
+              data-tv-rail="true"
+              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-2 px-1 -mx-1"
+            >
+              {visibleContinue.map((entry) => (
+                <TvContinueCard
+                  key={`tv-cont-${entry.title}`}
+                  entry={entry}
+                  onFocusContinue={onFocusContinue}
+                  onResumeEntry={onResumeEntry}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
+        <TvHorizontalRail
+          title="Trending Now"
+          icon={trendIcon}
+          items={visibleTrending}
+          keyPrefix="tv-trend"
+          onFocusItem={onFocusItem}
+          onSelectItem={onSelectItem}
+        />
+
+        <TvHorizontalRail
+          title="New & Airing Now"
+          icon={airingIcon}
+          items={visibleAiring}
+          keyPrefix="tv-airing"
+          onFocusItem={onFocusItem}
+          onSelectItem={onSelectItem}
+        />
+
+        <TvHorizontalRail
+          title="Critically Acclaimed"
+          icon={topIcon}
+          items={visibleTop}
+          keyPrefix="tv-top"
+          onFocusItem={onFocusItem}
+          onSelectItem={onSelectItem}
+        />
+
+        <TvHorizontalRail
+          title="Popular Anime"
+          icon={animeIcon}
+          items={visibleAnime}
+          keyPrefix="tv-anime"
+          onFocusItem={onFocusItem}
+          onSelectItem={onSelectItem}
+        />
+      </>
+    );
+  }
+);
+
 export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   open,
   continueEntries,
+  episodeAlerts,
   trendingItems,
+  newAndAiringItems,
   animeItems,
   topRatedItems,
   favoritesSet,
   laterSet,
+  watchingSet,
   libraryLookup,
+  watchedMap,
+  continueProgress,
+  personalRatings,
+  onRateTitle,
+  onToggleFavorite,
+  onToggleLater,
+  onWatchEpisode,
   onResumeEntry,
   onPlayItem,
-  onOpenTitle,
+  onOpenTrailer,
   onSurpriseMe,
   onShowToast,
+  onRegisterBackHandler,
   onClose,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const spotlightTimerRef = useRef<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<TVTab>('home');
   const [spotlight, setSpotlight] = useState<SpotlightTarget | null>(null);
-  const [clockLabel, setClockLabel] = useState(() => formatClockTime(new Date()));
+  const [detailHistory, setDetailHistory] = useState<MediaItem[]>([]);
+
+  // Search state
   const [tvQuery, setTvQuery] = useState('');
   const [tvSearchType, setTvSearchType] = useState<'All' | MediaKind>('All');
   const [tvSearchResults, setTvSearchResults] = useState<MediaItem[]>([]);
   const [tvSearchLoading, setTvSearchLoading] = useState(false);
+
+  // In-TV Title Detail / Episode Picker state
+  const [seriesSeasons, setSeriesSeasons] = useState<TMDBSeason[]>([]);
+  const [activeSeason, setActiveSeason] = useState<number>(1);
+  const [seasonEpisodes, setSeasonEpisodes] = useState<TMDBEpisode[]>([]);
+  const [animeEpisodeTotal, setAnimeEpisodeTotal] = useState<number>(0);
+  const [animeRangeStart, setAnimeRangeStart] = useState<number>(1);
+  const [detailRecs, setDetailRecs] = useState<MediaItem[]>([]);
+  const [detailFranchiseTitle, setDetailFranchiseTitle] = useState<string>('');
+  const [detailFranchiseParts, setDetailFranchiseParts] = useState<FranchisePart[]>([]);
+  const [episodesLoading, setEpisodesLoading] = useState<boolean>(false);
+
+  const currentDetail = detailHistory[detailHistory.length - 1] || null;
 
   const {
     isListening: tvVoiceListening,
@@ -116,7 +530,41 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     },
   });
 
-  const hasContinue = continueEntries.length > 0;
+  // Debounce spotlight updates briefly so holding/tapping D-pad across cards runs at 60fps with zero hero thrash
+  const scheduleSpotlight = useCallback((next: SpotlightTarget) => {
+    if (spotlightTimerRef.current) {
+      window.clearTimeout(spotlightTimerRef.current);
+    }
+    spotlightTimerRef.current = window.setTimeout(() => {
+      spotlightTimerRef.current = null;
+      setSpotlight(next);
+    }, 75);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (spotlightTimerRef.current) window.clearTimeout(spotlightTimerRef.current);
+    };
+  }, []);
+
+  const handleFocusMedia = useCallback(
+    (item: MediaItem) => scheduleSpotlight({ kind: 'media', item }),
+    [scheduleSpotlight]
+  );
+
+  const handleFocusContinue = useCallback(
+    (entry: ContinueProgressEntry) => scheduleSpotlight({ kind: 'continue', entry }),
+    [scheduleSpotlight]
+  );
+
+  const openTvDetail = useCallback((item: MediaItem) => {
+    setDetailHistory((prev) => {
+      const top = prev[prev.length - 1];
+      if (top && top.title === item.title && top.kind === item.kind) return prev;
+      return [...prev, item];
+    });
+  }, []);
+
   const topContinue = continueEntries[0] || null;
   const topTrending = trendingItems[0] || topRatedItems[0] || animeItems[0] || null;
 
@@ -124,33 +572,53 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     () =>
       dedupeMedia([
         ...trendingItems.filter((i) => i.kind === 'Film'),
+        ...newAndAiringItems.filter((i) => i.kind === 'Film'),
         ...topRatedItems.filter((i) => i.kind === 'Film'),
-      ]).slice(0, 20),
-    [trendingItems, topRatedItems]
+      ]).slice(0, 24),
+    [trendingItems, newAndAiringItems, topRatedItems]
   );
 
   const seriesPool = useMemo(
     () =>
       dedupeMedia([
         ...trendingItems.filter((i) => i.kind === 'Series'),
+        ...newAndAiringItems.filter((i) => i.kind === 'Series'),
         ...topRatedItems.filter((i) => i.kind === 'Series'),
-      ]).slice(0, 20),
-    [trendingItems, topRatedItems]
+      ]).slice(0, 24),
+    [trendingItems, newAndAiringItems, topRatedItems]
   );
 
   const animePool = useMemo(
-    () => dedupeMedia(animeItems.filter((i) => !isAdultAnimeItem(i))).slice(0, 20),
+    () => dedupeMedia(animeItems.filter((i) => !isAdultAnimeItem(i))).slice(0, 24),
     [animeItems]
   );
 
-  const libraryPool = useMemo(() => {
+  const watchingLibraryItems = useMemo(() => {
     const out: MediaItem[] = [];
-    for (const title of [...favoritesSet, ...laterSet]) {
+    for (const title of watchingSet) {
       const found = libraryLookup.get(title);
       if (found) out.push(found);
     }
-    return dedupeMedia(out).slice(0, 20);
-  }, [favoritesSet, laterSet, libraryLookup]);
+    return dedupeMedia(out);
+  }, [watchingSet, libraryLookup]);
+
+  const laterLibraryItems = useMemo(() => {
+    const out: MediaItem[] = [];
+    for (const title of laterSet) {
+      const found = libraryLookup.get(title);
+      if (found) out.push(found);
+    }
+    return dedupeMedia(out);
+  }, [laterSet, libraryLookup]);
+
+  const favoriteLibraryItems = useMemo(() => {
+    const out: MediaItem[] = [];
+    for (const title of favoritesSet) {
+      const found = libraryLookup.get(title);
+      if (found) out.push(found);
+    }
+    return dedupeMedia(out);
+  }, [favoritesSet, libraryLookup]);
 
   const effectiveSpotlight: SpotlightTarget | null = useMemo(() => {
     if (spotlight) return spotlight;
@@ -159,34 +627,145 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     return null;
   }, [spotlight, topContinue, topTrending]);
 
-  // Live clock tick
+  // Register TV-internal Back navigation so D-pad Back steps cleanly inside TV Mode first
   useEffect(() => {
-    if (!open) return;
-    setClockLabel(formatClockTime(new Date()));
-    const id = window.setInterval(() => setClockLabel(formatClockTime(new Date())), 30000);
-    return () => window.clearInterval(id);
-  }, [open]);
+    if (!open || !onRegisterBackHandler) return;
+    onRegisterBackHandler(() => {
+      if (detailHistory.length > 0) {
+        setDetailHistory((prev) => prev.slice(0, -1));
+        return true;
+      }
+      if (activeTab !== 'home') {
+        setActiveTab('home');
+        return true;
+      }
+      return false;
+    });
+    return () => onRegisterBackHandler(null);
+  }, [open, onRegisterBackHandler, detailHistory.length, activeTab]);
 
-  // Lock body scroll & auto-focus primary CTA when TV mode opens
+  // Lock body scroll & focus primary TV anchor cleanly when opening, switching tabs, or opening/closing detail
   useEffect(() => {
     if (!open) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    document.documentElement.setAttribute('data-input-mode', 'keyboard');
 
     const raf = window.requestAnimationFrame(() => {
       const root = overlayRef.current;
       if (!root) return;
+      root.scrollTo({ top: 0, behavior: 'auto' });
       const initial =
         root.querySelector<HTMLElement>('[data-tv-initial="true"]') ||
+        root.querySelector<HTMLElement>('[aria-current="page"]') ||
         root.querySelector<HTMLElement>('button:not(:disabled)');
-      initial?.focus();
+      initial?.focus({ preventScroll: true });
     });
 
     return () => {
       window.cancelAnimationFrame(raf);
       document.body.style.overflow = prevOverflow;
     };
-  }, [open]);
+  }, [open, currentDetail?.title, activeTab]);
+
+  // Hydrate TV Title Detail episodes & recommendations
+  useEffect(() => {
+    if (!open || !currentDetail) return;
+    const controller = new AbortController();
+
+    setSeriesSeasons([]);
+    setSeasonEpisodes([]);
+    setAnimeEpisodeTotal(0);
+    setAnimeRangeStart(1);
+    setDetailRecs([]);
+    setDetailFranchiseTitle('');
+    setDetailFranchiseParts([]);
+    setEpisodesLoading(currentDetail.kind !== 'Film' && !(currentDetail.kind === 'Anime' && currentDetail.format === 'MOVIE'));
+
+    const savedProgress = continueProgress[currentDetail.title];
+    const initialSeason = Math.max(1, Number(savedProgress?.season) || 1);
+    setActiveSeason(initialSeason);
+
+    void fetchDetailExtras(currentDetail, controller.signal)
+      .then((extras) => {
+        if (!controller.signal.aborted) {
+          setDetailRecs(extras.recommendations.slice(0, 12));
+          setDetailFranchiseTitle(extras.franchiseTitle || '');
+          setDetailFranchiseParts(extras.franchiseParts || []);
+        }
+      })
+      .catch(() => {
+        // ignore secondary recommendation errors
+      });
+
+    if (currentDetail.kind === 'Series' && /^\d+$/.test(String(currentDetail.apiId || currentDetail.id || ''))) {
+      const seriesId = String(currentDetail.apiId || currentDetail.id);
+      void fetchTMDBSeasons(seriesId, controller.signal)
+        .then(async (seasons) => {
+          if (controller.signal.aborted) return;
+          setSeriesSeasons(seasons);
+          const resolvedSeason =
+            seasons.find((s) => s.season_number === initialSeason)?.season_number ||
+            seasons[0]?.season_number ||
+            1;
+          setActiveSeason(resolvedSeason);
+          const eps = await fetchTMDBSeasonEpisodes(seriesId, resolvedSeason, controller.signal);
+          if (!controller.signal.aborted) {
+            setSeasonEpisodes(eps);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSeriesSeasons([]);
+            setSeasonEpisodes([]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setEpisodesLoading(false);
+        });
+    } else if (
+      currentDetail.kind === 'Anime' &&
+      currentDetail.format !== 'MOVIE' &&
+      /^\d+$/.test(String(currentDetail.anilistId || currentDetail.id || ''))
+    ) {
+      const aniId = String(currentDetail.anilistId || currentDetail.id);
+      const fallbackCount = Math.max(0, Number(currentDetail.episodes) || 0);
+      void fetchAnimeReleasedCount(aniId, controller.signal)
+        .then((released) => {
+          if (controller.signal.aborted) return;
+          const count = Math.max(released, fallbackCount > 0 && released === 0 ? fallbackCount : 0);
+          setAnimeEpisodeTotal(count);
+          const curEp = Math.max(1, Number(savedProgress?.episode) || 1);
+          const chunkStart = Math.floor((curEp - 1) / ANIME_EP_CHUNK) * ANIME_EP_CHUNK + 1;
+          setAnimeRangeStart(Math.min(Math.max(1, count), chunkStart));
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setAnimeEpisodeTotal(fallbackCount);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setEpisodesLoading(false);
+        });
+    } else {
+      setEpisodesLoading(false);
+    }
+
+    return () => controller.abort();
+  }, [open, currentDetail, continueProgress]);
+
+  // Switch series season inside TV detail view
+  const handleSelectSeriesSeason = (seasonNumber: number) => {
+    if (!currentDetail || currentDetail.kind !== 'Series') return;
+    const seriesId = String(currentDetail.apiId || currentDetail.id || '');
+    if (!/^\d+$/.test(seriesId)) return;
+    setActiveSeason(seasonNumber);
+    setEpisodesLoading(true);
+    void fetchTMDBSeasonEpisodes(seriesId, seasonNumber)
+      .then((eps) => setSeasonEpisodes(eps))
+      .catch(() => setSeasonEpisodes([]))
+      .finally(() => setEpisodesLoading(false));
+  };
 
   // Live debounced search inside TV Mode
   useEffect(() => {
@@ -204,7 +783,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       try {
         const { items } = await searchCatalog(q, tvSearchType, controller.signal);
         if (!controller.signal.aborted) {
-          setTvSearchResults(items.slice(0, 20));
+          setTvSearchResults(items.slice(0, 24));
         }
       } catch {
         if (!controller.signal.aborted) {
@@ -213,7 +792,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       } finally {
         if (!controller.signal.aborted) setTvSearchLoading(false);
       }
-    }, 320);
+    }, 280);
 
     return () => {
       window.clearTimeout(timer);
@@ -223,11 +802,13 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
 
   if (!open) return null;
 
-  const spotlightBackdrop = trustedArtworkUrl(
-    effectiveSpotlight?.kind === 'continue'
+  const activeBackdropSource = currentDetail
+    ? currentDetail.backdrop || currentDetail.poster || ''
+    : effectiveSpotlight?.kind === 'continue'
       ? effectiveSpotlight.entry.backdrop || effectiveSpotlight.entry.poster
-      : effectiveSpotlight?.item.backdrop || effectiveSpotlight?.item.poster || ''
-  );
+      : effectiveSpotlight?.item.backdrop || effectiveSpotlight?.item.poster || '';
+
+  const spotlightBackdrop = trustedArtworkUrl(activeBackdropSource);
 
   const spotlightTitle =
     effectiveSpotlight?.kind === 'continue'
@@ -290,63 +871,412 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     { id: 'search', label: 'Search', icon: Search },
   ];
 
-  const renderPosterGrid = (items: MediaItem[], emptyMessage: string) => {
+  const renderPosterGrid = (items: MediaItem[], emptyMessage: string, keyPrefix = 'grid') => {
     if (!items.length) {
       return (
-        <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] px-6 py-10 text-center">
+        <div className="rounded-xl border border-white/[0.08] bg-[#101016] px-6 py-10 text-center">
           <p className="text-base text-[#b5afb2]">{emptyMessage}</p>
         </div>
       );
     }
     return (
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 xl:gap-5">
-        {items.map((item) => {
-          const poster = trustedArtworkUrl(item.poster) || trustedArtworkUrl(item.backdrop);
-          const kindLabel = item.kind === 'Film' ? 'Movie' : item.kind;
-          return (
-            <button
-              key={`${item.kind}:${item.apiId || item.anilistId || item.id || item.title}`}
-              type="button"
-              data-spatial-card="true"
-              onFocus={() => setSpotlight({ kind: 'media', item })}
-              onMouseEnter={() => setSpotlight({ kind: 'media', item })}
-              onClick={() => onOpenTitle(item)}
-              className="group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.1] bg-[#121218] text-left transition-all duration-200 hover:-translate-y-1 hover:border-white/40 focus:scale-[1.03] focus:border-white focus:shadow-[0_0_0_3px_rgba(225,29,72,0.85),0_18px_40px_rgba(0,0,0,0.85)] cursor-pointer"
-            >
-              <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#17171f]">
-                {poster ? (
-                  <img
-                    src={poster}
-                    alt={item.title}
-                    loading="lazy"
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 group-focus:scale-105"
-                  />
-                ) : (
-                  <div className="grid h-full w-full place-items-center text-xl font-bold text-[#fb7185]">
-                    {item.title.slice(0, 2).toUpperCase()}
-                  </div>
-                )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#09090d] via-transparent to-transparent opacity-80" />
+        {items.map((item) => (
+          <TvPosterCard
+            key={`${keyPrefix}:${item.kind}:${item.apiId || item.anilistId || item.id || item.title}`}
+            item={item}
+            railCard={false}
+            onFocusItem={handleFocusMedia}
+            onSelectItem={openTvDetail}
+          />
+        ))}
+      </div>
+    );
+  };
+
+  const renderDetailView = (item: MediaItem) => {
+    const isMovie = item.kind === 'Film' || (item.kind === 'Anime' && item.format === 'MOVIE');
+    const isFav = favoritesSet.has(item.title);
+    const isLater = laterSet.has(item.title);
+    const savedProgress = continueProgress[item.title];
+    const resumeSeason = Math.max(1, Number(savedProgress?.season) || 1);
+    const resumeEpisode = Math.max(1, Number(savedProgress?.episode) || 1);
+    const watchIdentity = episodeWatchIdentity(item);
+    const watchedForShow = watchedMap[watchIdentity] || {};
+    const detailPoster = trustedArtworkUrl(item.poster) || trustedArtworkUrl(item.backdrop);
+
+    const primaryPlayLabel = isMovie
+      ? savedProgress && savedProgress.watchedSeconds > 10
+        ? `Resume (${formatPlaybackTime(savedProgress.watchedSeconds)})`
+        : 'Play Movie'
+      : savedProgress
+        ? item.kind === 'Series'
+          ? `Resume S${resumeSeason} · E${resumeEpisode}`
+          : `Resume Ep ${resumeEpisode}`
+        : item.kind === 'Series'
+          ? 'Play S1 · E1'
+          : 'Play Ep 1';
+
+    const detailMeta = [
+      item.kind === 'Film' ? 'Movie' : item.kind,
+      item.year,
+      item.format && item.kind === 'Anime' ? item.format : '',
+      item.episodes ? `${item.episodes} eps` : '',
+      item.genres?.slice(0, 3).join(' · '),
+    ].filter(Boolean);
+
+    const cleanOverview = (item.overview || 'No synopsis available for this title.')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const animeChunks: Array<{ start: number; end: number }> = [];
+    if (item.kind === 'Anime' && !isMovie && animeEpisodeTotal > 0) {
+      for (let start = 1; start <= animeEpisodeTotal; start += ANIME_EP_CHUNK) {
+        animeChunks.push({
+          start,
+          end: Math.min(animeEpisodeTotal, start + ANIME_EP_CHUNK - 1),
+        });
+      }
+    }
+    const visibleAnimeEpCount =
+      animeEpisodeTotal > 0
+        ? Math.max(0, Math.min(animeEpisodeTotal, animeRangeStart + ANIME_EP_CHUNK - 1) - animeRangeStart + 1)
+        : 0;
+
+    return (
+      <div className="space-y-8">
+        <div className="flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => setDetailHistory((prev) => prev.slice(0, -1))}
+            className="inline-flex min-h-[46px] items-center gap-2 rounded-xl border border-white/[0.14] bg-[#121219] px-4 text-sm xl:text-base font-semibold text-white hover:border-[#fb7185] transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+            <span>Back</span>
+          </button>
+
+          <span className="text-xs sm:text-sm text-[#9e989a]">
+            Press Back / Esc on your remote to return
+          </span>
+        </div>
+
+        {/* 10-foot Hero Detail Header (solid surface without GPU blur stall) */}
+        <section className="flex flex-col lg:flex-row gap-7 rounded-2xl border border-white/[0.1] bg-[#0e0e14]/94 p-6 sm:p-8 xl:p-10">
+          {detailPoster && (
+            <div className="w-[150px] sm:w-[180px] xl:w-[210px] shrink-0 overflow-hidden rounded-xl border border-white/[0.12] bg-[#171720] self-start shadow-2xl">
+              <img
+                src={detailPoster}
+                alt={item.title}
+                decoding="async"
+                referrerPolicy="no-referrer"
+                className="aspect-[2/3] w-full object-cover"
+              />
+            </div>
+          )}
+
+          <div className="min-w-0 flex-1 flex flex-col justify-between space-y-5">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm xl:text-base font-medium text-[#d4ced0] tabular-nums">
+                {detailMeta.map((part, idx) => (
+                  <React.Fragment key={`${part}-${idx}`}>
+                    {idx > 0 && <span aria-hidden="true" className="text-white/30">·</span>}
+                    <span className={idx === 0 ? 'font-semibold text-[#fb7185]' : undefined}>{part}</span>
+                  </React.Fragment>
+                ))}
                 {item.rating && (
-                  <span className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 rounded-md bg-black/75 px-1.5 py-0.5 text-xs font-semibold text-white backdrop-blur-sm tabular-nums">
-                    <Star className="h-3 w-3 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
-                    {item.rating}
-                  </span>
+                  <>
+                    <span aria-hidden="true" className="text-white/30">·</span>
+                    <span className="inline-flex items-center gap-1 font-bold text-white">
+                      <Star className="h-4 w-4 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
+                      {item.rating}
+                    </span>
+                  </>
                 )}
               </div>
 
-              <div className="p-3 space-y-0.5">
-                <p className="truncate text-sm xl:text-base font-bold text-white group-hover:text-[#fb7185] group-focus:text-[#fb7185]">
-                  {item.title}
-                </p>
-                <p className="truncate text-xs text-[#9e989a] tabular-nums">
-                  {[kindLabel, item.year].filter(Boolean).join(' · ')}
-                </p>
+              <h1 className="font-display text-3xl sm:text-4xl xl:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance]">
+                {item.title}
+              </h1>
+
+              <p className="text-sm sm:text-base xl:text-lg leading-relaxed text-[#c5bfc2] max-w-[70ch] line-clamp-4">
+                {cleanOverview}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                data-tv-initial="true"
+                onClick={() => {
+                  if (savedProgress) {
+                    onResumeEntry(savedProgress);
+                  } else {
+                    onPlayItem(item);
+                  }
+                }}
+                className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2.5 rounded-xl bg-[#e11d48] hover:bg-[#be123c] px-7 text-base xl:text-lg font-bold text-white shadow-[0_10px_24px_rgba(225,29,72,0.4)] transition-colors cursor-pointer"
+              >
+                <Play className="h-5 w-5 fill-current" aria-hidden="true" />
+                <span>{primaryPlayLabel}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(item)}
+                aria-pressed={isFav}
+                className={`inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border px-5 text-base font-semibold transition-colors cursor-pointer ${
+                  isFav
+                    ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
+                    : 'border-white/15 bg-white/[0.06] text-[#e4dfe0] hover:bg-white/[0.12] hover:text-white'
+                }`}
+              >
+                <Heart className={`h-5 w-5 ${isFav ? 'fill-[#fb7185] text-[#fb7185]' : ''}`} aria-hidden="true" />
+                <span>{isFav ? 'Favorited' : 'Favorite'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleLater(item)}
+                aria-pressed={isLater}
+                className={`inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border px-5 text-base font-semibold transition-colors cursor-pointer ${
+                  isLater
+                    ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
+                    : 'border-white/15 bg-white/[0.06] text-[#e4dfe0] hover:bg-white/[0.12] hover:text-white'
+                }`}
+              >
+                <Bookmark className={`h-5 w-5 ${isLater ? 'fill-[#fb7185] text-[#fb7185]' : ''}`} aria-hidden="true" />
+                <span>{isLater ? 'In Watch Later' : 'Watch Later'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenTrailer(item)}
+                className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-5 text-base font-semibold text-[#e4dfe0] hover:bg-white/[0.12] hover:text-white transition-colors cursor-pointer"
+              >
+                <PlayCircle className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
+                <span>Trailer</span>
+              </button>
+
+              {onRateTitle && (
+                <div className="flex items-center gap-2">
+                  {(
+                    [
+                      { id: 'love', label: 'Love', Icon: Heart },
+                      { id: 'like', label: 'Like', Icon: ThumbsUp },
+                      { id: 'dislike', label: 'Pass', Icon: ThumbsDown },
+                    ] as const
+                  ).map(({ id, label, Icon }) => {
+                    const active = personalRatings?.[item.title] === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onRateTitle(item, active ? null : id)}
+                        className={`inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border px-4 text-sm font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'border-[#e11d48] bg-[#e11d48]/25 text-white'
+                            : 'border-white/15 bg-white/[0.06] text-[#d4ced0] hover:bg-white/[0.12] hover:text-white'
+                        }`}
+                      >
+                        <Icon className={`h-4 w-4 ${active && id === 'love' ? 'fill-current text-[#fb7185]' : ''}`} />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Series Season & Episode Selector */}
+        {item.kind === 'Series' && (
+          <section aria-label="Seasons and episodes" className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-xl xl:text-2xl font-bold text-white">Episodes</h2>
+              {seriesSeasons.length > 0 && (
+                <div data-tv-rail="true" className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar py-1">
+                  {seriesSeasons.map((s) => {
+                    const active = activeSeason === s.season_number;
+                    return (
+                      <button
+                        key={s.season_number}
+                        type="button"
+                        onClick={() => handleSelectSeriesSeason(s.season_number)}
+                        className={`min-h-[44px] rounded-xl px-4 text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#e11d48] text-white'
+                            : 'border border-white/15 bg-[#121219] text-[#c5bfc2] hover:text-white'
+                        }`}
+                      >
+                        Season {s.season_number}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {episodesLoading ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                {Array.from({ length: 4 }, (_, i) => (
+                  <div key={i} className="aspect-[16/10] rounded-xl skeleton-shimmer" />
+                ))}
               </div>
-            </button>
-          );
-        })}
+            ) : seasonEpisodes.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                {seasonEpisodes.map((ep) => {
+                  const still = ep.still_path ? `https://image.tmdb.org/t/p/w500${ep.still_path}` : detailPoster;
+                  const watched = Boolean(watchedForShow[episodeWatchEntryKey(activeSeason, ep.episode_number)]);
+                  const isResumeEp =
+                    savedProgress &&
+                    Number(savedProgress.season) === activeSeason &&
+                    Number(savedProgress.episode) === ep.episode_number;
+                  return (
+                    <button
+                      key={ep.episode_number}
+                      type="button"
+                      data-spatial-card="true"
+                      onClick={() => onWatchEpisode(item, activeSeason, ep.episode_number)}
+                      className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-transform duration-150 hover:-translate-y-0.5 focus:scale-[1.02] cursor-pointer ${
+                        isResumeEp
+                          ? 'border-[#e11d48] bg-[#191119]'
+                          : 'border-white/[0.1] bg-[#111118] hover:border-white/35'
+                      }`}
+                    >
+                      <div className="relative aspect-video w-full overflow-hidden bg-[#181822]">
+                        {still && (
+                          <img
+                            src={still}
+                            alt={ep.name || `Episode ${ep.episode_number}`}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        )}
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#08080c] via-transparent to-transparent opacity-80" />
+                        <div className="absolute bottom-2 left-3 right-3 flex items-center justify-between gap-2 text-xs font-bold text-white tabular-nums">
+                          <span className="text-[#fb7185]">Episode {ep.episode_number}</span>
+                          {watched && (
+                            <span className="inline-flex items-center gap-1 text-[#86efac]">
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              Watched
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="p-3 space-y-1">
+                        <p className="line-clamp-1 text-sm font-bold text-white group-hover:text-[#fb7185] group-focus:text-[#fb7185]">
+                          {ep.name || `Episode ${ep.episode_number}`}
+                        </p>
+                        {ep.air_date && (
+                          <p className="text-xs text-[#8e888a] tabular-nums">{ep.air_date}</p>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-sm text-[#9e989a]">Press Play above to launch Episode 1.</p>
+            )}
+          </section>
+        )}
+
+        {/* Anime Episode Selector */}
+        {item.kind === 'Anime' && !isMovie && (
+          <section aria-label="Anime episodes" className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-xl xl:text-2xl font-bold text-white">
+                Episodes {animeEpisodeTotal > 0 ? `(${animeEpisodeTotal})` : ''}
+              </h2>
+
+              {animeChunks.length > 1 && (
+                <div data-tv-rail="true" className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar py-1">
+                  {animeChunks.map((chunk) => {
+                    const active = animeRangeStart === chunk.start;
+                    return (
+                      <button
+                        key={chunk.start}
+                        type="button"
+                        onClick={() => setAnimeRangeStart(chunk.start)}
+                        className={`min-h-[42px] rounded-xl px-3.5 text-xs sm:text-sm font-semibold whitespace-nowrap tabular-nums transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#e11d48] text-white'
+                            : 'border border-white/15 bg-[#121219] text-[#c5bfc2] hover:text-white'
+                        }`}
+                      >
+                        {chunk.start}–{chunk.end}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {episodesLoading ? (
+              <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-3">
+                {Array.from({ length: 12 }, (_, i) => (
+                  <div key={i} className="h-14 rounded-xl skeleton-shimmer" />
+                ))}
+              </div>
+            ) : visibleAnimeEpCount > 0 ? (
+              <div className="grid grid-cols-3 sm:grid-cols-6 md:grid-cols-8 xl:grid-cols-10 gap-3">
+                {Array.from({ length: visibleAnimeEpCount }, (_, idx) => {
+                  const epNum = animeRangeStart + idx;
+                  const watched = Boolean(watchedForShow[episodeWatchEntryKey(1, epNum)]);
+                  const isCurrent = savedProgress && Number(savedProgress.episode) === epNum;
+                  return (
+                    <button
+                      key={epNum}
+                      type="button"
+                      onClick={() => onWatchEpisode(item, 1, epNum)}
+                      className={`flex min-h-[54px] flex-col items-center justify-center rounded-xl border px-2 py-2 text-sm font-bold tabular-nums transition-transform hover:-translate-y-0.5 focus:scale-[1.04] cursor-pointer ${
+                        isCurrent
+                          ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                          : watched
+                            ? 'border-[#86efac]/35 bg-[#111c16] text-[#bbf7d0]'
+                            : 'border-white/[0.12] bg-[#12121a] text-white hover:border-white/40'
+                      }`}
+                    >
+                      <span>Ep {epNum}</span>
+                      {watched && !isCurrent && (
+                        <span className="text-[10px] font-medium text-[#86efac]">Watched</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-sm text-[#9e989a]">Press Play Ep 1 above to start watching.</p>
+            )}
+          </section>
+        )}
+
+        {detailFranchiseParts.length > 0 && (
+          <TvHorizontalRail
+            title={detailFranchiseTitle || 'Part of the Saga'}
+            icon={<Layers className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+            items={detailFranchiseParts.map((part) => part.item)}
+            keyPrefix="tv-saga"
+            onFocusItem={handleFocusMedia}
+            onSelectItem={openTvDetail}
+          />
+        )}
+
+        {detailRecs.length > 0 && (
+          <TvHorizontalRail
+            title="More Like This"
+            icon={<Sparkles className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+            items={detailRecs}
+            keyPrefix="tv-rec"
+            onFocusItem={handleFocusMedia}
+            onSelectItem={openTvDetail}
+          />
+        )}
       </div>
     );
   };
@@ -359,59 +1289,66 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       aria-label="TV Mode 10-foot cinema interface"
       className="fixed inset-0 z-50 overflow-y-auto bg-[#070709] text-white"
     >
-      {/* Dynamic Full-Bleed Ambient Backdrop */}
+      {/* Lightweight Ambient Cinema Backdrop (NO GPU blur-xl filter, NO element remount) */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         {spotlightBackdrop && (
           <img
-            key={spotlightBackdrop}
             src={spotlightBackdrop}
             alt=""
+            decoding="async"
             referrerPolicy="no-referrer"
-            className="h-full w-full scale-105 object-cover opacity-30 blur-xl transition-opacity duration-500"
+            className="h-full w-full object-cover opacity-22"
           />
         )}
         <div
           className="absolute inset-0"
           style={{
             background:
-              'radial-gradient(ellipse at 65% 20%, rgba(225,29,72,0.16), transparent 55%), linear-gradient(90deg, rgba(7,7,9,0.96) 0%, rgba(7,7,9,0.78) 48%, rgba(7,7,9,0.55) 100%), linear-gradient(180deg, rgba(7,7,9,0.78) 0%, rgba(7,7,9,0.45) 35%, rgba(7,7,9,0.95) 75%, #070709 100%)',
+              'radial-gradient(ellipse at 65% 20%, rgba(225,29,72,0.14), transparent 58%), linear-gradient(90deg, rgba(7,7,9,0.97) 0%, rgba(7,7,9,0.86) 46%, rgba(7,7,9,0.68) 100%), linear-gradient(180deg, rgba(7,7,9,0.85) 0%, rgba(7,7,9,0.6) 35%, rgba(7,7,9,0.96) 76%, #070709 100%)',
           }}
         />
       </div>
 
-      <div className="relative z-10 mx-auto flex min-h-full max-w-[1680px] flex-col justify-between px-6 py-6 sm:px-10 sm:py-7 xl:px-14 xl:py-9">
+      <div className="relative z-10 mx-auto flex min-h-full max-w-[1680px] flex-col justify-between px-6 py-5 sm:px-10 sm:py-7 xl:px-14 xl:py-8">
         {/* Top 10-Foot Header & Category Rail */}
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
-          <div className="flex items-center gap-3">
-            <div className="grid h-10 w-10 place-items-center rounded-xl border border-[#e11d48]/45 bg-[#e11d48]/18 text-[#fb7185] shadow-[0_8px_24px_rgba(225,29,72,0.28)]">
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="grid h-10 w-10 place-items-center rounded-xl border border-[#e11d48]/45 bg-[#e11d48]/18 text-[#fb7185]">
               <Tv className="h-5 w-5" aria-hidden="true" />
             </div>
-            <div className="flex items-baseline gap-2.5">
-              <span className="font-display text-xl xl:text-2xl font-extrabold tracking-[0.14em] text-white">
+            <div className="flex items-baseline gap-2">
+              <span className="font-display text-xl xl:text-2xl font-extrabold tracking-[0.14em] text-white whitespace-nowrap">
                 DIYNOSK
               </span>
-              <span className="text-xs font-bold uppercase tracking-[0.16em] text-[#fb7185]">TV</span>
+              <span className="text-xs font-bold uppercase tracking-[0.16em] text-[#fb7185] whitespace-nowrap">
+                TV
+              </span>
             </div>
           </div>
 
-          <nav aria-label="TV sections" className="flex flex-wrap items-center gap-1.5 rounded-full border border-white/[0.1] bg-black/45 p-1 backdrop-blur-xl">
+          <nav
+            aria-label="TV sections"
+            data-tv-rail="true"
+            className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#0e0e14]/95 p-1"
+          >
             {navTabs.map((tab) => {
               const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
+              const isActive = activeTab === tab.id && !currentDetail;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => {
+                    setDetailHistory([]);
                     setActiveTab(tab.id);
                     if (tab.id === 'search') {
                       window.setTimeout(() => searchInputRef.current?.focus(), 60);
                     }
                   }}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`inline-flex min-h-[40px] xl:min-h-[44px] items-center gap-2 rounded-full px-4 text-sm xl:text-base font-semibold transition-all cursor-pointer ${
+                  className={`inline-flex min-h-[42px] xl:min-h-[44px] items-center gap-2 rounded-lg px-4 text-sm xl:text-base font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     isActive
-                      ? 'bg-[#e11d48] text-white shadow-[0_6px_20px_rgba(225,29,72,0.45)]'
+                      ? 'bg-[#e11d48] text-white'
                       : 'text-[#b5afb2] hover:bg-white/[0.08] hover:text-white'
                   }`}
                 >
@@ -422,20 +1359,19 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5">
-            {clockLabel && (
-              <span className="hidden sm:inline-block px-2 text-base xl:text-lg font-semibold text-[#d4ced0] tabular-nums">
-                {clockLabel}
-              </span>
-            )}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <TvClock />
 
             <button
               type="button"
               onClick={() => {
-                onClose();
-                onSurpriseMe();
+                const picked = onSurpriseMe();
+                if (picked) {
+                  setActiveTab('home');
+                  setDetailHistory([picked]);
+                }
               }}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-white/[0.14] bg-[#14141c]/90 px-4 text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:text-white transition-colors cursor-pointer"
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-white/[0.14] bg-[#14141c] px-4 text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <Shuffle className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
               <span className="hidden md:inline">Surprise Me</span>
@@ -444,7 +1380,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-white/[0.14] bg-[#14141c]/90 px-4 text-sm font-medium text-[#e4dfe0] hover:border-white/40 hover:bg-[#1f1f2a] hover:text-white transition-colors cursor-pointer"
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-white/[0.14] bg-[#14141c] px-4 text-sm font-medium text-[#e4dfe0] hover:border-white/40 hover:bg-[#1f1f2a] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <span>Standard View</span>
               <X className="h-4 w-4 text-[#a8a2a6]" aria-hidden="true" />
@@ -453,294 +1389,263 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
         </header>
 
         {/* Main 10-Foot Body */}
-        <main className="my-auto py-6 xl:py-8 space-y-8">
-          {/* Dynamic Live Spotlight Preview Stage (Visible on For You tab) */}
-          {activeTab === 'home' && (
+        <main className="flex-1 py-6 xl:py-8 space-y-9">
+          {currentDetail ? (
+            renderDetailView(currentDetail)
+          ) : (
             <>
-              <section
-                aria-label="Focused title preview"
-                className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 rounded-3xl border border-white/[0.1] bg-[#0d0d13]/70 p-6 sm:p-8 xl:p-10 backdrop-blur-xl shadow-[0_24px_64px_rgba(0,0,0,0.65)]"
-              >
-                <div className="max-w-[740px] space-y-3">
-                  <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm xl:text-base font-semibold text-[#fb7185] tabular-nums">
-                    {spotlightMetaParts.map((part, i) => (
-                      <React.Fragment key={`${part}-${i}`}>
-                        {i > 0 && <span aria-hidden="true" className="text-white/30">·</span>}
-                        <span className={i === 0 ? 'text-[#fb7185]' : 'text-[#d4ced0]'}>{part}</span>
-                      </React.Fragment>
-                    ))}
-                    {effectiveSpotlight?.kind === 'media' && effectiveSpotlight.item.rating && (
-                      <>
-                        <span aria-hidden="true" className="text-white/30">·</span>
-                        <span className="inline-flex items-center gap-1 text-white">
-                          <Star className="h-4 w-4 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
-                          {effectiveSpotlight.item.rating}
-                        </span>
-                      </>
-                    )}
-                  </div>
-
-                  <h1 className="font-display text-3xl sm:text-4xl xl:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance] line-clamp-2">
-                    {spotlightTitle}
-                  </h1>
-
-                  <p className="text-sm sm:text-base xl:text-lg text-[#b5afb2] line-clamp-2 max-w-[60ch]">
-                    {spotlightDesc}
-                  </p>
-
-                  {spotlightProgressPct > 0 && (
-                    <div className="pt-1 max-w-md">
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
-                        <div className="h-full rounded-full bg-[#e11d48]" style={{ width: `${spotlightProgressPct}%` }} />
+              {activeTab === 'home' && (
+                <>
+                  {/* Fixed-height Stable Spotlight Stage (solid tinted surface, zero backdrop-blur stall) */}
+                  <section
+                    aria-label="Focused title preview"
+                    className="flex min-h-[240px] xl:min-h-[270px] flex-col lg:flex-row lg:items-end justify-between gap-6 rounded-2xl border border-white/[0.1] bg-[#0c0c12]/90 p-6 sm:p-8 xl:p-10"
+                  >
+                    <div className="max-w-[760px] space-y-3">
+                      <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm xl:text-base font-semibold text-[#fb7185] tabular-nums">
+                        {spotlightMetaParts.map((part, i) => (
+                          <React.Fragment key={`${part}-${i}`}>
+                            {i > 0 && <span aria-hidden="true" className="text-white/30">·</span>}
+                            <span className={i === 0 ? 'text-[#fb7185]' : 'text-[#d4ced0]'}>{part}</span>
+                          </React.Fragment>
+                        ))}
+                        {effectiveSpotlight?.kind === 'media' && effectiveSpotlight.item.rating && (
+                          <>
+                            <span aria-hidden="true" className="text-white/30">·</span>
+                            <span className="inline-flex items-center gap-1 text-white">
+                              <Star className="h-4 w-4 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
+                              {effectiveSpotlight.item.rating}
+                            </span>
+                          </>
+                        )}
                       </div>
-                    </div>
-                  )}
-                </div>
 
-                {effectiveSpotlight && (
-                  <div className="flex flex-wrap items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      data-tv-initial="true"
-                      onClick={() => {
-                        if (effectiveSpotlight.kind === 'continue') {
-                          onResumeEntry(effectiveSpotlight.entry);
-                        } else {
-                          onPlayItem(effectiveSpotlight.item);
-                        }
-                      }}
-                      className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2.5 rounded-2xl bg-[#e11d48] px-7 text-base xl:text-lg font-bold text-white shadow-[0_14px_34px_rgba(225,29,72,0.45)] hover:bg-[#be123c] transition-colors cursor-pointer"
-                    >
-                      <Play className="h-5 w-5 fill-current" aria-hidden="true" />
-                      <span>{effectiveSpotlight.kind === 'continue' ? 'Resume Now' : 'Play Now'}</span>
-                    </button>
+                      <h1 className="font-display text-3xl sm:text-4xl xl:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance] line-clamp-2">
+                        {spotlightTitle}
+                      </h1>
 
-                    {effectiveSpotlight.kind === 'media' && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenTitle(effectiveSpotlight.item)}
-                        className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-2xl border border-white/15 bg-white/[0.06] px-6 text-base xl:text-lg font-semibold text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
-                      >
-                        <Info className="h-5 w-5 text-[#d4ced0]" aria-hidden="true" />
-                        <span>Details</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </section>
+                      <p className="text-sm sm:text-base xl:text-lg text-[#b5afb2] line-clamp-2 max-w-[62ch]">
+                        {spotlightDesc}
+                      </p>
 
-              {/* Continue Watching Widescreen Row */}
-              {hasContinue && (
-                <section aria-label="Continue watching" className="space-y-3.5">
-                  <div className="flex items-center gap-2.5">
-                    <History className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
-                    <h2 className="font-display text-xl xl:text-2xl font-bold text-white">Continue Watching</h2>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 xl:gap-5">
-                    {continueEntries.slice(0, 4).map((entry) => {
-                      const artwork = trustedArtworkUrl(entry.backdrop || entry.poster);
-                      const pct = entry.durationSeconds
-                        ? Math.min(99, Math.max(4, Math.round((entry.watchedSeconds / entry.durationSeconds) * 100)))
-                        : 0;
-                      return (
-                        <button
-                          key={`tv-cont-${entry.title}`}
-                          type="button"
-                          onFocus={() => setSpotlight({ kind: 'continue', entry })}
-                          onMouseEnter={() => setSpotlight({ kind: 'continue', entry })}
-                          onClick={() => onResumeEntry(entry)}
-                          className="group relative aspect-[16/9] overflow-hidden rounded-2xl border border-white/[0.12] bg-[#121218] text-left transition-all duration-200 hover:-translate-y-1 hover:border-white/40 focus:scale-[1.03] focus:border-white focus:shadow-[0_0_0_3px_rgba(225,29,72,0.85)] cursor-pointer"
-                        >
-                          {artwork ? (
-                            <img
-                              src={artwork}
-                              alt={entry.title}
-                              referrerPolicy="no-referrer"
-                              className="h-full w-full object-cover opacity-85 transition-transform duration-300 group-hover:scale-105 group-focus:scale-105"
-                            />
-                          ) : (
-                            <div className="h-full w-full bg-[#171720]" />
-                          )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-[#070709] via-[#070709]/45 to-transparent" />
-                          <div className="absolute inset-x-0 bottom-0 p-4 space-y-1.5">
-                            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#fb7185]">
-                              <Play className="h-3.5 w-3.5 fill-current shrink-0" aria-hidden="true" />
-                              <span className="truncate">
-                                {entry.kind === 'Film'
-                                  ? 'Resume movie'
-                                  : `S${entry.season || 1} · E${entry.episode || 1}`}
-                              </span>
-                            </div>
-                            <p className="truncate text-base xl:text-lg font-bold text-white">{entry.title}</p>
-                            {pct > 0 && (
-                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
-                                <div className="h-full rounded-full bg-[#e11d48]" style={{ width: `${pct}%` }} />
-                              </div>
-                            )}
+                      {spotlightProgressPct > 0 && (
+                        <div className="pt-1 max-w-md">
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                            <div className="h-full rounded-full bg-[#e11d48]" style={{ width: `${spotlightProgressPct}%` }} />
                           </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {effectiveSpotlight && (
+                      <div className="flex flex-wrap items-center gap-3 shrink-0">
+                        <button
+                          type="button"
+                          data-tv-initial="true"
+                          onClick={() => {
+                            if (effectiveSpotlight.kind === 'continue') {
+                              onResumeEntry(effectiveSpotlight.entry);
+                            } else {
+                              onPlayItem(effectiveSpotlight.item);
+                            }
+                          }}
+                          className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2.5 rounded-xl bg-[#e11d48] px-7 text-base xl:text-lg font-bold text-white hover:bg-[#be123c] transition-colors cursor-pointer"
+                        >
+                          <Play className="h-5 w-5 fill-current" aria-hidden="true" />
+                          <span>{effectiveSpotlight.kind === 'continue' ? 'Resume Now' : 'Play Now'}</span>
                         </button>
-                      );
-                    })}
-                  </div>
+
+                        {effectiveSpotlight.kind === 'media' && (
+                          <button
+                            type="button"
+                            onClick={() => openTvDetail(effectiveSpotlight.item)}
+                            className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-6 text-base xl:text-lg font-semibold text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
+                          >
+                            <Info className="h-5 w-5 text-[#d4ced0]" aria-hidden="true" />
+                            <span>Episodes &amp; Details</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </section>
+
+                  <TvHomeRails
+                    episodeAlerts={episodeAlerts}
+                    continueEntries={continueEntries}
+                    trendingItems={trendingItems}
+                    newAndAiringItems={newAndAiringItems}
+                    topRatedItems={topRatedItems}
+                    animePool={animePool}
+                    onFocusItem={handleFocusMedia}
+                    onFocusContinue={handleFocusContinue}
+                    onSelectItem={openTvDetail}
+                    onWatchEpisode={onWatchEpisode}
+                    onResumeEntry={onResumeEntry}
+                  />
+                </>
+              )}
+
+              {activeTab === 'movies' && (
+                <section aria-label="Movies catalog" className="space-y-5">
+                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Movies</h1>
+                  {renderPosterGrid(moviePool, 'Movies are still loading…', 'tv-movies')}
                 </section>
               )}
 
-              {/* Trending Shelf */}
-              <section aria-label="Trending now" className="space-y-3.5">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex items-center gap-2.5">
-                    <Flame className="h-5 w-5 text-[#fbbf24]" aria-hidden="true" />
-                    <h2 className="font-display text-xl xl:text-2xl font-bold text-white">Trending Now</h2>
-                  </div>
-                  <span className="text-xs sm:text-sm text-[#8e888a]">
-                    Focus any card to preview · Enter for details
-                  </span>
-                </div>
-                {renderPosterGrid(trendingItems.slice(0, 6), 'Trending catalog is loading…')}
-              </section>
+              {activeTab === 'series' && (
+                <section aria-label="Series catalog" className="space-y-5">
+                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Series</h1>
+                  {renderPosterGrid(seriesPool, 'Series are still loading…', 'tv-series')}
+                </section>
+              )}
 
-              {/* Popular Anime Shelf */}
-              {animePool.length > 0 && (
-                <section aria-label="Popular anime" className="space-y-3.5">
-                  <div className="flex items-center gap-2.5">
-                    <Sparkles className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
-                    <h2 className="font-display text-xl xl:text-2xl font-bold text-white">Popular Anime</h2>
+              {activeTab === 'anime' && (
+                <section aria-label="Anime catalog" className="space-y-5">
+                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Popular &amp; Airing Anime</h1>
+                  {renderPosterGrid(animePool, 'Anime titles are still loading…', 'tv-anime-grid')}
+                </section>
+              )}
+
+              {activeTab === 'library' && (
+                <section aria-label="Your library" className="space-y-8">
+                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">My TV Library</h1>
+                  {watchingLibraryItems.length === 0 &&
+                  laterLibraryItems.length === 0 &&
+                  favoriteLibraryItems.length === 0 ? (
+                    <div className="rounded-xl border border-white/[0.08] bg-[#101016] px-6 py-12 text-center">
+                      <p className="text-base text-[#b5afb2]">
+                        No saved titles yet. Open any movie, series, or anime to add it to your library.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <TvHorizontalRail
+                        title="Watching Now"
+                        icon={<History className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+                        items={watchingLibraryItems}
+                        keyPrefix="tv-lib-watch"
+                        onFocusItem={handleFocusMedia}
+                        onSelectItem={openTvDetail}
+                      />
+                      <TvHorizontalRail
+                        title="Watch Later"
+                        icon={<Bookmark className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+                        items={laterLibraryItems}
+                        keyPrefix="tv-lib-later"
+                        onFocusItem={handleFocusMedia}
+                        onSelectItem={openTvDetail}
+                      />
+                      <TvHorizontalRail
+                        title="Favorites"
+                        icon={<Heart className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+                        items={favoriteLibraryItems}
+                        keyPrefix="tv-lib-fav"
+                        onFocusItem={handleFocusMedia}
+                        onSelectItem={openTvDetail}
+                      />
+                    </>
+                  )}
+                </section>
+              )}
+
+              {activeTab === 'search' && (
+                <section aria-label="TV Search" className="space-y-6">
+                  <div className="flex flex-col md:flex-row md:items-center gap-3">
+                    <div
+                      className={`search-shell flex h-14 flex-1 items-center gap-3 rounded-xl border px-4 transition-colors ${
+                        tvVoiceListening
+                          ? 'border-[#e11d48] bg-[#16121b]'
+                          : 'border-white/[0.15] bg-[#12121a]'
+                      }`}
+                    >
+                      <Search className="h-5 w-5 shrink-0 text-[#fb7185]" aria-hidden="true" />
+                      <input
+                        ref={searchInputRef}
+                        data-tv-initial="true"
+                        data-search-input="true"
+                        type="search"
+                        value={tvQuery}
+                        onChange={(e) => setTvQuery(e.target.value)}
+                        placeholder={tvVoiceListening ? 'Listening… speak now' : 'Search movies, series, or anime…'}
+                        aria-label="Search titles in TV Mode"
+                        className="flex-1 min-w-0 bg-transparent text-lg xl:text-xl text-white placeholder:text-[#7e787c]"
+                      />
+                      <button
+                        type="button"
+                        onClick={toggleTvVoice}
+                        aria-pressed={tvVoiceListening}
+                        aria-label={tvVoiceListening ? 'Stop voice search' : 'Search by voice'}
+                        title={tvVoiceListening ? 'Stop listening' : 'Voice search'}
+                        className={`grid h-10 w-10 shrink-0 place-items-center rounded-lg transition-colors cursor-pointer ${
+                          tvVoiceListening
+                            ? 'bg-[#e11d48] text-white'
+                            : 'text-[#a8a2a5] hover:bg-white/[0.08] hover:text-[#fb7185]'
+                        }`}
+                      >
+                        <Mic className="h-5 w-5" />
+                      </button>
+                      {tvQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopTvVoice();
+                            setTvQuery('');
+                            searchInputRef.current?.focus();
+                          }}
+                          aria-label="Clear TV search"
+                          className="grid h-10 w-10 place-items-center rounded-lg text-[#a8a2a5] hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                        >
+                          <X className="h-5 w-5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 rounded-xl border border-white/[0.1] bg-[#101016] p-1">
+                      {(['All', 'Film', 'Series', 'Anime'] as const).map((kind) => (
+                        <button
+                          key={kind}
+                          type="button"
+                          onClick={() => setTvSearchType(kind)}
+                          className={`min-h-[44px] rounded-lg px-4 text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                            tvSearchType === kind
+                              ? 'bg-[#e11d48] text-white'
+                              : 'text-[#a8a2a6] hover:text-white'
+                          }`}
+                        >
+                          {kind === 'Film' ? 'Movies' : kind}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  {renderPosterGrid(animePool.slice(0, 6), 'Anime catalog is loading…')}
+
+                  {!tvQuery.trim() ? (
+                    <div className="space-y-3">
+                      <p className="text-sm font-semibold text-[#9e989a]">Quick searches</p>
+                      <div className="flex flex-wrap gap-2.5">
+                        {TV_SEARCH_QUICK_TERMS.map((term) => (
+                          <button
+                            key={term}
+                            type="button"
+                            onClick={() => setTvQuery(term)}
+                            className="min-h-[46px] rounded-xl border border-white/[0.12] bg-[#13131b] px-5 text-base font-medium text-[#ece7e8] hover:border-[#fb7185] hover:bg-[#e11d48]/15 hover:text-white transition-colors cursor-pointer"
+                          >
+                            {term}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : tvSearchLoading ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+                      {Array.from({ length: 6 }, (_, i) => (
+                        <div key={i} className="aspect-[2/3] rounded-xl skeleton-shimmer" />
+                      ))}
+                    </div>
+                  ) : (
+                    renderPosterGrid(tvSearchResults, `No matches found for “${tvQuery.trim()}”.`, 'tv-search')
+                  )}
                 </section>
               )}
             </>
-          )}
-
-          {activeTab === 'movies' && (
-            <section aria-label="Movies catalog" className="space-y-4">
-              <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Movies</h1>
-              {renderPosterGrid(moviePool, 'Movies are still loading…')}
-            </section>
-          )}
-
-          {activeTab === 'series' && (
-            <section aria-label="Series catalog" className="space-y-4">
-              <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Series</h1>
-              {renderPosterGrid(seriesPool, 'Series are still loading…')}
-            </section>
-          )}
-
-          {activeTab === 'anime' && (
-            <section aria-label="Anime catalog" className="space-y-4">
-              <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Popular &amp; Airing Anime</h1>
-              {renderPosterGrid(animePool, 'Anime titles are still loading…')}
-            </section>
-          )}
-
-          {activeTab === 'library' && (
-            <section aria-label="Your library" className="space-y-6">
-              <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">My TV Library</h1>
-              {renderPosterGrid(
-                libraryPool,
-                'No saved Favorites or Watch Later titles yet. Open any title to add it to your library.'
-              )}
-            </section>
-          )}
-
-          {activeTab === 'search' && (
-            <section aria-label="TV Search" className="space-y-6">
-              <div className="flex flex-col md:flex-row md:items-center gap-3">
-                <div
-                  className={`search-shell flex h-14 flex-1 items-center gap-3 rounded-2xl border px-4 transition-colors ${
-                    tvVoiceListening
-                      ? 'border-[#e11d48] bg-[#16121b] shadow-[0_0_24px_rgba(225,29,72,0.28)]'
-                      : 'border-white/[0.15] bg-[#12121a]'
-                  }`}
-                >
-                  <Search className="h-5 w-5 shrink-0 text-[#fb7185]" aria-hidden="true" />
-                  <input
-                    ref={searchInputRef}
-                    data-search-input="true"
-                    type="search"
-                    value={tvQuery}
-                    onChange={(e) => setTvQuery(e.target.value)}
-                    placeholder={tvVoiceListening ? 'Listening… speak now' : 'Search movies, series, or anime…'}
-                    aria-label="Search titles in TV Mode"
-                    className="flex-1 min-w-0 bg-transparent text-lg xl:text-xl text-white placeholder:text-[#7e787c]"
-                  />
-                  <button
-                    type="button"
-                    onClick={toggleTvVoice}
-                    aria-pressed={tvVoiceListening}
-                    aria-label={tvVoiceListening ? 'Stop voice search' : 'Search by voice'}
-                    title={tvVoiceListening ? 'Stop listening' : 'Voice search'}
-                    className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl transition-colors cursor-pointer ${
-                      tvVoiceListening
-                        ? 'bg-[#e11d48] text-white animate-pulse shadow-[0_0_14px_rgba(225,29,72,0.75)]'
-                        : 'text-[#a8a2a5] hover:bg-white/[0.08] hover:text-[#fb7185]'
-                    }`}
-                  >
-                    <Mic className="h-5 w-5" />
-                  </button>
-                  {tvQuery && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        stopTvVoice();
-                        setTvQuery('');
-                        searchInputRef.current?.focus();
-                      }}
-                      aria-label="Clear TV search"
-                      className="grid h-10 w-10 place-items-center rounded-full text-[#a8a2a5] hover:bg-white/[0.08] hover:text-white cursor-pointer"
-                    >
-                      <X className="h-5 w-5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5 rounded-2xl border border-white/[0.1] bg-[#101016] p-1">
-                  {(['All', 'Film', 'Series', 'Anime'] as const).map((kind) => (
-                    <button
-                      key={kind}
-                      type="button"
-                      onClick={() => setTvSearchType(kind)}
-                      className={`min-h-[44px] rounded-xl px-4 text-sm font-semibold transition-colors cursor-pointer ${
-                        tvSearchType === kind
-                          ? 'bg-[#e11d48] text-white'
-                          : 'text-[#a8a2a6] hover:text-white'
-                      }`}
-                    >
-                      {kind === 'Film' ? 'Movies' : kind}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {!tvQuery.trim() ? (
-                <div className="space-y-3">
-                  <p className="text-sm font-semibold uppercase tracking-[0.08em] text-[#9e989a]">
-                    Quick searches
-                  </p>
-                  <div className="flex flex-wrap gap-2.5">
-                    {TV_SEARCH_QUICK_TERMS.map((term) => (
-                      <button
-                        key={term}
-                        type="button"
-                        onClick={() => setTvQuery(term)}
-                        className="min-h-[46px] rounded-xl border border-white/[0.12] bg-[#13131b] px-5 text-base font-medium text-[#ece7e8] hover:border-[#fb7185] hover:bg-[#e11d48]/15 hover:text-white transition-colors cursor-pointer"
-                      >
-                        {term}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : tvSearchLoading ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
-                  {Array.from({ length: 6 }, (_, i) => (
-                    <div key={i} className="aspect-[2/3] rounded-xl skeleton-shimmer" />
-                  ))}
-                </div>
-              ) : (
-                renderPosterGrid(tvSearchResults, `No matches found for “${tvQuery.trim()}”.`)
-              )}
-            </section>
           )}
         </main>
 
@@ -751,10 +1656,10 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
               <strong className="font-semibold text-white">Arrow keys / D-Pad</strong> Navigate
             </span>
             <span>
-              <strong className="font-semibold text-white">Enter</strong> Select / Play
+              <strong className="font-semibold text-white">Enter / OK</strong> Open / Play
             </span>
             <span>
-              <strong className="font-semibold text-white">Back / Esc</strong> Exit TV Mode
+              <strong className="font-semibold text-white">Back / Esc</strong> Step back
             </span>
           </div>
           <span className="text-[#8e888a]">10-foot cinema launcher</span>

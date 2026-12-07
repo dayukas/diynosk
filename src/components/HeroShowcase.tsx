@@ -382,7 +382,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                   disabled={!item}
                   onClick={() => item && onWatchTrailer(item)}
                   aria-label={item ? `Watch trailer for ${item.title}` : 'Trailer'}
-                  className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border border-white/20 bg-white/[0.1] hover:bg-white/[0.17] hover:border-white/35 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 sm:px-5 xl:px-6 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-semibold text-white backdrop-blur-md transition-colors duration-150 cursor-pointer whitespace-nowrap"
+                  className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border border-white/20 bg-white/[0.1] hover:bg-white/[0.17] hover:border-white/35 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 sm:px-5 xl:px-6 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-semibold text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
                 >
                   <Clapperboard className="h-4 w-4 text-[#fb7185] shrink-0" />
                   <span>Trailer</span>
@@ -392,7 +392,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                   type="button"
                   disabled={!item}
                   onClick={() => item && onDetails(item)}
-                  className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border border-white/10 bg-[#0b0b0f]/65 hover:bg-white/[0.1] hover:border-white/25 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 sm:px-4 xl:px-5 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-medium text-[#e4dfe0] hover:text-white backdrop-blur-md transition-colors duration-150 cursor-pointer whitespace-nowrap"
+                  className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border border-white/10 bg-[#0b0b0f]/80 hover:bg-white/[0.12] hover:border-white/25 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 sm:px-4 xl:px-5 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-medium text-[#e4dfe0] hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
                 >
                   <Info className="h-4 w-4 text-[#b5afb2] shrink-0" />
                   <span>Details</span>
@@ -403,10 +403,10 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                   disabled={!item}
                   aria-pressed={isSaved}
                   onClick={() => item && onToggleSave(item)}
-                  className={`inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border px-2.5 sm:px-4 xl:px-5 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-medium backdrop-blur-md transition-colors duration-150 cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                  className={`inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border px-2.5 sm:px-4 xl:px-5 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
                     isSaved
-                      ? 'border-[#e11d48]/60 bg-[#e11d48]/20 text-[#fecdd3]'
-                      : 'border-white/10 bg-[#0b0b0f]/65 text-[#d4ced0] hover:bg-white/[0.1] hover:border-white/25 hover:text-white'
+                      ? 'border-[#e11d48]/60 bg-[#e11d48]/22 text-[#fecdd3]'
+                      : 'border-white/10 bg-[#0b0b0f]/80 text-[#d4ced0] hover:bg-white/[0.12] hover:border-white/25 hover:text-white'
                   }`}
                 >
                   <Bookmark className={`h-4 w-4 shrink-0 ${isSaved ? 'fill-current text-[#fb7185]' : ''}`} />
@@ -445,7 +445,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
             onMouseLeave={() => setHovered(false)}
             onFocus={() => setHovered(true)}
             onBlur={() => setHovered(false)}
-            className={`flex w-full sm:w-auto sm:inline-flex items-center justify-between sm:justify-start gap-0.5 sm:gap-1.5 rounded-xl border border-white/[0.08] bg-[#0b0b10]/75 px-1 sm:px-1.5 py-0.5 sm:py-1 backdrop-blur-md ${
+            className={`flex w-full sm:w-auto sm:inline-flex items-center justify-between sm:justify-start gap-0.5 sm:gap-1.5 rounded-xl border border-white/[0.08] bg-[#0b0b10]/90 px-1 sm:px-1.5 py-0.5 sm:py-1 ${
               isPaused ? 'hero-progress-paused' : ''
             }`}
           >

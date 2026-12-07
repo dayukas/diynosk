@@ -16,6 +16,27 @@ export type SortMode = 'trending' | 'rating' | 'newest' | 'az' | 'relevance';
 export type ExplicitMode = 'All' | 'Explicit' | 'Ecchi' | 'Hentai' | 'Adult';
 export type AnimeAudioTrack = 'sub' | 'dub';
 
+export type OriginStudioHubId =
+  | 'kdrama'
+  | 'ghibli'
+  | 'mappa'
+  | 'hbo'
+  | 'a24'
+  | 'turkish'
+  | 'arabic'
+  | 'netflix';
+
+export type PersonalReaction = 'love' | 'like' | 'dislike';
+export type PersonalRatingsMap = Record<string, PersonalReaction>;
+
+export interface CustomUserList {
+  id: string;
+  name: string;
+  items: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface MediaItem {
   id: string | number;
   apiId?: string;
@@ -33,6 +54,7 @@ export interface MediaItem {
   poster: string;
   backdrop: string;
   genres: string[];
+  originLanguage?: string;
   episodes?: number;
   trendRank?: number;
   searchOrder?: number;
@@ -107,10 +129,17 @@ export interface PersonFilmography {
   credits: MediaItem[];
 }
 
+export interface FranchisePart {
+  item: MediaItem;
+  relationLabel?: string;
+}
+
 export interface DetailExtras {
   trailerKey: string;
   cast: DetailCastMember[];
   recommendations: MediaItem[];
+  franchiseTitle?: string;
+  franchiseParts?: FranchisePart[];
 }
 
 export interface CurrentPlayerTitle {

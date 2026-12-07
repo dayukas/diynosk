@@ -40,6 +40,14 @@
           "type": "object",
           "description": "Map of up to 500 cached catalog metadata records for saved titles."
         },
+        "ratings": {
+          "type": "object",
+          "description": "Optional map of up to 500 personal reactions (love, like, dislike) keyed by title."
+        },
+        "customLists": {
+          "type": "array",
+          "description": "Optional bounded list of up to 30 custom user-named collections."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

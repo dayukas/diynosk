@@ -352,7 +352,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div
           role="region"
           aria-label="Recent searches and quick picks"
-          className={`absolute ${posClass} z-50 rounded-2xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.88)] p-3 space-y-3.5`}
+          className={`absolute ${posClass} z-50 rounded-2xl border border-white/[0.12] bg-[#101016]/98 shadow-[0_24px_60px_rgba(0,0,0,0.88)] p-3 space-y-3.5`}
         >
           {recentSearches.length > 0 && (
             <div>
@@ -445,7 +445,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div
         role="region"
         aria-label="Instant search results"
-        className={`absolute ${posClass} z-50 rounded-2xl border border-white/[0.12] bg-[#101016]/98 backdrop-blur-2xl shadow-[0_24px_60px_rgba(0,0,0,0.88)]`}
+        className={`absolute ${posClass} z-50 rounded-2xl border border-white/[0.12] bg-[#101016]/98 shadow-[0_24px_60px_rgba(0,0,0,0.88)]`}
       >
         {searchLoading ? (
           <div className="p-2.5 space-y-2" aria-busy="true">
@@ -556,10 +556,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header className="sticky top-0 z-40 w-full px-2.5 sm:px-5 lg:px-8 pt-2 pb-1.5 bg-gradient-to-b from-[#070709]/95 via-[#070709]/75 to-transparent pointer-events-none">
       <div
-        className={`pointer-events-auto relative mx-auto flex h-[50px] sm:h-[54px] xl:h-[58px] max-w-[1680px] items-center justify-between gap-2 sm:gap-3 lg:gap-4 px-2 sm:px-3.5 lg:px-4.5 rounded-2xl border transition-all duration-200 ${
+        className={`pointer-events-auto relative mx-auto flex h-[50px] sm:h-[54px] xl:h-[58px] max-w-[1680px] items-center justify-between gap-2 sm:gap-3 lg:gap-4 px-2 sm:px-3.5 lg:px-4.5 rounded-2xl border transition-colors duration-150 ${
           scrolled
-            ? 'border-white/[0.13] bg-[#0b0b11]/94 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl'
-            : 'border-white/[0.08] bg-[#0a0a0f]/86 shadow-[0_8px_28px_rgba(0,0,0,0.45)] backdrop-blur-xl'
+            ? 'border-white/[0.13] bg-[#0b0b11]/96 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-md'
+            : 'border-white/[0.08] bg-[#0a0a0f]/92 shadow-[0_8px_28px_rgba(0,0,0,0.45)] backdrop-blur-sm'
         }`}
       >
         {/* Zone 1: Clean Cinema Brand Wordmark + Mobile Menu Trigger */}
@@ -637,7 +637,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onMouseLeave={() => setHoveredNavIdx(null)}
           className={`${
             menuOpen
-              ? 'flex flex-col absolute inset-x-0 top-[calc(100%+8px)] p-2.5 gap-1 rounded-2xl bg-[#101016]/98 backdrop-blur-2xl border border-white/[0.12] shadow-2xl z-50'
+              ? 'flex flex-col absolute inset-x-0 top-[calc(100%+8px)] p-2.5 gap-1 rounded-2xl bg-[#101016]/98 border border-white/[0.12] shadow-2xl z-50'
               : 'hidden'
           } md:relative md:inset-auto md:flex md:flex-row md:items-center md:gap-0.5 lg:gap-1 md:rounded-full md:border md:border-white/[0.07] md:bg-white/[0.025] md:p-1 md:shadow-none md:shrink-0`}
         >
@@ -789,7 +789,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <div
                     role="listbox"
                     aria-label="Search category"
-                    className="absolute left-0 top-[calc(100%+10px)] z-50 w-52 rounded-2xl border border-white/[0.12] bg-[#121218]/98 backdrop-blur-2xl p-1.5 shadow-2xl"
+                    className="absolute left-0 top-[calc(100%+10px)] z-50 w-52 rounded-2xl border border-white/[0.12] bg-[#121218]/98 p-1.5 shadow-2xl"
                   >
                     {(['All', 'Film', 'Series', 'Anime'] as const).map((type) => (
                       <button
@@ -980,7 +980,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {mobileSearchOpen && (
         <div
           ref={mobileSearchContainerRef}
-          className="pointer-events-auto sm:hidden relative mx-auto mt-1.5 max-w-[1680px] rounded-2xl border border-white/[0.12] bg-[#0b0b11]/96 backdrop-blur-2xl px-2.5 py-2 shadow-[0_14px_36px_rgba(0,0,0,0.75)]"
+          className="pointer-events-auto sm:hidden relative mx-auto mt-1.5 max-w-[1680px] rounded-2xl border border-white/[0.12] bg-[#0b0b11]/98 px-2.5 py-2 shadow-[0_14px_36px_rgba(0,0,0,0.75)]"
         >
           <div
             role="search"

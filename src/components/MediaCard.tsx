@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Bookmark, Check, Heart, Play, Star, X } from 'lucide-react';
-import type { ContinueProgressEntry, MediaItem } from '../types/media';
+import React, { useEffect, useRef, useState } from 'react';
+import { Bookmark, Check, Heart, Play, Star, ThumbsDown, ThumbsUp, X } from 'lucide-react';
+import type { ContinueProgressEntry, MediaItem, PersonalReaction } from '../types/media';
 import { trustedArtworkUrl } from '../services/catalogApi';
 import { formatPlaybackTime } from '../services/storage';
 
@@ -8,6 +8,7 @@ interface MediaCardProps {
   item: MediaItem;
   isFavorite: boolean;
   isLater: boolean;
+  personalRating?: PersonalReaction;
   priority?: 'high' | 'auto' | 'lazy';
   rank?: number;
   subtitleOverride?: string;
@@ -17,14 +18,16 @@ interface MediaCardProps {
   onToggleSelect?: (item: MediaItem) => void;
   onRemove?: (item: MediaItem) => void;
   onOpenDetails: (item: MediaItem) => void;
+  onQuickPlay?: (item: MediaItem) => void;
   onToggleFavorite: (item: MediaItem) => void;
   onToggleLater: (item: MediaItem) => void;
 }
 
-export const MediaCard: React.FC<MediaCardProps> = ({
+export const MediaCard: React.FC<MediaCardProps> = React.memo(({
   item,
   isFavorite,
   isLater,
+  personalRating,
   priority = 'lazy',
   rank,
   subtitleOverride,
@@ -34,13 +37,51 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   onToggleSelect,
   onRemove,
   onOpenDetails,
+  onQuickPlay,
   onToggleFavorite,
   onToggleLater,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const [heartBurst, setHeartBurst] = useState(false);
+  const [hoverPreviewOpen, setHoverPreviewOpen] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
   const posterUrl = trustedArtworkUrl(item.poster);
   const showImage = Boolean(posterUrl) && !imgFailed;
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+    };
+  }, []);
+
+  const clearHoverTimer = () => {
+    if (hoverTimerRef.current) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+
+  const handleMouseEnter = () => {
+    if (selectable) return;
+    if (typeof window === 'undefined' || !window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+      return;
+    }
+    clearHoverTimer();
+    hoverTimerRef.current = window.setTimeout(() => {
+      setHoverPreviewOpen(true);
+    }, 380);
+  };
+
+  const handleMouseLeave = () => {
+    clearHoverTimer();
+    setHoverPreviewOpen(false);
+  };
+
+  const cleanSynopsis = item.overview
+    ? item.overview.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    : '';
 
   const initials =
     item.title
@@ -55,7 +96,14 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   const metaParts = [item.kind === 'Film' ? 'Movie' : item.kind, item.year, item.genres?.[0]].filter(Boolean);
   const subLine = subtitleOverride || metaParts.join(' · ') || item.source;
 
+  const isPlayable =
+    item.kind === 'Anime'
+      ? /^\d+$/.test(String(item.anilistId || (item.source === 'AniList' ? item.id : '') || ''))
+      : item.source === 'TMDB' && /^\d+$/.test(String(item.apiId || item.id || ''));
+
   const handleCardClick = () => {
+    clearHoverTimer();
+    setHoverPreviewOpen(false);
     if (selectable && onToggleSelect) {
       onToggleSelect(item);
       return;
@@ -74,8 +122,15 @@ export const MediaCard: React.FC<MediaCardProps> = ({
       className={`group relative min-w-0 cursor-pointer select-none rounded-lg ${
         rank ? 'flex items-end' : ''
       }`}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       onClick={handleCardClick}
       onKeyDown={(e) => {
+        if (e.key === 'Escape' && hoverPreviewOpen) {
+          clearHoverTimer();
+          setHoverPreviewOpen(false);
+          return;
+        }
         if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -94,7 +149,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
         >
           <svg
             viewBox={isTwoDigitRank ? '0 0 134 130' : '0 0 84 130'}
-            className="block h-[112px] sm:h-[140px] xl:h-[156px] 2xl:h-[172px] w-full overflow-visible drop-shadow-[0_10px_22px_rgba(0,0,0,0.85)]"
+            className="block h-[112px] sm:h-[140px] xl:h-[156px] 2xl:h-[172px] w-full overflow-visible"
           >
             <defs>
               <linearGradient id={`rankFill-${rank}`} x1="0" y1="0" x2="0" y2="1">
@@ -167,7 +222,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
             decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04] group-focus-visible:scale-[1.04]"
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] group-focus-visible:scale-[1.03]"
           />
         ) : (
           <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1d171a] via-[#121216] to-[#0a0a0d]">
@@ -224,10 +279,10 @@ export const MediaCard: React.FC<MediaCardProps> = ({
               className="group/btn relative grid h-11 w-11 place-items-center rounded-full cursor-pointer"
             >
               <span
-                className={`relative grid h-8 w-8 place-items-center rounded-full border backdrop-blur-md transition-all duration-150 group-hover/btn:scale-110 group-active/btn:scale-90 ${
+                className={`relative grid h-8 w-8 place-items-center rounded-full border transition-colors duration-150 group-hover/btn:scale-110 group-active/btn:scale-90 ${
                   isFavorite
-                    ? 'border-[#e11d48] bg-[#e11d48]/90 text-white shadow-[0_0_14px_rgba(225,29,72,0.5)]'
-                    : 'border-white/20 bg-[#09090c]/80 text-[#e4dfe0] group-hover/btn:border-[#e11d48] group-hover/btn:text-white'
+                    ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                    : 'border-white/20 bg-[#09090c]/92 text-[#e4dfe0] group-hover/btn:border-[#e11d48] group-hover/btn:text-white'
                 }`}
               >
                 {heartBurst && (
@@ -253,10 +308,10 @@ export const MediaCard: React.FC<MediaCardProps> = ({
               className="group/btn grid h-11 w-11 place-items-center rounded-full cursor-pointer"
             >
               <span
-                className={`grid h-8 w-8 place-items-center rounded-full border backdrop-blur-md transition-colors ${
+                className={`grid h-8 w-8 place-items-center rounded-full border transition-colors ${
                   isLater
-                    ? 'border-[#e11d48] bg-[#e11d48]/90 text-white'
-                    : 'border-white/20 bg-[#09090c]/80 text-[#e4dfe0] group-hover/btn:border-[#e11d48] group-hover/btn:text-white'
+                    ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                    : 'border-white/20 bg-[#09090c]/92 text-[#e4dfe0] group-hover/btn:border-[#e11d48] group-hover/btn:text-white'
                 }`}
               >
                 <Bookmark className={`h-3.5 w-3.5 ${isLater ? 'fill-current' : ''}`} />
@@ -275,7 +330,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
                 }}
                 className="group/btn grid h-11 w-11 place-items-center rounded-full cursor-pointer"
               >
-                <span className="grid h-8 w-8 place-items-center rounded-full border border-white/20 bg-[#09090c]/80 text-[#e4dfe0] backdrop-blur-md group-hover/btn:border-[#e11d48] group-hover/btn:bg-[#e11d48]/90 group-hover/btn:text-white transition-colors">
+                <span className="grid h-8 w-8 place-items-center rounded-full border border-white/20 bg-[#09090c]/92 text-[#e4dfe0] group-hover/btn:border-[#e11d48] group-hover/btn:bg-[#e11d48] group-hover/btn:text-white transition-colors">
                   <X className="h-3.5 w-3.5" />
                 </span>
               </button>
@@ -283,16 +338,33 @@ export const MediaCard: React.FC<MediaCardProps> = ({
           </div>
         )}
 
-        {/* Clean Unboxed Rating in Top-Left */}
-        {item.rating && (
-          <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 inline-flex items-center gap-1 text-[11px] xl:text-xs 2xl:text-[13px] font-semibold text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] tabular-nums">
-            <Star className="h-3 w-3 xl:h-3.5 xl:w-3.5 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
-            <span>{item.rating}</span>
+        {/* Clean Unboxed Rating + Personal Reaction in Top-Left */}
+        {(item.rating || personalRating) && (
+          <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 inline-flex items-center gap-1.5 text-[11px] xl:text-xs 2xl:text-[13px] font-semibold text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] tabular-nums">
+            {item.rating && (
+              <span className="inline-flex items-center gap-1">
+                <Star className="h-3 w-3 xl:h-3.5 xl:w-3.5 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />
+                <span>{item.rating}</span>
+              </span>
+            )}
+            {personalRating === 'love' && (
+              <Heart className="h-3 w-3 fill-[#fb7185] text-[#fb7185]" aria-label="You loved this" />
+            )}
+            {personalRating === 'like' && (
+              <ThumbsUp className="h-3 w-3 text-[#86efac]" aria-label="You liked this" />
+            )}
+            {personalRating === 'dislike' && (
+              <ThumbsDown className="h-3 w-3 text-[#fca5a5]" aria-label="Not for you" />
+            )}
           </div>
         )}
 
-        {/* Title & Unboxed Sub-line */}
-        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10">
+        {/* Title & Unboxed Sub-line (hidden when hover mini-preview opens) */}
+        <div
+          className={`pointer-events-none absolute inset-x-3 bottom-3 z-10 transition-opacity duration-150 ${
+            hoverPreviewOpen ? 'opacity-0' : 'opacity-100'
+          }`}
+        >
           <h3 className="font-display text-[14.5px] xl:text-[15.5px] 2xl:text-[17px] font-bold leading-snug tracking-tight text-white line-clamp-2 drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)]">
             {item.title}
           </h3>
@@ -304,10 +376,65 @@ export const MediaCard: React.FC<MediaCardProps> = ({
             {subLine}
           </p>
         </div>
+
+        {/* Desktop Dwell Hover Mini-Preview + Instant Play */}
+        {hoverPreviewOpen && !selectable && (
+          <div className="absolute inset-x-0 bottom-0 z-10 flex flex-col justify-end bg-gradient-to-t from-[#07070b] via-[#0b0b11]/95 to-transparent p-3 pt-10">
+            <h3 className="font-display text-[14.5px] xl:text-[15.5px] font-bold leading-snug tracking-tight text-white line-clamp-1">
+              {item.title}
+            </h3>
+            <p className="mt-0.5 truncate text-[11px] font-medium text-[#fb7185] tabular-nums">
+              {[
+                item.kind === 'Film' ? 'Movie' : item.kind,
+                item.year,
+                item.episodes ? `${item.episodes} eps` : item.genres?.slice(0, 2).join(' · '),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+            {cleanSynopsis && (
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[#d4ced0] line-clamp-2">
+                {cleanSynopsis}
+              </p>
+            )}
+            <div className="mt-2.5 flex items-center gap-1.5">
+              {onQuickPlay && isPlayable && (
+                <button
+                  type="button"
+                  data-card-action="true"
+                  aria-label={`Play ${item.title}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    clearHoverTimer();
+                    setHoverPreviewOpen(false);
+                    onQuickPlay(item);
+                  }}
+                  className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-2.5 text-xs font-bold text-white transition-colors cursor-pointer"
+                >
+                  <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                  <span>Play</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-card-action="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  clearHoverTimer();
+                  setHoverPreviewOpen(false);
+                  onOpenDetails(item);
+                }}
+                className="inline-flex min-h-[34px] flex-1 items-center justify-center rounded-lg border border-white/20 bg-[#161620] hover:border-white/40 px-2.5 text-xs font-semibold text-white transition-colors cursor-pointer"
+              >
+                Details
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </article>
   );
-};
+});
 
 interface ContinueCardProps {
   entry: ContinueProgressEntry;
@@ -317,7 +444,7 @@ interface ContinueCardProps {
   onRemove: (title: string) => void;
 }
 
-export const ContinueCard: React.FC<ContinueCardProps> = ({
+export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
   entry,
   newEpisodeCue,
   onOpenDetails,
@@ -442,4 +569,4 @@ export const ContinueCard: React.FC<ContinueCardProps> = ({
       </div>
     </article>
   );
-};
+});

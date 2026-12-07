@@ -32,6 +32,28 @@ service cloud.firestore {
         (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 300));
     }
 
+    function isValidCustomListArray(arr) {
+      return arr is list &&
+        arr.size() <= 30 &&
+        (
+          arr.size() == 0 ||
+          (
+            arr[0] is map &&
+            arr[0].keys().hasAll(['id', 'name', 'items', 'createdAt', 'updatedAt']) &&
+            arr[0].keys().hasOnly(['id', 'name', 'items', 'createdAt', 'updatedAt']) &&
+            arr[0].id is string &&
+            arr[0].id.size() > 0 &&
+            arr[0].id.size() <= 64 &&
+            arr[0].name is string &&
+            arr[0].name.size() > 0 &&
+            arr[0].name.size() <= 80 &&
+            isValidStringList(arr[0].items, 250) &&
+            arr[0].createdAt is number &&
+            arr[0].updatedAt is number
+          )
+        );
+    }
+
     function isValidUserLibrary(data) {
       return data.keys().hasAll([
           'ownerId',
@@ -54,6 +76,8 @@ service cloud.firestore {
           'continueProgress',
           'watchedEpisodes',
           'titleCache',
+          'ratings',
+          'customLists',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -71,6 +95,8 @@ service cloud.firestore {
         data.watchedEpisodes.size() <= 300 &&
         data.titleCache is map &&
         data.titleCache.size() <= 500 &&
+        (!('ratings' in data) || (data.ratings is map && data.ratings.size() <= 500)) &&
+        (!('customLists' in data) || isValidCustomListArray(data.customLists)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -101,6 +127,8 @@ service cloud.firestore {
           'continueProgress',
           'watchedEpisodes',
           'titleCache',
+          'ratings',
+          'customLists',
           'updatedAt'
         ]);
       allow delete: if isSignedIn() && isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;

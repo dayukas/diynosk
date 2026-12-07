@@ -9,34 +9,51 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex="0"]:not([aria-disabled="true"])',
 ].join(', ');
 
-function isElementVisible(el: HTMLElement): boolean {
-  if (el.getAttribute('aria-hidden') === 'true') return false;
+interface FocusCandidate {
+  el: HTMLElement;
+  rect: DOMRect;
+}
+
+function getVisibleRect(el: HTMLElement): DOMRect | null {
+  if (el.getAttribute('aria-hidden') === 'true') return null;
+  // Cheap geometry check first: display:none or unmounted elements have 0x0 rect without calling getComputedStyle
+  const rect = el.getBoundingClientRect();
+  if (rect.width < 4 || rect.height < 4) return null;
+  if (el.closest('[aria-hidden="true"]')) return null;
+  // Skip elements explicitly hidden via visibility
   const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
-    return false;
+  if (style.visibility === 'hidden' || style.pointerEvents === 'none') {
+    return null;
   }
+  return rect;
+}
+
+function isElementVisibleQuick(el: HTMLElement): boolean {
+  if (el.getAttribute('aria-hidden') === 'true') return false;
   const rect = el.getBoundingClientRect();
   return rect.width >= 4 && rect.height >= 4;
 }
 
 function getActiveScopeRoot(): HTMLElement {
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(isElementVisible);
+  const modals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(isElementVisibleQuick);
   if (modals.length > 0) {
     return modals[modals.length - 1];
   }
-  const listboxes = Array.from(document.querySelectorAll<HTMLElement>('[role="listbox"]')).filter(isElementVisible);
+  const listboxes = Array.from(document.querySelectorAll<HTMLElement>('[role="listbox"]')).filter(isElementVisibleQuick);
   if (listboxes.length > 0) {
     return listboxes[listboxes.length - 1];
   }
   return document.body;
 }
 
-function getFocusableCandidates(scopeRoot: HTMLElement, activeEl: HTMLElement | null): HTMLElement[] {
+function getFocusableCandidates(scopeRoot: HTMLElement, activeEl: HTMLElement | null): FocusCandidate[] {
   const activeCard = activeEl?.closest<HTMLElement>('[data-spatial-card="true"]') ?? null;
+  const nodes = scopeRoot.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+  const candidates: FocusCandidate[] = [];
 
-  return Array.from(scopeRoot.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
-    if (el === activeEl) return false;
-    if (!isElementVisible(el)) return false;
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    if (el === activeEl) continue;
 
     // Skip nested quick-action buttons inside a focused poster card so D-pad glides cleanly between cards
     if (
@@ -45,37 +62,43 @@ function getFocusableCandidates(scopeRoot: HTMLElement, activeEl: HTMLElement | 
       el.hasAttribute('data-card-action') &&
       activeCard.contains(el)
     ) {
-      return false;
+      continue;
     }
 
     // If navigating across cards from outside, land on the card itself rather than its corner button
     if (el.hasAttribute('data-card-action')) {
       const parentCard = el.closest<HTMLElement>('[data-spatial-card="true"]');
       if (parentCard && parentCard !== activeCard) {
-        return false;
+        continue;
       }
     }
 
-    return true;
-  });
+    const rect = getVisibleRect(el);
+    if (!rect) continue;
+
+    candidates.push({ el, rect });
+  }
+
+  return candidates;
 }
 
 type Direction = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
 
 function findBestCandidate(
   current: HTMLElement,
-  candidates: HTMLElement[],
+  candidates: FocusCandidate[],
   dir: Direction
 ): HTMLElement | null {
   const r = current.getBoundingClientRect();
   const rx = r.left + r.width / 2;
   const ry = r.top + r.height / 2;
+  const isHorizontal = dir === 'ArrowLeft' || dir === 'ArrowRight';
 
   let bestAligned: { el: HTMLElement; score: number } | null = null;
   let bestFallback: { el: HTMLElement; score: number } | null = null;
 
-  for (const cand of candidates) {
-    const c = cand.getBoundingClientRect();
+  for (let i = 0; i < candidates.length; i++) {
+    const { el: cand, rect: c } = candidates[i];
     const cx = c.left + c.width / 2;
     const cy = c.top + c.height / 2;
 
@@ -111,6 +134,10 @@ function findBestCandidate(
 
     if (!valid) continue;
 
+    if (isHorizontal && !overlapsOrtho && Math.abs(dy) > Math.max(r.height, c.height) * 0.72) {
+      continue;
+    }
+
     const score = primaryDist + orthoDist * (overlapsOrtho ? 1.25 : 3.2);
     if (overlapsOrtho) {
       if (!bestAligned || score < bestAligned.score) {
@@ -124,12 +151,17 @@ function findBestCandidate(
   return bestAligned?.el || bestFallback?.el || null;
 }
 
-export function useSpatialNavigation(onBackNavigate?: () => boolean) {
+export function useSpatialNavigation(
+  onBackNavigate?: () => boolean,
+  onTvRemoteActivate?: () => void
+) {
   useEffect(() => {
     const root = document.documentElement;
     if (!root.getAttribute('data-input-mode')) {
       root.setAttribute('data-input-mode', 'pointer');
     }
+
+    let lastArrowTs = 0;
 
     const markPointer = () => {
       root.setAttribute('data-input-mode', 'pointer');
@@ -140,17 +172,30 @@ export function useSpatialNavigation(onBackNavigate?: () => boolean) {
       const target = e.target as HTMLElement | null;
       if (!target || typeof target.scrollIntoView !== 'function') return;
       if (target === document.body || target === document.documentElement) return;
+      const inHorizontalRail = Boolean(target.closest('[data-tv-rail="true"]'));
+      const rapidNav = performance.now() - lastArrowTs < 200;
       requestAnimationFrame(() => {
         target.scrollIntoView({
-          behavior: 'smooth',
+          behavior: rapidNav || inHorizontalRail ? 'auto' : 'smooth',
           block: 'nearest',
-          inline: 'nearest',
+          inline: inHorizontalRail ? 'center' : 'nearest',
         });
       });
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       const key = e.key;
+      if (
+        key === 'ChannelUp' ||
+        key === 'ChannelDown' ||
+        key === 'ColorF0Red' ||
+        key === 'Guide'
+      ) {
+        root.setAttribute('data-input-mode', 'keyboard');
+        onTvRemoteActivate?.();
+        return;
+      }
+
       const isNavKey =
         key === 'ArrowUp' ||
         key === 'ArrowDown' ||
@@ -195,6 +240,8 @@ export function useSpatialNavigation(onBackNavigate?: () => boolean) {
         return;
       }
 
+      lastArrowTs = performance.now();
+
       // Preserve native caret/number/dropdown behavior inside form controls
       if (activeEl instanceof HTMLTextAreaElement) return;
       if (activeEl instanceof HTMLSelectElement && (key === 'ArrowUp' || key === 'ArrowDown')) return;
@@ -217,10 +264,10 @@ export function useSpatialNavigation(onBackNavigate?: () => boolean) {
         const initial =
           scopeRoot.querySelector<HTMLElement>('[data-tv-initial="true"]') ||
           scopeRoot.querySelector<HTMLElement>('[aria-current="page"]') ||
-          getFocusableCandidates(scopeRoot, null)[0];
+          getFocusableCandidates(scopeRoot, null)[0]?.el;
         if (initial) {
           e.preventDefault();
-          initial.focus();
+          initial.focus({ preventScroll: true });
         }
         return;
       }
@@ -231,7 +278,7 @@ export function useSpatialNavigation(onBackNavigate?: () => boolean) {
       const nextEl = findBestCandidate(activeEl, candidates, key);
       if (nextEl) {
         e.preventDefault();
-        nextEl.focus();
+        nextEl.focus({ preventScroll: true });
       }
     };
 
@@ -248,5 +295,5 @@ export function useSpatialNavigation(onBackNavigate?: () => boolean) {
       document.removeEventListener('focusin', onFocusIn);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [onBackNavigate]);
+  }, [onBackNavigate, onTvRemoteActivate]);
 }

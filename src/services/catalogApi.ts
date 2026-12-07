@@ -2,8 +2,10 @@ import type {
   AiringScheduleEntry,
   DetailCastMember,
   DetailExtras,
+  FranchisePart,
   MediaItem,
   MediaKind,
+  OriginStudioHubId,
   PersonFilmography,
   TMDBEpisode,
   TMDBSeason,
@@ -176,6 +178,7 @@ export function normalizeTMDB(item: any): MediaItem | null {
     poster: item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : '',
     backdrop: item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : '',
     genres: (item.genre_ids || []).map((id: number) => TMDB_GENRES[id]).filter(Boolean),
+    originLanguage: typeof item.original_language === 'string' ? item.original_language.toLowerCase() : '',
   };
 }
 
@@ -210,6 +213,7 @@ export function normalizeAniList(item: any): MediaItem | null {
     poster: item.coverImage?.extraLarge || item.coverImage?.large || item.coverImage?.medium || '',
     backdrop: item.bannerImage || '',
     genres: item.genres || [],
+    originLanguage: 'ja',
     episodes: totalEp,
     nextEpisodeNumber: nextEp || undefined,
     nextAiringAt: item.nextAiringEpisode?.airingAt
@@ -234,6 +238,7 @@ function normalizeJikan(item: any): MediaItem | null {
     poster: item.images?.jpg?.large_image_url || item.images?.jpg?.image_url || '',
     backdrop: '',
     genres: (item.genres || []).map((g: any) => g.name).filter(Boolean),
+    originLanguage: 'ja',
     episodes: item.episodes || 0,
   };
 }
@@ -779,13 +784,13 @@ export async function fetchAnimeReleasedCount(anilistId: string, signal?: AbortS
   if (!/^\d+$/.test(anilistId)) throw new Error('AniList ID is unavailable');
   if (animeEpisodeCache.has(anilistId)) return animeEpisodeCache.get(anilistId)!;
   const query =
-    'query ($id:Int!) { Media(id:$id,type:ANIME) { id episodes status nextAiringEpisode { episode airingAt } airingSchedule(notYetAired:false,perPage:50) { nodes { episode airingAt } } } }';
+    'query ($id:Int!, $page:Int!) { Media(id:$id,type:ANIME) { id episodes status nextAiringEpisode { episode airingAt } airingSchedule(notYetAired:false,page:$page,perPage:50) { pageInfo { lastPage } nodes { episode airingAt } } } }';
   const data = await apiJSON(
     'https://graphql.anilist.co',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ query, variables: { id: Number(anilistId) } }),
+      body: JSON.stringify({ query, variables: { id: Number(anilistId), page: 1 } }),
     },
     signal
   );
@@ -794,11 +799,31 @@ export async function fetchAnimeReleasedCount(anilistId: string, signal?: AbortS
   if (!media) throw new Error('Anime was not found');
   const total = Math.max(0, Number(media.episodes) || 0);
   const now = Math.floor(Date.now() / 1000);
-  const schedule = (media.airingSchedule?.nodes || [])
+  let scheduleNodes: any[] = media.airingSchedule?.nodes || [];
+  const next = Number(media.nextAiringEpisode?.episode) || 0;
+  const lastPage = Math.max(1, Number(media.airingSchedule?.pageInfo?.lastPage) || 1);
+  if (!total && !next && lastPage > 1) {
+    try {
+      const tailData = await apiJSON(
+        'https://graphql.anilist.co',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query, variables: { id: Number(anilistId), page: lastPage } }),
+        },
+        signal
+      );
+      if (tailData.data?.Media?.airingSchedule?.nodes?.length) {
+        scheduleNodes = tailData.data.Media.airingSchedule.nodes;
+      }
+    } catch {
+      // ignore fallback pagination error
+    }
+  }
+  const schedule = scheduleNodes
     .filter((x: any) => Number(x.airingAt) <= now)
     .map((x: any) => Number(x.episode))
     .filter(Number.isFinite);
-  const next = Number(media.nextAiringEpisode?.episode) || 0;
   let released = 0;
   if (media.status === 'FINISHED') released = total;
   else if (next > 0) released = Math.max(0, Math.min(total || next - 1, next - 1));
@@ -816,7 +841,12 @@ export async function fetchTMDBSeasons(apiId: string, signal?: AbortSignal): Pro
   const data = await apiJSON(`https://api.themoviedb.org/3/tv/${encodeURIComponent(apiId)}?${params}`, {}, signal);
   const today = new Date().toISOString().slice(0, 10);
   const seasons = (data.seasons || [])
-    .filter((x: any) => Number(x.season_number) > 0 && x.air_date && x.air_date <= today)
+    .filter(
+      (x: any) =>
+        Number(x.season_number) > 0 &&
+        Number(x.episode_count || 0) > 0 &&
+        (!x.air_date || x.air_date <= today)
+    )
     .sort((a: any, b: any) => Number(a.season_number) - Number(b.season_number));
   tmdbSeasonCache.set(apiId, seasons);
   return seasons;
@@ -843,6 +873,24 @@ export async function fetchTMDBSeasonEpisodes(
   return episodes;
 }
 
+const ANILIST_RELATION_LABEL: Record<string, string> = {
+  PREQUEL: 'Prequel',
+  SEQUEL: 'Sequel',
+  PARENT: 'Main Story',
+  SIDE_STORY: 'Side Story',
+  SPIN_OFF: 'Spin-off',
+  ALTERNATIVE: 'Alternative',
+};
+
+const ANILIST_RELATION_PRIORITY: Record<string, number> = {
+  PARENT: 0,
+  PREQUEL: 1,
+  SEQUEL: 2,
+  SIDE_STORY: 3,
+  SPIN_OFF: 4,
+  ALTERNATIVE: 5,
+};
+
 export async function fetchDetailExtras(item: MediaItem, signal?: AbortSignal): Promise<DetailExtras> {
   const id = item.kind === 'Anime' ? String(item.anilistId || item.id || '') : String(item.apiId || item.id || '');
   const key = `${item.kind}:${item.source}:${id}`;
@@ -854,7 +902,7 @@ export async function fetchDetailExtras(item: MediaItem, signal?: AbortSignal): 
 
   if (item.kind === 'Anime') {
     const query =
-      'query ($id:Int!) { Media(id:$id,type:ANIME) { id trailer { id site } characters(sort:ROLE,perPage:12) { nodes { id name { full } image { medium } } } recommendations(sort:RATING_DESC,perPage:12) { nodes { mediaRecommendation { id idMal title { english romaji native userPreferred } format coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult } } } } }';
+      'query ($id:Int!) { Media(id:$id,type:ANIME) { id trailer { id site } characters(sort:ROLE,perPage:12) { nodes { id name { full } image { medium } } } relations { edges { relationType(version:2) node { id idMal type format bannerImage title { english romaji native userPreferred } coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult } } } recommendations(sort:RATING_DESC,perPage:12) { nodes { mediaRecommendation { id idMal title { english romaji native userPreferred } format coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult } } } } }';
     const result = await apiJSON(
       'https://graphql.anilist.co',
       {
@@ -880,12 +928,40 @@ export async function fetchDetailExtras(item: MediaItem, signal?: AbortSignal): 
         image: trustedArtworkUrl(p?.image?.medium || ''),
       }))
       .filter((p: DetailCastMember) => p.name);
+
+    const seenRel = new Set<string>();
+    const rawFranchise: Array<{ part: FranchisePart; order: number; yearNum: number }> = [];
+    for (const edge of media.relations?.edges || []) {
+      const relType = String(edge?.relationType || '');
+      const label = ANILIST_RELATION_LABEL[relType];
+      const node = edge?.node;
+      if (!label || !node || node.type !== 'ANIME') continue;
+      const normalized = normalizeAniList(node);
+      if (!normalized || isAdultAnimeItem(normalized)) continue;
+      const relKey = String(normalized.anilistId || normalized.id);
+      if (seenRel.has(relKey) || relKey === id) continue;
+      seenRel.add(relKey);
+      rawFranchise.push({
+        part: { item: normalized, relationLabel: label },
+        order: ANILIST_RELATION_PRIORITY[relType] ?? 9,
+        yearNum: Number(normalized.year || 9999),
+      });
+    }
+    rawFranchise.sort((a, b) => a.order - b.order || a.yearNum - b.yearNum);
+    const franchiseParts = rawFranchise.map((x) => x.part).slice(0, 12);
+
     const recommendations = (media.recommendations?.nodes || [])
       .map((n: any) => n?.mediaRecommendation)
       .filter(Boolean)
       .map(normalizeAniList)
       .filter((t: MediaItem | null): t is MediaItem => Boolean(t) && !isAdultAnimeItem(t) && t!.title !== item.title);
-    const extras = { trailerKey, cast, recommendations };
+    const extras: DetailExtras = {
+      trailerKey,
+      cast,
+      recommendations,
+      franchiseTitle: franchiseParts.length > 0 ? 'Part of the Saga' : undefined,
+      franchiseParts: franchiseParts.length > 0 ? franchiseParts : undefined,
+    };
     detailExtrasCache.set(key, extras);
     return extras;
   }
@@ -923,7 +999,42 @@ export async function fetchDetailExtras(item: MediaItem, signal?: AbortSignal): 
     .map((t: any) => normalizeTMDB({ ...t, media_type: item.kind === 'Film' ? 'movie' : 'tv' }))
     .filter((t: MediaItem | null): t is MediaItem => Boolean(t) && t!.title !== item.title);
 
-  const extras = { trailerKey: trailer ? String(trailer.key) : '', cast, recommendations };
+  let franchiseTitle: string | undefined;
+  let franchiseParts: FranchisePart[] | undefined;
+  const colId = result?.belongs_to_collection?.id;
+  if (item.kind === 'Film' && colId && TMDB_API_KEY) {
+    try {
+      const colParams = new URLSearchParams({ api_key: TMDB_API_KEY, language: 'en-US' });
+      const colData = await apiJSON(
+        `https://api.themoviedb.org/3/collection/${encodeURIComponent(String(colId))}?${colParams}`,
+        {},
+        signal
+      );
+      const rawParts = Array.isArray(colData?.parts) ? colData.parts : [];
+      const sortedParts: MediaItem[] = rawParts
+        .filter((p: any) => !p.adult && (p.poster_path || p.backdrop_path))
+        .sort((a: any, b: any) => String(a.release_date || '9999-12-31').localeCompare(String(b.release_date || '9999-12-31')))
+        .map((p: any) => normalizeTMDB({ ...p, media_type: 'movie' }))
+        .filter((p: MediaItem | null): p is MediaItem => Boolean(p));
+      if (sortedParts.length > 1) {
+        franchiseTitle = String(colData?.name || result.belongs_to_collection?.name || 'Part of the Saga');
+        franchiseParts = sortedParts.map((partItem: MediaItem, idx: number) => ({
+          item: partItem,
+          relationLabel: partItem.year ? `#${idx + 1} · ${partItem.year}` : `Part ${idx + 1}`,
+        }));
+      }
+    } catch {
+      // Ignore collection fetch failure so detail view still opens smoothly
+    }
+  }
+
+  const extras: DetailExtras = {
+    trailerKey: trailer ? String(trailer.key) : '',
+    cast,
+    recommendations,
+    franchiseTitle,
+    franchiseParts,
+  };
   detailExtrasCache.set(key, extras);
   return extras;
 }
@@ -1353,6 +1464,169 @@ export async function fetchPersonFilmography(
   filmographyCache.set(key, result);
   return result;
 }
+
+export const ORIGIN_LANGUAGE_OPTIONS = [
+  { value: 'All', label: 'All Languages' },
+  { value: 'en', label: 'English' },
+  { value: 'ko', label: 'Korean (K-Drama / Film)' },
+  { value: 'ja', label: 'Japanese (Anime / J-Cinema)' },
+  { value: 'tr', label: 'Turkish (Dizi / Film)' },
+  { value: 'es', label: 'Spanish' },
+  { value: 'ar', label: 'Arabic' },
+  { value: 'fr', label: 'French' },
+  { value: 'hi', label: 'Hindi' },
+] as const;
+
+export interface OriginStudioHubConfig {
+  id: OriginStudioHubId;
+  label: string;
+  subtitle: string;
+}
+
+export const STUDIO_ORIGIN_HUBS: OriginStudioHubConfig[] = [
+  { id: 'kdrama', label: 'K-Drama & Korea', subtitle: 'Acclaimed Korean series & cinema' },
+  { id: 'ghibli', label: 'Studio Ghibli', subtitle: 'Timeless hand-drawn anime films' },
+  { id: 'mappa', label: 'MAPPA', subtitle: 'High-impact modern anime' },
+  { id: 'hbo', label: 'HBO Originals', subtitle: 'Prestige series & limited dramas' },
+  { id: 'a24', label: 'A24 Films', subtitle: 'Distinctive independent cinema' },
+  { id: 'netflix', label: 'Netflix Originals', subtitle: 'Global streaming hits' },
+  { id: 'turkish', label: 'Turkish Drama', subtitle: 'Top Turkish series & cinema' },
+  { id: 'arabic', label: 'Arabic Cinema', subtitle: 'Popular Arab series & films' },
+];
+
+const studioHubCache = new Map<string, MediaItem[]>();
+
+async function fetchAniListStudioMedia(studioId: number, signal?: AbortSignal): Promise<MediaItem[]> {
+  const query = `query ($id:Int!) {
+    Studio(id:$id) {
+      id
+      name
+      media(sort:POPULARITY_DESC, perPage:18, isMain:true) {
+        nodes {
+          id idMal type format bannerImage isAdult
+          title { english romaji native userPreferred }
+          coverImage { extraLarge large medium }
+          startDate { year }
+          averageScore description genres episodes
+        }
+      }
+    }
+  }`;
+  const data = await apiJSON(
+    'https://graphql.anilist.co',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables: { id: studioId } }),
+    },
+    signal
+  );
+  const nodes = (data?.data?.Studio?.media?.nodes || []).filter((n: any) => n?.type === 'ANIME');
+  return nodes
+    .map(normalizeAniList)
+    .filter((item: MediaItem | null): item is MediaItem => Boolean(item && !isAdultAnimeItem(item) && item.poster));
+}
+
+async function fetchTMDBDiscoverMedia(
+  mediaType: 'movie' | 'tv',
+  extraParams: Record<string, string>,
+  signal?: AbortSignal
+): Promise<MediaItem[]> {
+  const params = new URLSearchParams({
+    api_key: TMDB_API_KEY,
+    language: 'en-US',
+    include_adult: 'false',
+    sort_by: 'popularity.desc',
+    'vote_count.gte': '20',
+    page: '1',
+    ...extraParams,
+  });
+  const data = await apiJSON(`https://api.themoviedb.org/3/discover/${mediaType}?${params}`, {}, signal);
+  return (data?.results || [])
+    .filter((entry: any) => !entry.adult && (entry.poster_path || entry.backdrop_path))
+    .map((entry: any) => normalizeTMDB({ ...entry, media_type: mediaType }))
+    .filter((item: MediaItem | null): item is MediaItem => Boolean(item));
+}
+
+export async function fetchDiscoverHub(hubId: OriginStudioHubId, signal?: AbortSignal): Promise<MediaItem[]> {
+  const cacheKey = `hub:${hubId}`;
+  if (studioHubCache.has(cacheKey)) return studioHubCache.get(cacheKey)!;
+  const sessionCached = readSessionApiCache<MediaItem[]>(cacheKey);
+  if (sessionCached?.length) {
+    studioHubCache.set(cacheKey, sessionCached);
+    return sessionCached;
+  }
+
+  let items: MediaItem[] = [];
+  if (hubId === 'ghibli') {
+    items = await fetchAniListStudioMedia(21, signal);
+  } else if (hubId === 'mappa') {
+    items = await fetchAniListStudioMedia(569, signal);
+  } else if (hubId === 'hbo') {
+    items = await fetchTMDBDiscoverMedia('tv', { with_networks: '49' }, signal);
+  } else if (hubId === 'netflix') {
+    items = await fetchTMDBDiscoverMedia('tv', { with_networks: '213' }, signal);
+  } else if (hubId === 'a24') {
+    items = await fetchTMDBDiscoverMedia('movie', { with_companies: '41077' }, signal);
+  } else if (hubId === 'kdrama') {
+    const [tv, movies] = await Promise.all([
+      fetchTMDBDiscoverMedia('tv', { with_original_language: 'ko' }, signal),
+      fetchTMDBDiscoverMedia('movie', { with_original_language: 'ko' }, signal),
+    ]);
+    items = mergeApiFeedItems(tv.slice(0, 12), movies.slice(0, 6));
+  } else if (hubId === 'turkish') {
+    const [tv, movies] = await Promise.all([
+      fetchTMDBDiscoverMedia('tv', { with_original_language: 'tr', 'vote_count.gte': '8' }, signal),
+      fetchTMDBDiscoverMedia('movie', { with_original_language: 'tr', 'vote_count.gte': '8' }, signal),
+    ]);
+    items = mergeApiFeedItems(tv.slice(0, 12), movies.slice(0, 6));
+  } else if (hubId === 'arabic') {
+    const [movies, tv] = await Promise.all([
+      fetchTMDBDiscoverMedia('movie', { with_original_language: 'ar', 'vote_count.gte': '5' }, signal),
+      fetchTMDBDiscoverMedia('tv', { with_original_language: 'ar', 'vote_count.gte': '5' }, signal),
+    ]);
+    items = mergeApiFeedItems(movies.slice(0, 10), tv.slice(0, 8));
+  }
+
+  const finalItems = items.slice(0, 18);
+  studioHubCache.set(cacheKey, finalItems);
+  writeSessionApiCache(cacheKey, finalItems);
+  return finalItems;
+}
+
+export async function fetchLanguageDiscover(
+  langCode: string,
+  kind: 'All' | MediaKind,
+  signal?: AbortSignal
+): Promise<MediaItem[]> {
+  if (!langCode || langCode === 'All') return [];
+  const cacheKey = `lang:${langCode}:${kind}`;
+  if (studioHubCache.has(cacheKey)) return studioHubCache.get(cacheKey)!;
+  const sessionCached = readSessionApiCache<MediaItem[]>(cacheKey);
+  if (sessionCached?.length) {
+    studioHubCache.set(cacheKey, sessionCached);
+    return sessionCached;
+  }
+
+  const jobs: Promise<MediaItem[]>[] = [];
+  if (kind === 'All' || kind === 'Film') {
+    jobs.push(fetchTMDBDiscoverMedia('movie', { with_original_language: langCode, 'vote_count.gte': '5' }, signal));
+  }
+  if (kind === 'All' || kind === 'Series') {
+    jobs.push(fetchTMDBDiscoverMedia('tv', { with_original_language: langCode, 'vote_count.gte': '5' }, signal));
+  }
+  const results = await Promise.allSettled(jobs);
+  let combined: MediaItem[] = [];
+  for (const res of results) {
+    if (res.status === 'fulfilled') {
+      combined = mergeApiFeedItems(combined, res.value);
+    }
+  }
+  studioHubCache.set(cacheKey, combined);
+  writeSessionApiCache(cacheKey, combined);
+  return combined;
+}
+
 
 
 

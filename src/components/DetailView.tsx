@@ -1,6 +1,31 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Bookmark, Eye, Film, Heart, Play, Share2, Star } from 'lucide-react';
-import type { ContinueProgressEntry, DetailCastMember, DetailExtras, MediaItem, TMDBEpisode, TMDBSeason } from '../types/media';
+import {
+  ArrowLeft,
+  Bookmark,
+  Check,
+  Eye,
+  Film,
+  FolderPlus,
+  Heart,
+  Layers,
+  Play,
+  Plus,
+  Share2,
+  Star,
+  ThumbsDown,
+  ThumbsUp,
+} from 'lucide-react';
+import type {
+  ContinueProgressEntry,
+  CustomUserList,
+  DetailCastMember,
+  DetailExtras,
+  MediaItem,
+  PersonalRatingsMap,
+  PersonalReaction,
+  TMDBEpisode,
+  TMDBSeason,
+} from '../types/media';
 import {
   fetchAnimeReleasedCount,
   fetchDetailExtras,
@@ -17,13 +42,20 @@ interface DetailViewProps {
   progress?: ContinueProgressEntry;
   isFavorite: boolean;
   isLater: boolean;
+  personalRating?: PersonalReaction;
+  personalRatingsMap?: PersonalRatingsMap;
+  customLists?: CustomUserList[];
   favoritesSet: Set<string>;
   laterSet: Set<string>;
   watchedMap: Record<string, Record<string, number>>;
   onBack: () => void;
   onPlay: (item: MediaItem, season: number, episode: number) => void;
+  onQuickPlay?: (item: MediaItem) => void;
   onToggleFavorite: (item: MediaItem) => void;
   onToggleLater: (item: MediaItem) => void;
+  onRateTitle?: (item: MediaItem, reaction: PersonalReaction | null) => void;
+  onToggleCustomList?: (listId: string, item: MediaItem) => void;
+  onCreateCustomList?: (name: string, initialItem?: MediaItem) => void;
   onToggleEpisodeWatched: (item: MediaItem, season: number, episode: number) => void;
   onOpenOtherDetails: (item: MediaItem) => void;
   onSelectCast?: (person: DetailCastMember) => void;
@@ -46,13 +78,20 @@ export const DetailView: React.FC<DetailViewProps> = ({
   progress,
   isFavorite,
   isLater,
+  personalRating,
+  personalRatingsMap,
+  customLists = [],
   favoritesSet,
   laterSet,
   watchedMap,
   onBack,
   onPlay,
+  onQuickPlay,
   onToggleFavorite,
   onToggleLater,
+  onRateTitle,
+  onToggleCustomList,
+  onCreateCustomList,
   onToggleEpisodeWatched,
   onOpenOtherDetails,
   onSelectCast,
@@ -75,8 +114,11 @@ export const DetailView: React.FC<DetailViewProps> = ({
   const [extrasError, setExtrasError] = useState(false);
   const [extrasRetryNonce, setExtrasRetryNonce] = useState(0);
   const [trailerPlaying, setTrailerPlaying] = useState(false);
+  const [listMenuOpen, setListMenuOpen] = useState(false);
+  const [newListName, setNewListName] = useState('');
 
   const trailerRef = useRef<HTMLElement>(null);
+  const listMenuRef = useRef<HTMLDivElement>(null);
 
   const isFilmLike = item.kind === 'Film' || (item.kind === 'Anime' && item.format === 'MOVIE');
   const numericApiId = /^\d+$/.test(String(item.apiId || item.id || ''));
@@ -95,7 +137,26 @@ export const DetailView: React.FC<DetailViewProps> = ({
     setJumpInput('');
     setJumpError(false);
     setTrailerPlaying(false);
+    setListMenuOpen(false);
   }, [item.title, item.kind, item.id]);
+
+  useEffect(() => {
+    if (!listMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (listMenuRef.current && !listMenuRef.current.contains(e.target as Node)) {
+        setListMenuOpen(false);
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setListMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [listMenuOpen]);
 
   // Load seasons / episodes
   useEffect(() => {
@@ -136,6 +197,10 @@ export const DetailView: React.FC<DetailViewProps> = ({
           const seasonEps = await fetchTMDBSeasonEpisodes(apiId, chosen, controller.signal);
           if (cancelled) return;
           setEpisodes(seasonEps);
+          if (hasResume && chosen === resumeSeason) {
+            const idx = seasonEps.findIndex((e) => Number(e.episode_number) === resumeEpisode);
+            if (idx >= 0) setEpStart(Math.floor(idx / 24) * 24 + 1);
+          }
           setEpStatus(seasonEps.length ? '' : 'No released episodes are listed for this season yet.');
         } else if (item.kind === 'Anime') {
           setSeasons([]);
@@ -143,7 +208,11 @@ export const DetailView: React.FC<DetailViewProps> = ({
           const anilistId = String(item.anilistId || (item.source === 'AniList' ? item.id : '') || '');
           const count = await fetchAnimeReleasedCount(anilistId, controller.signal);
           if (cancelled) return;
-          setEpisodes(Array.from({ length: count }, (_, idx) => idx + 1));
+          const animeList = Array.from({ length: count }, (_, idx) => idx + 1);
+          setEpisodes(animeList);
+          if (hasResume && resumeEpisode >= 1 && resumeEpisode <= count) {
+            setEpStart(Math.floor((resumeEpisode - 1) / 24) * 24 + 1);
+          }
           setEpStatus(count ? '' : 'No episodes have aired yet; upcoming episodes are hidden.');
         }
       } catch {
@@ -217,16 +286,35 @@ export const DetailView: React.FC<DetailViewProps> = ({
 
   const PAGE_LIMIT = 24;
   const totalEps = episodes.length;
+  const episodeNumbers = episodes.map((ep) =>
+    item.kind === 'Anime' ? Number(ep) : Number((ep as TMDBEpisode).episode_number)
+  );
+  const minEpNum = episodeNumbers.length ? Math.min(...episodeNumbers) : 1;
+  const maxEpNum = episodeNumbers.length ? Math.max(...episodeNumbers) : totalEps;
   const maxStart = Math.max(1, totalEps - PAGE_LIMIT + 1);
   const safeStart = Math.max(1, Math.min(maxStart, epStart));
   const visibleEps = episodes.slice(safeStart - 1, safeStart - 1 + PAGE_LIMIT);
+  const firstVisibleEp = visibleEps.length
+    ? item.kind === 'Anime'
+      ? Number(visibleEps[0])
+      : Number((visibleEps[0] as TMDBEpisode).episode_number)
+    : safeStart;
+  const lastVisibleEp = visibleEps.length
+    ? item.kind === 'Anime'
+      ? Number(visibleEps[visibleEps.length - 1])
+      : Number((visibleEps[visibleEps.length - 1] as TMDBEpisode).episode_number)
+    : Math.min(totalEps, safeStart + PAGE_LIMIT - 1);
 
   const handleJumpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const num = Number(jumpInput);
-    if (!totalEps || !Number.isInteger(num) || num < 1 || num > totalEps) {
+    if (!totalEps || !Number.isInteger(num) || !episodeNumbers.includes(num)) {
       setJumpError(true);
-      setEpStatus(totalEps ? `Enter an episode from 1 to ${totalEps}.` : 'Episode data is still loading.');
+      setEpStatus(
+        totalEps
+          ? `Enter an episode from ${minEpNum} to ${maxEpNum}.`
+          : 'Episode data is still loading.'
+      );
       return;
     }
     setJumpError(false);
@@ -240,15 +328,16 @@ export const DetailView: React.FC<DetailViewProps> = ({
   return (
     <section className="min-h-screen bg-[#070709] text-[#f4f1f0]" aria-labelledby="detailTitle">
       {/* Hero Banner */}
-      <div className="relative min-h-[410px] sm:min-h-[490px] xl:min-h-[580px] 2xl:min-h-[640px] w-full overflow-hidden bg-[#0c0c10] flex items-end">
-        <div className="absolute inset-0 pointer-events-none">
+      <div className="relative min-h-[410px] sm:min-h-[490px] xl:min-h-[580px] 2xl:min-h-[640px] w-full overflow-x-clip bg-[#0c0c10] flex items-end">
+        <div className="absolute inset-0 overflow-hidden pointer-events-none">
           {heroArt ? (
             <img
               src={heroArt}
               alt=""
+              decoding="async"
               referrerPolicy="no-referrer"
               className={`h-full w-full object-cover ${
-                posterOnly ? 'scale-110 blur-3xl opacity-45' : 'object-center'
+                posterOnly ? 'scale-105 opacity-30' : 'object-center'
               }`}
             />
           ) : (
@@ -268,7 +357,11 @@ export const DetailView: React.FC<DetailViewProps> = ({
           <div className="absolute inset-0 bg-gradient-to-t from-[#070709] via-[#070709]/65 to-transparent sm:hidden" />
         </div>
 
-        <div className="relative z-10 mx-auto flex w-full max-w-[1720px] flex-col justify-between gap-6 sm:gap-10 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-5 sm:py-8 pb-8 sm:pb-12 min-h-[410px] sm:min-h-[490px] xl:min-h-[580px] 2xl:min-h-[640px]">
+        <div
+          className={`relative ${
+            listMenuOpen ? 'z-30' : 'z-10'
+          } mx-auto flex w-full max-w-[1720px] flex-col justify-between gap-6 sm:gap-10 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-5 sm:py-8 pb-8 sm:pb-12 min-h-[410px] sm:min-h-[490px] xl:min-h-[580px] 2xl:min-h-[640px]`}
+        >
           <div className="flex items-center justify-between gap-3">
             <button
               type="button"
@@ -380,7 +473,11 @@ export const DetailView: React.FC<DetailViewProps> = ({
                     onPlay(
                       item,
                       item.kind === 'Series' ? (hasResume ? resumeSeason : selectedSeason) : 1,
-                      hasResume ? resumeEpisode : 1
+                      hasResume
+                        ? resumeEpisode
+                        : item.kind === 'Series'
+                          ? Number((episodes[0] as TMDBEpisode)?.episode_number || 1)
+                          : 1
                     )
                   }
                   className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[50px] sm:min-w-[146px] items-center justify-center gap-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed px-6 text-sm xl:text-base font-semibold text-white shadow-lg shadow-[#e11d48]/25 transition-colors cursor-pointer"
@@ -430,7 +527,129 @@ export const DetailView: React.FC<DetailViewProps> = ({
                     <span>Trailer</span>
                   </button>
                 )}
+
+                {onToggleCustomList && (
+                  <div ref={listMenuRef} className="relative w-full sm:w-auto">
+                    <button
+                      type="button"
+                      aria-expanded={listMenuOpen}
+                      onClick={() => setListMenuOpen((prev) => !prev)}
+                      className={`inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[50px] items-center justify-center gap-2 rounded-lg border px-4 xl:px-5 text-xs xl:text-sm font-semibold transition-colors cursor-pointer ${
+                        customLists.some((l) => l.items.includes(item.title))
+                          ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
+                          : 'border-white/20 bg-white/[0.05] text-[#e4dfe0] hover:border-white/40 hover:text-white'
+                      }`}
+                    >
+                      <FolderPlus className="h-4 w-4 text-[#fb7185]" />
+                      <span>Add to List</span>
+                    </button>
+
+                    {listMenuOpen && (
+                      <div
+                        role="dialog"
+                        aria-label="Manage custom lists"
+                        className="absolute left-0 top-full mt-2 z-50 w-[min(calc(100vw-2rem),300px)] rounded-xl border border-white/[0.14] bg-[#0e0e14] p-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.9)] space-y-2.5"
+                      >
+                        <p className="text-xs font-bold text-white">Your Custom Lists</p>
+                        {customLists.length > 0 ? (
+                          <div className="max-h-44 overflow-y-auto space-y-1">
+                            {customLists.map((list) => {
+                              const included = list.items.includes(item.title);
+                              return (
+                                <button
+                                  key={list.id}
+                                  type="button"
+                                  onClick={() => onToggleCustomList(list.id, item)}
+                                  className="flex w-full min-h-[38px] items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#161620] px-2.5 py-1.5 text-left text-xs text-[#e4dfe0] hover:border-[#e11d48]/60 hover:text-white cursor-pointer"
+                                >
+                                  <span className="truncate font-medium">{list.name}</span>
+                                  <span
+                                    className={`grid h-5 w-5 shrink-0 place-items-center rounded border ${
+                                      included
+                                        ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                                        : 'border-white/25 text-transparent'
+                                    }`}
+                                  >
+                                    <Check className="h-3 w-3" />
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-[#9e989a]">Create a folder like “Movie Night” below.</p>
+                        )}
+
+                        {onCreateCustomList && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const clean = newListName.trim();
+                              if (!clean) return;
+                              onCreateCustomList(clean, item);
+                              setNewListName('');
+                            }}
+                            className="flex items-center gap-1.5 pt-1 border-t border-white/[0.08]"
+                          >
+                            <input
+                              type="text"
+                              maxLength={60}
+                              value={newListName}
+                              onChange={(e) => setNewListName(e.target.value)}
+                              placeholder="New list name…"
+                              aria-label="New custom list name"
+                              className="min-h-[36px] flex-1 rounded-lg border border-white/15 bg-[#171722] px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
+                            />
+                            <button
+                              type="submit"
+                              aria-label="Create custom list"
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-2.5 text-xs font-semibold text-white cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              <span>Add</span>
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {onRateTitle && (
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] xl:text-xs font-semibold uppercase tracking-[0.12em] text-[#9e989a] mr-1">
+                    Rate title
+                  </span>
+                  {(
+                    [
+                      { id: 'love', label: 'Love it', Icon: Heart },
+                      { id: 'like', label: 'Like', Icon: ThumbsUp },
+                      { id: 'dislike', label: 'Not for me', Icon: ThumbsDown },
+                    ] as const
+                  ).map(({ id, label, Icon }) => {
+                    const active = personalRating === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onRateTitle(item, active ? null : id)}
+                        className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? id === 'dislike'
+                              ? 'border-white/40 bg-white/15 text-white'
+                              : 'border-[#e11d48] bg-[#e11d48]/25 text-white'
+                            : 'border-white/12 bg-white/[0.04] text-[#b5afb2] hover:border-white/30 hover:text-white'
+                        }`}
+                      >
+                        <Icon className={`h-3.5 w-3.5 ${active && id === 'love' ? 'fill-current text-[#fb7185]' : ''}`} />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {!canPlay && (
                 <p className="mt-3 text-xs xl:text-sm text-[#fda4af]">
@@ -507,16 +726,16 @@ export const DetailView: React.FC<DetailViewProps> = ({
                 <input
                   id="detailEpisodeJump"
                   type="number"
-                  min={1}
-                  max={Math.max(1, totalEps)}
+                  min={minEpNum}
+                  max={Math.max(minEpNum, maxEpNum)}
                   value={jumpInput}
                   onChange={(e) => {
                     setJumpInput(e.target.value);
                     setJumpError(false);
                   }}
-                  placeholder="#"
+                  placeholder={totalEps ? `${minEpNum}–${maxEpNum}` : '#'}
                   disabled={totalEps === 0}
-                  className="min-h-[44px] xl:h-12 w-20 rounded-lg border border-white/15 bg-[#121216] px-3 text-xs xl:text-sm text-white tabular-nums focus:border-[#e11d48] disabled:opacity-45"
+                  className="min-h-[44px] xl:h-12 w-24 rounded-lg border border-white/15 bg-[#121216] px-3 text-xs xl:text-sm text-white tabular-nums focus:border-[#e11d48] disabled:opacity-45"
                 />
                 <button
                   type="submit"
@@ -538,7 +757,9 @@ export const DetailView: React.FC<DetailViewProps> = ({
                     Previous 24
                   </button>
                   <span className="min-w-[82px] text-center text-xs xl:text-sm tabular-nums text-[#9e989a]">
-                    {safeStart}–{Math.min(totalEps, safeStart + PAGE_LIMIT - 1)} of {totalEps}
+                    {firstVisibleEp === safeStart && lastVisibleEp === Math.min(totalEps, safeStart + PAGE_LIMIT - 1)
+                      ? `${safeStart}–${Math.min(totalEps, safeStart + PAGE_LIMIT - 1)} of ${totalEps}`
+                      : `Ep ${firstVisibleEp}–${lastVisibleEp} (${totalEps})`}
                   </span>
                   <button
                     type="button"
@@ -660,10 +881,10 @@ export const DetailView: React.FC<DetailViewProps> = ({
                         className="group/btn absolute right-0.5 top-0.5 z-10 grid h-11 w-11 place-items-center rounded-full cursor-pointer"
                       >
                         <span
-                          className={`grid h-8 w-8 place-items-center rounded-full border backdrop-blur-md transition-colors ${
+                          className={`grid h-8 w-8 place-items-center rounded-full border transition-colors ${
                             isWatched
                               ? 'border-[#e11d48] bg-[#e11d48] text-white'
-                              : 'border-white/20 bg-black/75 text-[#d4ced0] group-hover/btn:border-[#e11d48] group-hover/btn:text-white'
+                              : 'border-white/20 bg-[#09090c]/90 text-[#d4ced0] group-hover/btn:border-[#e11d48] group-hover/btn:text-white'
                           }`}
                         >
                           <Eye className="h-3.5 w-3.5" />
@@ -829,6 +1050,47 @@ export const DetailView: React.FC<DetailViewProps> = ({
           </section>
         )}
 
+        {/* Franchise & Sequel Collection ("Part of the Saga") */}
+        {extras.franchiseParts && extras.franchiseParts.length > 0 && (
+          <section aria-labelledby="detailFranchiseHeading">
+            <div className="mb-4 flex items-center gap-2.5">
+              <Layers className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
+              <h2 id="detailFranchiseHeading" className="font-display text-xl xl:text-2xl font-bold text-white">
+                {extras.franchiseTitle || 'Part of the Saga'}
+              </h2>
+              <span className="text-xs xl:text-sm text-[#8e888a] tabular-nums">
+                {extras.franchiseParts.length} {extras.franchiseParts.length === 1 ? 'entry' : 'entries'} in watch order
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+              {extras.franchiseParts.map((part, i) => {
+                const isCurrent =
+                  part.item.kind === item.kind &&
+                  String(part.item.id) === String(item.id);
+                return (
+                  <MediaCard
+                    key={`saga-${part.item.kind}-${part.item.id}-${i}`}
+                    item={part.item}
+                    subtitleOverride={
+                      isCurrent
+                        ? `Current · ${part.relationLabel || part.item.year}`
+                        : part.relationLabel
+                    }
+                    highlightSubtitle={isCurrent}
+                    isFavorite={favoritesSet.has(part.item.title)}
+                    isLater={laterSet.has(part.item.title)}
+                    personalRating={personalRatingsMap?.[part.item.title]}
+                    onOpenDetails={onOpenOtherDetails}
+                    onQuickPlay={onQuickPlay}
+                    onToggleFavorite={onToggleFavorite}
+                    onToggleLater={onToggleLater}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Recommendations */}
         {extras.recommendations.length > 0 && (
           <section aria-labelledby="detailRecsHeading">
@@ -842,7 +1104,9 @@ export const DetailView: React.FC<DetailViewProps> = ({
                   item={rec}
                   isFavorite={favoritesSet.has(rec.title)}
                   isLater={laterSet.has(rec.title)}
+                  personalRating={personalRatingsMap?.[rec.title]}
                   onOpenDetails={onOpenOtherDetails}
+                  onQuickPlay={onQuickPlay}
                   onToggleFavorite={onToggleFavorite}
                   onToggleLater={onToggleLater}
                 />

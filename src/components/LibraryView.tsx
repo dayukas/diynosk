@@ -1,7 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckSquare, Cloud, Download, LogIn, LogOut, Trash2, Upload, X } from 'lucide-react';
+import {
+  CheckSquare,
+  Cloud,
+  Download,
+  FolderPlus,
+  LogIn,
+  LogOut,
+  Pencil,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { LibraryTab, MediaItem } from '../types/media';
+import type { CustomUserList, LibraryTab, MediaItem, PersonalRatingsMap } from '../types/media';
 import type { EpisodeAlert } from '../services/episodeAlerts';
 import { EpisodeAlertsSection } from './EpisodeAlertsSection';
 import { MediaCard } from './MediaCard';
@@ -11,6 +23,8 @@ interface LibraryViewProps {
   activeTab: LibraryTab;
   collections: Record<LibraryTab, Set<string>>;
   titleLookup: Map<string, MediaItem>;
+  personalRatings?: PersonalRatingsMap;
+  customLists?: CustomUserList[];
   episodeAlerts?: EpisodeAlert[];
   user?: User | null;
   cloudSyncing?: boolean;
@@ -21,6 +35,7 @@ interface LibraryViewProps {
   onSelectTab: (tab: LibraryTab) => void;
   onBrowseTitles: () => void;
   onOpenDetails: (item: MediaItem) => void;
+  onQuickPlay?: (item: MediaItem) => void;
   onWatchEpisode?: (item: MediaItem, season: number, episode: number) => void;
   onDismissEpisodeAlert?: (alertKey: string) => void;
   onDismissAllEpisodeAlerts?: (alertKeys: string[]) => void;
@@ -28,6 +43,10 @@ interface LibraryViewProps {
   onToggleLater: (item: MediaItem) => void;
   onRemoveItems: (tab: LibraryTab, titles: string[]) => void;
   onClearTab: (tab: LibraryTab) => void;
+  onCreateCustomList?: (name: string) => void;
+  onRenameCustomList?: (listId: string, nextName: string) => void;
+  onDeleteCustomList?: (listId: string) => void;
+  onRemoveFromCustomList?: (listId: string, title: string) => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
 }
@@ -66,6 +85,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   activeTab,
   collections,
   titleLookup,
+  personalRatings,
+  customLists = [],
   episodeAlerts = [],
   user = null,
   cloudSyncing = false,
@@ -76,6 +97,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onSelectTab,
   onBrowseTitles,
   onOpenDetails,
+  onQuickPlay,
   onWatchEpisode,
   onDismissEpisodeAlert,
   onDismissAllEpisodeAlerts,
@@ -83,12 +105,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onToggleLater,
   onRemoveItems,
   onClearTab,
+  onCreateCustomList,
+  onRenameCustomList,
+  onDeleteCustomList,
+  onRemoveFromCustomList,
   onExportBackup,
   onImportBackup,
 }) => {
   const [selectMode, setSelectMode] = useState(false);
   const [selectedTitles, setSelectedTitles] = useState<Set<string>>(new Set());
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [activeCustomListId, setActiveCustomListId] = useState<string | null>(null);
+  const [newListName, setNewListName] = useState('');
+  const [renamingListId, setRenamingListId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const alertByTitle = new Map<string, EpisodeAlert>();
@@ -96,9 +126,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     if (!alertByTitle.has(alert.title)) alertByTitle.set(alert.title, alert);
   }
 
-  const meta = TAB_META[activeTab];
-  let titles = [...collections[activeTab]];
-  if (activeTab === 'history') titles.reverse();
+  const activeCustomList = activeCustomListId
+    ? customLists.find((list) => list.id === activeCustomListId) || null
+    : null;
+
+  const meta = activeCustomList
+    ? {
+        label: activeCustomList.name,
+        subhead: `${activeCustomList.items.length} saved title${activeCustomList.items.length === 1 ? '' : 's'} in your custom folder`,
+        emptyTitle: `“${activeCustomList.name}” has no titles yet`,
+        emptyCopy: 'Open any movie, series, or anime and click “Add to List” to drop titles here.',
+      }
+    : TAB_META[activeTab];
+
+  let titles = activeCustomList ? [...activeCustomList.items] : [...collections[activeTab]];
+  if (!activeCustomList && activeTab === 'history') titles.reverse();
   const items = titles.map((t) => titleLookup.get(t)).filter((x): x is MediaItem => Boolean(x));
 
   // Reset selection & confirm state when switching tabs or when list empties
@@ -106,7 +148,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setSelectMode(false);
     setSelectedTitles(new Set());
     setConfirmDeleteAll(false);
-  }, [activeTab]);
+  }, [activeTab, activeCustomListId]);
+
+  useEffect(() => {
+    if (activeCustomListId && !customLists.some((l) => l.id === activeCustomListId)) {
+      setActiveCustomListId(null);
+    }
+  }, [activeCustomListId, customLists]);
 
   useEffect(() => {
     if (items.length === 0) {
@@ -263,7 +311,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {/* Underline Tabs */}
       <div className="mt-2 flex items-center gap-5 sm:gap-6 overflow-x-auto no-scrollbar border-b border-white/[0.08]" role="tablist">
         {(['watching', 'later', 'favorites', 'history'] as LibraryTab[]).map((tab) => {
-          const selected = activeTab === tab;
+          const selected = !activeCustomList && activeTab === tab;
           const count = collections[tab].size;
           return (
             <button
@@ -271,7 +319,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               type="button"
               role="tab"
               aria-selected={selected}
-              onClick={() => onSelectTab(tab)}
+              onClick={() => {
+                setActiveCustomListId(null);
+                onSelectTab(tab);
+              }}
               className={`relative flex min-h-[44px] items-center gap-2 whitespace-nowrap py-3.5 text-xs xl:text-sm font-semibold transition-colors cursor-pointer ${
                 selected ? 'text-white' : 'text-[#9e989a] hover:text-white'
               }`}
@@ -292,90 +343,217 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         })}
       </div>
 
+      {/* Custom Lists Bar */}
+      {(onCreateCustomList || customLists.length > 0) && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#9e989a] mr-1">
+            <FolderPlus className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+            <span>Custom lists:</span>
+          </span>
+          {customLists.map((list) => {
+            const active = activeCustomListId === list.id;
+            return (
+              <button
+                key={list.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setActiveCustomListId(active ? null : list.id)}
+                className={`inline-flex min-h-[38px] items-center gap-2 rounded-lg border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                  active
+                    ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                    : 'border-white/12 bg-[#121218] text-[#e4dfe0] hover:border-white/30 hover:text-white'
+                }`}
+              >
+                <span>{list.name}</span>
+                <span className={`tabular-nums text-[11px] ${active ? 'text-white/90' : 'text-[#8e888a]'}`}>
+                  {list.items.length}
+                </span>
+              </button>
+            );
+          })}
+          {onCreateCustomList && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = newListName.trim();
+                if (!clean) return;
+                onCreateCustomList(clean);
+                setNewListName('');
+              }}
+              className="inline-flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                maxLength={60}
+                value={newListName}
+                onChange={(e) => setNewListName(e.target.value)}
+                placeholder="New folder (e.g. Movie Night)"
+                aria-label="New custom list folder"
+                className="h-[38px] w-48 sm:w-56 rounded-lg border border-white/12 bg-[#14141c] px-3 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
+              />
+              <button
+                type="submit"
+                className="inline-flex h-[38px] items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-3 text-xs font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Create</span>
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
       {/* Section Header + Delete All / Select to Delete Controls */}
       <div className="mt-7 mb-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-baseline gap-3">
-          <h2 className="font-display text-xl xl:text-2xl font-bold text-white">{meta.label}</h2>
-          <span className="text-xs xl:text-sm text-[#8e888a]">{meta.subhead}</span>
+        <div className="flex flex-wrap items-baseline gap-3">
+          {activeCustomList && renamingListId === activeCustomList.id ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = renameDraft.trim();
+                if (clean && onRenameCustomList) {
+                  onRenameCustomList(activeCustomList.id, clean);
+                }
+                setRenamingListId(null);
+              }}
+              className="flex items-center gap-2"
+            >
+              <input
+                type="text"
+                maxLength={60}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                aria-label="Rename custom list"
+                className="h-10 rounded-lg border border-[#e11d48] bg-[#161620] px-3 text-sm font-bold text-white"
+              />
+              <button
+                type="submit"
+                className="h-10 rounded-lg bg-[#e11d48] px-3 text-xs font-semibold text-white cursor-pointer"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => setRenamingListId(null)}
+                className="h-10 rounded-lg border border-white/15 px-3 text-xs font-medium text-[#b5afb2] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </form>
+          ) : (
+            <>
+              <h2 className="font-display text-xl xl:text-2xl font-bold text-white">{meta.label}</h2>
+              <span className="text-xs xl:text-sm text-[#8e888a]">{meta.subhead}</span>
+            </>
+          )}
         </div>
 
-        {items.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            {selectMode ? (
-              <>
-                <span className="px-1 text-xs font-medium text-[#b5afb2] tabular-nums">
-                  {selectedTitles.size} selected
-                </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {activeCustomList && onRenameCustomList && renamingListId !== activeCustomList.id && (
+            <button
+              type="button"
+              onClick={() => {
+                setRenamingListId(activeCustomList.id);
+                setRenameDraft(activeCustomList.name);
+              }}
+              className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Rename</span>
+            </button>
+          )}
+          {activeCustomList && onDeleteCustomList && (
+            <button
+              type="button"
+              onClick={() => {
+                onDeleteCustomList(activeCustomList.id);
+                setActiveCustomListId(null);
+              }}
+              className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 text-xs xl:text-sm font-medium text-[#d4ced0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Delete list</span>
+            </button>
+          )}
 
-                <button
-                  type="button"
-                  onClick={toggleSelectAll}
-                  className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  {allSelected ? 'Deselect all' : 'Select all'}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={selectedTitles.size === 0}
-                  onClick={handleDeleteSelected}
-                  className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] disabled:opacity-40 disabled:cursor-not-allowed px-3.5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="tabular-nums">
-                    Delete selected{selectedTitles.size > 0 ? ` (${selectedTitles.size})` : ''}
+          {!activeCustomList && items.length > 0 && (
+            <>
+              {selectMode ? (
+                <>
+                  <span className="px-1 text-xs font-medium text-[#b5afb2] tabular-nums">
+                    {selectedTitles.size} selected
                   </span>
-                </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectMode(false);
-                    setSelectedTitles(new Set());
-                  }}
-                  className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1 rounded-lg px-2.5 text-xs xl:text-sm font-medium text-[#9e989a] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Cancel</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmDeleteAll(false);
-                    setSelectMode(true);
-                  }}
-                  className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Select</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={toggleSelectAll}
+                    className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {allSelected ? 'Deselect all' : 'Select all'}
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!confirmDeleteAll) {
-                      setConfirmDeleteAll(true);
-                      return;
-                    }
-                    setConfirmDeleteAll(false);
-                    onClearTab(activeTab);
-                  }}
-                  className={`inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border px-3.5 text-xs xl:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                    confirmDeleteAll
-                      ? 'border-[#e11d48] bg-[#e11d48] font-semibold text-white'
-                      : 'border-white/15 bg-white/[0.04] text-[#d4ced0] hover:border-[#e11d48] hover:text-white'
-                  }`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{confirmDeleteAll ? 'Confirm delete all?' : 'Delete all'}</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
+                  <button
+                    type="button"
+                    disabled={selectedTitles.size === 0}
+                    onClick={handleDeleteSelected}
+                    className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] disabled:opacity-40 disabled:cursor-not-allowed px-3.5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="tabular-nums">
+                      Delete selected{selectedTitles.size > 0 ? ` (${selectedTitles.size})` : ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectMode(false);
+                      setSelectedTitles(new Set());
+                    }}
+                    className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1 rounded-lg px-2.5 text-xs xl:text-sm font-medium text-[#9e989a] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Cancel</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteAll(false);
+                      setSelectMode(true);
+                    }}
+                    className="inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Select</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!confirmDeleteAll) {
+                        setConfirmDeleteAll(true);
+                        return;
+                      }
+                      setConfirmDeleteAll(false);
+                      onClearTab(activeTab);
+                    }}
+                    className={`inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border px-3.5 text-xs xl:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      confirmDeleteAll
+                        ? 'border-[#e11d48] bg-[#e11d48] font-semibold text-white'
+                        : 'border-white/15 bg-white/[0.04] text-[#d4ced0] hover:border-[#e11d48] hover:text-white'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{confirmDeleteAll ? 'Confirm delete all?' : 'Delete all'}</span>
+                  </button>
+                </>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       {items.length > 0 ? (
@@ -390,11 +568,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 highlightSubtitle={Boolean(alert)}
                 isFavorite={collections.favorites.has(item.title)}
                 isLater={collections.later.has(item.title)}
-                selectable={selectMode}
+                personalRating={personalRatings?.[item.title]}
+                selectable={!activeCustomList && selectMode}
                 selected={selectedTitles.has(item.title)}
                 onToggleSelect={toggleSelectItem}
-                onRemove={(target) => onRemoveItems(activeTab, [target.title])}
+                onRemove={(target) => {
+                  if (activeCustomList && onRemoveFromCustomList) {
+                    onRemoveFromCustomList(activeCustomList.id, target.title);
+                  } else {
+                    onRemoveItems(activeTab, [target.title]);
+                  }
+                }}
                 onOpenDetails={onOpenDetails}
+                onQuickPlay={onQuickPlay}
                 onToggleFavorite={onToggleFavorite}
                 onToggleLater={onToggleLater}
               />

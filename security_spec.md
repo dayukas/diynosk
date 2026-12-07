@@ -5,7 +5,7 @@
 2. Unauthenticated or unverified-email requests (`request.auth.token.email_verified != true`) cannot read, create, update, or delete any document.
 3. Collection listing (`allow list`) on `/users` is strictly denied so no user can enumerate other users.
 4. `ownerId` and `createdAt` are immutable after creation; `createdAt` (on create) and `updatedAt` (on create & update) must equal `request.time`.
-5. No unbounded lists or ghost keys: `watching`, `later`, `favorites`, and `history` are bounded to `<= 500` strings; `continueProgress <= 200`, `watchedEpisodes <= 300`, `titleCache <= 500`; `keys().hasOnly(...)` and `affectedKeys().hasOnly(...)` reject all extra fields.
+5. No unbounded lists or ghost keys: `watching`, `later`, `favorites`, and `history` are bounded to `<= 500` strings; `continueProgress <= 200`, `watchedEpisodes <= 300`, `titleCache <= 500`, optional `ratings <= 500`, optional `customLists <= 30` (each <= 250 title strings); `keys().hasOnly(...)` and `affectedKeys().hasOnly(...)` reject all extra fields.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (All Must Yield `PERMISSION_DENIED`)
 1. Unauthenticated read of `/users/userA`.

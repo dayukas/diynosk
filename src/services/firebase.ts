@@ -11,8 +11,13 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { ContinueProgressEntry, MediaItem } from '../types/media';
-import type { EpisodeWatchMap } from './storage';
+import type {
+  ContinueProgressEntry,
+  CustomUserList,
+  MediaItem,
+  PersonalRatingsMap,
+} from '../types/media';
+import { sanitizeCustomLists, sanitizePersonalRatings, type EpisodeWatchMap } from './storage';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -90,6 +95,8 @@ export interface CloudLibrarySnapshot {
   continueProgress: Record<string, ContinueProgressEntry>;
   watchedEpisodes: EpisodeWatchMap;
   titleCache: Record<string, MediaItem>;
+  ratings?: PersonalRatingsMap;
+  customLists?: CustomUserList[];
 }
 
 const sanitizeStringArray = (items: string[], maxItems = 500): string[] => {
@@ -125,11 +132,21 @@ export function buildBoundedCloudPayload(snapshot: CloudLibrarySnapshot) {
     if (k && v && typeof v === 'object') watchedEpisodes[k.slice(0, 300)] = stripUndefined(v);
   }
 
-  // Prioritize titles referenced in active lists & continueWatching so titleCache stays bounded <= 500
+  const ratings = sanitizePersonalRatings(snapshot.ratings || {});
+  const customLists = sanitizeCustomLists(snapshot.customLists || []).map((list) => ({
+    id: list.id,
+    name: list.name,
+    items: list.items,
+    createdAt: list.createdAt,
+    updatedAt: list.updatedAt,
+  }));
+
+  // Prioritize titles referenced in active lists, custom lists & continueWatching so titleCache stays bounded <= 500
   const priorityTitles = new Set<string>([
     ...watching,
     ...later,
     ...favorites,
+    ...customLists.flatMap((list) => list.items),
     ...Object.keys(continueProgress),
     ...history.slice(-150),
   ]);
@@ -149,6 +166,8 @@ export function buildBoundedCloudPayload(snapshot: CloudLibrarySnapshot) {
     continueProgress,
     watchedEpisodes,
     titleCache,
+    ratings,
+    customLists,
   };
 }
 
@@ -176,6 +195,28 @@ export function mergeCloudAndLocalLibrary(
     ...remoteData.titleCache,
   };
 
+  const ratings: PersonalRatingsMap = {
+    ...sanitizePersonalRatings(localData.ratings || {}),
+    ...sanitizePersonalRatings(remoteData.ratings || {}),
+  };
+
+  const mergedCustomMap = new Map<string, CustomUserList>();
+  for (const list of sanitizeCustomLists(localData.customLists || [])) {
+    mergedCustomMap.set(list.id, list);
+  }
+  for (const remoteList of sanitizeCustomLists(remoteData.customLists || [])) {
+    const existingList = mergedCustomMap.get(remoteList.id);
+    if (!existingList) {
+      mergedCustomMap.set(remoteList.id, remoteList);
+    } else {
+      const newer = remoteList.updatedAt >= existingList.updatedAt ? remoteList : existingList;
+      mergedCustomMap.set(remoteList.id, {
+        ...newer,
+        items: sanitizeStringArray([...existingList.items, ...remoteList.items], 250),
+      });
+    }
+  }
+
   return {
     watching: mergeLists(localData.watching, remoteData.watching),
     later: mergeLists(localData.later, remoteData.later),
@@ -184,6 +225,8 @@ export function mergeCloudAndLocalLibrary(
     continueProgress,
     watchedEpisodes,
     titleCache,
+    ratings,
+    customLists: sanitizeCustomLists([...mergedCustomMap.values()]),
   };
 }
 
@@ -225,6 +268,8 @@ export function subscribeUserLibrary(
         watchedEpisodes:
           data.watchedEpisodes && typeof data.watchedEpisodes === 'object' ? data.watchedEpisodes : {},
         titleCache: data.titleCache && typeof data.titleCache === 'object' ? data.titleCache : {},
+        ratings: sanitizePersonalRatings(data.ratings || {}),
+        customLists: sanitizeCustomLists(data.customLists || []),
       });
     },
     (error) => {

@@ -2,10 +2,14 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { ChevronLeft, ChevronRight, Shuffle } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
+  ORIGIN_LANGUAGE_OPTIONS,
+  STUDIO_ORIGIN_HUBS,
   fetchCategoryFeed,
+  fetchDiscoverHub,
   fetchExplicitAnime,
   fetchHomeAnime,
   fetchHomeTMDB,
+  fetchLanguageDiscover,
   fetchMediaByRouteId,
   fetchNewAndAiring,
   fetchNextCategoryFeedPage,
@@ -40,30 +44,41 @@ import {
   episodeWatchEntryKey,
   episodeWatchIdentity,
   loadContinueProgress,
+  loadCustomLists,
   loadDismissedEpisodeAlerts,
   loadEpisodeWatchState,
   loadList,
+  loadPersonalRatings,
   loadRecentSearches,
   loadTitleCache,
+  loadTvModePreference,
   parseBackupPayload,
   removeRecentSearch,
   saveContinueProgress,
+  saveCustomLists,
   saveEpisodeWatchState,
   saveList,
+  savePersonalRatings,
   saveRecentSearch,
   saveTitleCache,
+  saveTvModePreference,
   type EpisodeWatchMap,
 } from './services/storage';
 import { computeListEpisodeAlerts, type EpisodeAlert } from './services/episodeAlerts';
+import { detectTvBrowser } from './services/tvDetection';
 import type {
   AiringScheduleEntry,
   ContinueProgressEntry,
   CurrentPlayerTitle,
+  CustomUserList,
   DetailCastMember,
   ExplicitMode,
   LibraryTab,
   MediaItem,
   MediaKind,
+  OriginStudioHubId,
+  PersonalRatingsMap,
+  PersonalReaction,
   PlayerSourceId,
   SortMode,
 } from './types/media';
@@ -134,24 +149,6 @@ function getPageSize(): number {
   return 12;
 }
 
-function isLikelyTvScreen(): boolean {
-  if (typeof window === 'undefined' || window.innerWidth < 1280) return false;
-  const ua = navigator.userAgent || '';
-  if (
-    /\b(SmartTV|SMART-TV|Tizen|Web0S|webOS|NetCast|BRAVIA|Android TV|AFT[A-Z0-9]+|FireTV|CrKey|Roku|Xbox|PlayStation|GoogleTV|Viera|HbbTV)\b/i.test(
-      ua
-    )
-  ) {
-    return true;
-  }
-  const isTouchTablet =
-    /\b(iPad|Tablet)\b/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
-  if (isTouchTablet) return false;
-
-  const hasFineMouse = window.matchMedia('(any-hover: hover) and (any-pointer: fine)').matches;
-  return !hasFineMouse && (navigator.maxTouchPoints ?? 0) === 0;
-}
-
 export default function App() {
   const initialHomeSnapshotRef = useRef<ReturnType<typeof getInstantHomeSnapshot> | null>(null);
   if (!initialHomeSnapshotRef.current) {
@@ -186,6 +183,7 @@ export default function App() {
   const [browseType, setBrowseType] = useState<'All' | MediaKind>('All');
   const [homeTrendingBrowse, setHomeTrendingBrowse] = useState(false);
   const [homeGenre, setHomeGenre] = useState('All');
+  const [homeOrigin, setHomeOrigin] = useState('All');
   const [homeExplicit, setHomeExplicit] = useState<ExplicitMode>('All');
   const [homeYear, setHomeYear] = useState('All');
   const [homeRating, setHomeRating] = useState('0');
@@ -195,12 +193,18 @@ export default function App() {
   const [pageLoading, setPageLoading] = useState(false);
   const [pageError, setPageError] = useState(false);
 
+  // Studio & Origin Home Hub
+  const [activeStudioHub, setActiveStudioHub] = useState<OriginStudioHubId>('kdrama');
+  const [studioHubItems, setStudioHubItems] = useState<MediaItem[]>([]);
+  const [studioHubLoading, setStudioHubLoading] = useState(false);
+
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchPageActive, setSearchPageActive] = useState(false);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
   const [searchType, setSearchType] = useState<'All' | MediaKind>('All');
   const [searchGenre, setSearchGenre] = useState('All');
+  const [searchOrigin, setSearchOrigin] = useState('All');
   const [searchYear, setSearchYear] = useState('All');
   const [searchRating, setSearchRating] = useState('0');
   const [searchSort, setSearchSort] = useState<SortMode>('relevance');
@@ -217,6 +221,8 @@ export default function App() {
   const [laterSet, setLaterSet] = useState<Set<string>>(() => loadList('later'));
   const [favoritesSet, setFavoritesSet] = useState<Set<string>>(() => loadList('favorites'));
   const [historySet, setHistorySet] = useState<Set<string>>(() => loadList('history'));
+  const [personalRatings, setPersonalRatings] = useState<PersonalRatingsMap>(() => loadPersonalRatings());
+  const [customLists, setCustomLists] = useState<CustomUserList[]>(() => loadCustomLists());
   const [titleCache, setTitleCache] = useState<Record<string, MediaItem>>(() => loadTitleCache());
   const [continueProgress, setContinueProgress] = useState<Record<string, ContinueProgressEntry>>(() =>
     loadContinueProgress()
@@ -247,9 +253,22 @@ export default function App() {
   const [tvOverlayOpen, setTvOverlayOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const path = window.location.pathname.replace(/\/+$/, '') || '/';
-    return path === '/' && isLikelyTvScreen();
+    return (path === '/' || path === '/tv') && detectTvBrowser(loadTvModePreference());
   });
-  const prevLargeScreenRef = useRef<boolean>(isLikelyTvScreen());
+  const prevLargeScreenRef = useRef<boolean>(
+    typeof window !== 'undefined' && detectTvBrowser(loadTvModePreference())
+  );
+  const tvBackHandlerRef = useRef<(() => boolean) | null>(null);
+
+  const openTvMode = useCallback(() => {
+    saveTvModePreference('tv');
+    setTvOverlayOpen(true);
+  }, []);
+
+  const closeTvMode = useCallback(() => {
+    saveTvModePreference('standard');
+    setTvOverlayOpen(false);
+  }, []);
 
   // Firebase Cloud Account Sync state
   const [user, setUser] = useState<User | null>(null);
@@ -396,11 +415,35 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  // Load Studio & Origin Hub shelf on Home
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    setStudioHubLoading(true);
+    void fetchDiscoverHub(activeStudioHub, controller.signal)
+      .then((items) => {
+        if (cancelled) return;
+        rememberTitles(items);
+        setStudioHubItems(items);
+      })
+      .catch(() => {
+        if (!cancelled) setStudioHubItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setStudioHubLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeStudioHub, rememberTitles]);
+
   // Fetch category feed when browseType or browse filter state changes
   const isBrowseActive =
     browseType !== 'All' ||
     homeTrendingBrowse ||
     homeGenre !== 'All' ||
+    homeOrigin !== 'All' ||
     homeExplicit !== 'All' ||
     homeYear !== 'All' ||
     Number(homeRating) > 0 ||
@@ -424,6 +467,16 @@ export default function App() {
           if (cancelled) return;
           combined = [...base, ...explicit];
         }
+        if (homeOrigin !== 'All' && browseType !== 'Anime') {
+          try {
+            const langItems = await fetchLanguageDiscover(homeOrigin, browseType, controller.signal);
+            if (!cancelled && langItems.length) {
+              combined = mergeApiFeedItems(combined, langItems);
+            }
+          } catch {
+            // Keep base category feed if discover language fetch fails
+          }
+        }
         rememberTitles(combined);
         setCategoryItems(combined);
       } catch {
@@ -436,7 +489,7 @@ export default function App() {
       cancelled = true;
       controller.abort();
     };
-  }, [isBrowseActive, browseType, homeExplicit, rememberTitles]);
+  }, [isBrowseActive, browseType, homeExplicit, homeOrigin, rememberTitles]);
 
   // Live Debounced Search
   useEffect(() => {
@@ -585,6 +638,7 @@ export default function App() {
     homeTrendingBrowse ||
     browseType !== 'All' ||
     homeGenre !== 'All' ||
+    homeOrigin !== 'All' ||
     homeExplicit !== 'All' ||
     homeYear !== 'All' ||
     Number(homeRating) > 0 ||
@@ -596,8 +650,10 @@ export default function App() {
 
     const list = allBrowsePool.filter((item) => {
       const tags = (item.genres || []).map((g) => g.toLowerCase());
+      const itemOrigin = item.originLanguage || (item.kind === 'Anime' ? 'ja' : '');
       const typeMatch = browseType === 'All' || item.kind === browseType;
       const genreMatch = homeGenre === 'All' || tags.includes(homeGenre.toLowerCase());
+      const originMatch = homeOrigin === 'All' || itemOrigin === homeOrigin;
       const yearMatch = homeYear === 'All' || String(item.year) === homeYear;
       const ratingMatch = Number(homeRating) === 0 || Number(item.rating || 0) >= Number(homeRating);
 
@@ -613,7 +669,7 @@ export default function App() {
             (homeExplicit === 'Adult' && isAdult)
           : !isAdult && !hasHentai);
 
-      return typeMatch && genreMatch && yearMatch && ratingMatch && explicitMatch;
+      return typeMatch && genreMatch && originMatch && yearMatch && ratingMatch && explicitMatch;
     });
 
     const sorted = [...list];
@@ -625,20 +681,22 @@ export default function App() {
       sorted.sort((a, b) => a.title.localeCompare(b.title));
     }
     return sorted;
-  }, [isFilteringHome, allBrowsePool, browseType, homeGenre, homeYear, homeRating, homeExplicit, homeSort]);
+  }, [isFilteringHome, allBrowsePool, browseType, homeGenre, homeOrigin, homeYear, homeRating, homeExplicit, homeSort]);
 
   // Reset page when filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [homeTrendingBrowse, browseType, homeGenre, homeExplicit, homeYear, homeRating, homeSort]);
+  }, [homeTrendingBrowse, browseType, homeGenre, homeOrigin, homeExplicit, homeYear, homeRating, homeSort]);
 
   const filteredSearchItems = useMemo(() => {
     const minRating = Number(searchRating) || 0;
     const list = searchItems.filter((item) => {
       const genres = (item.genres || []).map((x) => x.toLowerCase());
+      const itemOrigin = item.originLanguage || (item.kind === 'Anime' ? 'ja' : '');
       return (
         !isAdultAnimeItem(item) &&
         (searchGenre === 'All' || genres.includes(searchGenre.toLowerCase())) &&
+        (searchOrigin === 'All' || itemOrigin === searchOrigin) &&
         (searchYear === 'All' || String(item.year) === searchYear) &&
         (!minRating || Number(item.rating || 0) >= minRating)
       );
@@ -651,7 +709,7 @@ export default function App() {
       list.sort((a, b) => a.title.localeCompare(b.title));
     }
     return list;
-  }, [searchItems, searchGenre, searchYear, searchRating, searchSort]);
+  }, [searchItems, searchGenre, searchOrigin, searchYear, searchRating, searchSort]);
 
   // Continue watching entries
   const continueEntries = useMemo(() => {
@@ -776,13 +834,36 @@ export default function App() {
   }, []);
 
   const becauseYouWatched = useMemo(() => {
+    const lovedTitles: string[] = [];
+    const likedTitles: string[] = [];
+    const dislikedTitles = new Set<string>();
+    const genreAffinity = new Map<string, number>();
+
+    for (const [title, reaction] of Object.entries(personalRatings)) {
+      if (reaction === 'love') lovedTitles.push(title);
+      else if (reaction === 'like') likedTitles.push(title);
+      else if (reaction === 'dislike') dislikedTitles.add(title);
+
+      const ratedItem = libraryLookup.get(title);
+      if (ratedItem?.genres?.length) {
+        const delta = reaction === 'love' ? 2 : reaction === 'like' ? 1 : -2.5;
+        for (const g of ratedItem.genres) {
+          const key = g.toLowerCase();
+          genreAffinity.set(key, (genreAffinity.get(key) || 0) + delta);
+        }
+      }
+    }
+
     const candidateAnchorTitles = [
+      ...lovedTitles.reverse(),
+      ...likedTitles.reverse(),
       ...continueEntries.map((entry) => entry.title),
       ...[...historySet].reverse(),
       ...[...favoritesSet].reverse(),
     ];
     let anchor: MediaItem | undefined;
     for (const title of candidateAnchorTitles) {
+      if (dislikedTitles.has(title)) continue;
       const candidate = libraryLookup.get(title);
       if (candidate && candidate.genres && candidate.genres.length > 0 && !isAdultAnimeItem(candidate)) {
         anchor = candidate;
@@ -796,6 +877,7 @@ export default function App() {
       anchor.title,
       ...watchingSet,
       ...historySet,
+      ...dislikedTitles,
     ]);
     const pool = mergeApiFeedItems(
       [...tmdbItems, ...topRatedItems, ...newAndAiringItems],
@@ -805,28 +887,39 @@ export default function App() {
     const scored = pool
       .filter((item) => !isAdultAnimeItem(item) && !watchedOrSaved.has(item.title))
       .map((item) => {
-        const overlap = (item.genres || []).reduce(
-          (acc, g) => acc + (anchorGenres.has(g.toLowerCase()) ? 1 : 0),
-          0
-        );
+        const genres = (item.genres || []).map((g) => g.toLowerCase());
+        const overlap = genres.reduce((acc, g) => acc + (anchorGenres.has(g) ? 1 : 0), 0);
+        const affinityBoost = genres.reduce((acc, g) => acc + (genreAffinity.get(g) || 0), 0);
         const sameKindBonus = item.kind === anchor!.kind ? 2 : 0;
         const ratingScore = Number(item.rating || 0) * 0.25;
         return {
           item,
           overlap,
-          score: overlap * 3 + sameKindBonus + ratingScore,
+          score: overlap * 3 + affinityBoost + sameKindBonus + ratingScore,
         };
       })
-      .filter((entry) => entry.overlap > 0)
+      .filter((entry) => entry.overlap > 0 && entry.score > 0)
       .sort((a, b) => b.score - a.score)
       .map((entry) => entry.item);
 
     if (scored.length < 3) return null;
     return {
       anchor,
+      labelPrefix: personalRatings[anchor.title] === 'love' ? 'Because you loved' : 'Because you watched',
       items: scored.slice(0, 6),
     };
-  }, [continueEntries, historySet, favoritesSet, libraryLookup, watchingSet, tmdbItems, topRatedItems, newAndAiringItems, animeItems]);
+  }, [
+    personalRatings,
+    continueEntries,
+    historySet,
+    favoritesSet,
+    libraryLookup,
+    watchingSet,
+    tmdbItems,
+    topRatedItems,
+    newAndAiringItems,
+    animeItems,
+  ]);
 
   // Collection toggles
   const toggleCollection = useCallback(
@@ -846,6 +939,138 @@ export default function App() {
       });
     },
     [rememberTitles, showToast]
+  );
+
+  // Personal Ratings & Custom Lists Handlers
+  const handleRateTitle = useCallback(
+    (item: MediaItem, reaction: PersonalReaction | null) => {
+      rememberTitles([item]);
+      setPersonalRatings((prev) => {
+        const next = { ...prev };
+        if (!reaction) {
+          delete next[item.title];
+        } else {
+          next[item.title] = reaction;
+        }
+        savePersonalRatings(next);
+        return next;
+      });
+      showToast(
+        reaction === 'love'
+          ? `Loved ${item.title} · Recommendations updated`
+          : reaction === 'like'
+            ? `Liked ${item.title} · Recommendations updated`
+            : reaction === 'dislike'
+              ? `Marked Not for me · Hidden from recommendations`
+              : 'Rating removed'
+      );
+    },
+    [rememberTitles, showToast]
+  );
+
+  const handleCreateCustomList = useCallback(
+    (rawName: string, initialItem?: MediaItem) => {
+      const name = rawName.trim().slice(0, 60);
+      if (!name) return;
+      if (initialItem) rememberTitles([initialItem]);
+      setCustomLists((prev) => {
+        const dup = prev.find((l) => l.name.toLowerCase() === name.toLowerCase());
+        if (dup) {
+          if (initialItem && !dup.items.includes(initialItem.title)) {
+            const updated = prev.map((l) =>
+              l.id === dup.id
+                ? { ...l, items: [initialItem.title, ...l.items].slice(0, 250), updatedAt: Date.now() }
+                : l
+            );
+            saveCustomLists(updated);
+            showToast(`Added to "${dup.name}"`);
+            return updated;
+          }
+          showToast(`List "${dup.name}" already exists`);
+          return prev;
+        }
+        const now = Date.now();
+        const newList: CustomUserList = {
+          id: `list-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          items: initialItem ? [initialItem.title] : [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        const next = [newList, ...prev].slice(0, 30);
+        saveCustomLists(next);
+        showToast(initialItem ? `Created "${name}" and added title` : `Created list "${name}"`);
+        return next;
+      });
+    },
+    [rememberTitles, showToast]
+  );
+
+  const handleToggleCustomList = useCallback(
+    (listId: string, item: MediaItem) => {
+      rememberTitles([item]);
+      setCustomLists((prev) => {
+        let feedback = '';
+        const next = prev.map((list) => {
+          if (list.id !== listId) return list;
+          const exists = list.items.includes(item.title);
+          const nextItems = exists
+            ? list.items.filter((t) => t !== item.title)
+            : [item.title, ...list.items].slice(0, 250);
+          feedback = exists ? `Removed from "${list.name}"` : `Added to "${list.name}"`;
+          return { ...list, items: nextItems, updatedAt: Date.now() };
+        });
+        saveCustomLists(next);
+        if (feedback) showToast(feedback);
+        return next;
+      });
+    },
+    [rememberTitles, showToast]
+  );
+
+  const handleRenameCustomList = useCallback(
+    (listId: string, nextRawName: string) => {
+      const clean = nextRawName.trim().slice(0, 60);
+      if (!clean) return;
+      setCustomLists((prev) => {
+        const next = prev.map((list) =>
+          list.id === listId ? { ...list, name: clean, updatedAt: Date.now() } : list
+        );
+        saveCustomLists(next);
+        return next;
+      });
+      showToast(`Renamed list to "${clean}"`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomList = useCallback(
+    (listId: string) => {
+      setCustomLists((prev) => {
+        const target = prev.find((l) => l.id === listId);
+        const next = prev.filter((l) => l.id !== listId);
+        saveCustomLists(next);
+        if (target) showToast(`Deleted "${target.name}"`);
+        return next;
+      });
+    },
+    [showToast]
+  );
+
+  const handleRemoveFromCustomList = useCallback(
+    (listId: string, title: string) => {
+      setCustomLists((prev) => {
+        const next = prev.map((list) =>
+          list.id === listId
+            ? { ...list, items: list.items.filter((t) => t !== title), updatedAt: Date.now() }
+            : list
+        );
+        saveCustomLists(next);
+        return next;
+      });
+      showToast('Removed from list');
+    },
+    [showToast]
   );
 
   const removeFromLibraryTab = useCallback(
@@ -1022,6 +1247,8 @@ export default function App() {
     continueProgress: {},
     watchedEpisodes: {},
     titleCache: {},
+    ratings: {},
+    customLists: [],
   });
   latestLocalSnapshotRef.current = {
     watching: [...watchingSet],
@@ -1031,6 +1258,8 @@ export default function App() {
     continueProgress,
     watchedEpisodes: watchedMap,
     titleCache,
+    ratings: personalRatings,
+    customLists,
   };
 
   useEffect(() => {
@@ -1089,6 +1318,8 @@ export default function App() {
                   continueProgress: {},
                   watchedEpisodes: {},
                   titleCache: {},
+                  ratings: {},
+                  customLists: [],
                 }
               );
               const boundedMerged = fb.buildBoundedCloudPayload(merged);
@@ -1108,6 +1339,8 @@ export default function App() {
               saveContinueProgress(boundedMerged.continueProgress);
               saveEpisodeWatchState(boundedMerged.watchedEpisodes);
               saveTitleCache(boundedMerged.titleCache);
+              savePersonalRatings(boundedMerged.ratings);
+              saveCustomLists(boundedMerged.customLists);
 
               setWatchingSet(wSet);
               setLaterSet(lSet);
@@ -1116,6 +1349,8 @@ export default function App() {
               setContinueProgress(boundedMerged.continueProgress);
               setWatchedMap(boundedMerged.watchedEpisodes);
               setTitleCache(boundedMerged.titleCache);
+              setPersonalRatings(boundedMerged.ratings);
+              setCustomLists(boundedMerged.customLists);
 
               if (!remote || mergedSig !== remoteSig) {
                 void fb
@@ -1156,6 +1391,8 @@ export default function App() {
             saveList('history', hSet);
             saveContinueProgress(boundedRemote.continueProgress);
             saveEpisodeWatchState(boundedRemote.watchedEpisodes);
+            savePersonalRatings(boundedRemote.ratings);
+            saveCustomLists(boundedRemote.customLists);
             setTitleCache((prev) => {
               const combined = { ...prev, ...boundedRemote.titleCache };
               saveTitleCache(combined);
@@ -1168,6 +1405,8 @@ export default function App() {
             setHistorySet(hSet);
             setContinueProgress(boundedRemote.continueProgress);
             setWatchedMap(boundedRemote.watchedEpisodes);
+            setPersonalRatings(boundedRemote.ratings);
+            setCustomLists(boundedRemote.customLists);
             setCloudSyncing(false);
           },
           () => {
@@ -1196,6 +1435,8 @@ export default function App() {
       continueProgress,
       watchedEpisodes: watchedMap,
       titleCache,
+      ratings: personalRatings,
+      customLists,
     };
 
     const timer = window.setTimeout(() => {
@@ -1222,7 +1463,19 @@ export default function App() {
     }, 900);
 
     return () => window.clearTimeout(timer);
-  }, [user, watchingSet, laterSet, favoritesSet, historySet, continueProgress, watchedMap, titleCache, showToast]);
+  }, [
+    user,
+    watchingSet,
+    laterSet,
+    favoritesSet,
+    historySet,
+    continueProgress,
+    watchedMap,
+    titleCache,
+    personalRatings,
+    customLists,
+    showToast,
+  ]);
 
   const handleSignIn = useCallback(async () => {
     setAuthBusy(true);
@@ -1362,9 +1615,25 @@ export default function App() {
         if (!prev) return prev;
         const repSeason = Number(pos.season);
         const repEp = Number(pos.episode);
+        const hasRepSeason = Number.isFinite(repSeason) && repSeason > 0;
+        const hasRepEp = Number.isFinite(repEp) && repEp > 0;
+
+        if (hasRepEp) {
+          const sameSeason =
+            prev.kind !== 'Series' || !hasRepSeason || repSeason === prev.season;
+          const matchesCurrent = sameSeason && repEp === prev.episode;
+          const isSequentialAdvance =
+            sameSeason && repEp === prev.episode + 1 && prev.watchedSeconds >= 20;
+          if (!matchesCurrent && !isSequentialAdvance) {
+            return prev;
+          }
+        } else if (prev.kind === 'Series' && hasRepSeason && repSeason !== prev.season) {
+          return prev;
+        }
+
         const nextSeason =
-          prev.kind === 'Series' && Number.isFinite(repSeason) && repSeason > 0 ? repSeason : prev.season;
-        const nextEp = Number.isFinite(repEp) && repEp > 0 ? repEp : prev.episode;
+          prev.kind === 'Series' && hasRepSeason ? repSeason : prev.season;
+        const nextEp = hasRepEp ? repEp : prev.episode;
         const changed = nextSeason !== prev.season || nextEp !== prev.episode;
 
         let nextWatched = changed ? 0 : prev.watchedSeconds;
@@ -1413,6 +1682,8 @@ export default function App() {
       continueProgress,
       watchedEpisodes: watchedMap,
       titleCache,
+      ratings: personalRatings,
+      customLists,
     });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1424,7 +1695,18 @@ export default function App() {
     link.remove();
     URL.revokeObjectURL(url);
     showToast('Library backup exported');
-  }, [watchingSet, laterSet, favoritesSet, historySet, continueProgress, watchedMap, titleCache, showToast]);
+  }, [
+    watchingSet,
+    laterSet,
+    favoritesSet,
+    historySet,
+    continueProgress,
+    watchedMap,
+    titleCache,
+    personalRatings,
+    customLists,
+    showToast,
+  ]);
 
   const handleImportBackup = useCallback(
     async (file: File) => {
@@ -1475,11 +1757,42 @@ export default function App() {
           return next;
         });
 
+        if (payload.ratings && Object.keys(payload.ratings).length > 0) {
+          setPersonalRatings((prev) => {
+            const next = { ...prev, ...payload.ratings };
+            savePersonalRatings(next);
+            return next;
+          });
+        }
+
+        if (payload.customLists && payload.customLists.length > 0) {
+          setCustomLists((prev) => {
+            const map = new Map<string, CustomUserList>();
+            for (const l of prev) map.set(l.id, l);
+            for (const incoming of payload.customLists || []) {
+              const existing = map.get(incoming.id);
+              if (!existing) {
+                map.set(incoming.id, incoming);
+              } else {
+                const mergedItems = [...new Set([...existing.items, ...incoming.items])].slice(0, 250);
+                map.set(incoming.id, {
+                  ...(incoming.updatedAt >= existing.updatedAt ? incoming : existing),
+                  items: mergedItems,
+                });
+              }
+            }
+            const next = [...map.values()].slice(0, 30);
+            saveCustomLists(next);
+            return next;
+          });
+        }
+
         const restoredCount = new Set([
           ...payload.lists.watching,
           ...payload.lists.later,
           ...payload.lists.favorites,
           ...payload.lists.history,
+          ...(payload.customLists || []).flatMap((l) => l.items),
         ]).size;
         showToast(
           restoredCount > 0
@@ -1498,9 +1811,11 @@ export default function App() {
     setSearchQuery('');
     setSearchPageActive(false);
     setSearchType('All');
+    setSearchOrigin('All');
     setBrowseType('All');
     setHomeTrendingBrowse(false);
     setHomeGenre('All');
+    setHomeOrigin('All');
     setHomeExplicit('All');
     setHomeYear('All');
     setHomeRating('0');
@@ -1518,6 +1833,7 @@ export default function App() {
     setBrowseType(kind);
     setHomeTrendingBrowse(false);
     setHomeGenre('All');
+    setHomeOrigin('All');
     setHomeExplicit('All');
     setHomeYear('All');
     setHomeRating('0');
@@ -1544,6 +1860,7 @@ export default function App() {
     if (values.query) {
       setRecentSearches(saveRecentSearch(values.query));
       setSearchGenre(values.genre);
+      setSearchOrigin(values.type === 'Anime' ? 'All' : values.origin || 'All');
       setSearchYear('All');
       pendingSearchYearRef.current = values.year;
       setSearchRating(values.rating);
@@ -1558,6 +1875,7 @@ export default function App() {
     setBrowseType(values.type);
     setHomeTrendingBrowse(false);
     setHomeGenre(values.genre);
+    setHomeOrigin(values.type === 'Anime' ? 'All' : values.origin || 'All');
     setHomeYear(values.year || 'All');
     setHomeRating(values.rating);
     setHomeSort(values.sort);
@@ -1565,12 +1883,12 @@ export default function App() {
     setViewMode('home');
   };
 
-  const handleSurpriseMe = useCallback(() => {
+  const pickSurpriseTitle = useCallback((): MediaItem | null => {
     const activePool = isFilteringHome && filteredBrowseItems.length > 0 ? filteredBrowseItems : allBrowsePool;
     const safePool = activePool.filter((item) => !isAdultAnimeItem(item) && (item.poster || item.backdrop));
     if (safePool.length === 0) {
       showToast('Titles are still loading. Try again in a moment.');
-      return;
+      return null;
     }
     const acclaimed = safePool.filter((item) => Number(item.rating || 0) >= 7.0);
     const basePool = acclaimed.length >= 4 ? acclaimed : safePool;
@@ -1578,12 +1896,18 @@ export default function App() {
       basePool.length > 1
         ? basePool.filter((item) => item.title !== lastSurpriseTitleRef.current)
         : basePool;
-    const pick = filteredRepeat[Math.floor(Math.random() * filteredRepeat.length)];
-    if (!pick) return;
-    lastSurpriseTitleRef.current = pick.title;
-    openDetails(pick);
-    showToast(`Surprise pick: ${pick.title}`);
-  }, [isFilteringHome, filteredBrowseItems, allBrowsePool, openDetails, showToast]);
+    const pick = filteredRepeat[Math.floor(Math.random() * filteredRepeat.length)] || null;
+    if (pick) {
+      lastSurpriseTitleRef.current = pick.title;
+      showToast(`Surprise pick: ${pick.title}`);
+    }
+    return pick;
+  }, [isFilteringHome, filteredBrowseItems, allBrowsePool, showToast]);
+
+  const handleSurpriseMe = useCallback(() => {
+    const pick = pickSurpriseTitle();
+    if (pick) openDetails(pick);
+  }, [pickSurpriseTitle, openDetails]);
 
   // Pagination logic for browse mode
   const canLoadMoreCategory = useMemo(() => {
@@ -1673,16 +1997,19 @@ export default function App() {
       setAdvancedOpen(false);
       return true;
     }
-    if (tvOverlayOpen) {
-      setTvOverlayOpen(false);
-      return true;
-    }
     if (viewMode === 'player') {
       handlePlayerBack();
       return true;
     }
     if (viewMode === 'detail') {
       closeDetails();
+      return true;
+    }
+    if (tvOverlayOpen) {
+      if (tvBackHandlerRef.current?.()) {
+        return true;
+      }
+      closeTvMode();
       return true;
     }
     if (viewMode === 'library' || viewMode === 'legal' || viewMode === 'not-found') {
@@ -1694,6 +2021,7 @@ export default function App() {
       setSearchPageActive(false);
       setSearchType('All');
       setSearchGenre('All');
+      setSearchOrigin('All');
       setSearchYear('All');
       setSearchRating('0');
       setSearchSort('relevance');
@@ -1709,6 +2037,7 @@ export default function App() {
     trailerItem,
     advancedOpen,
     tvOverlayOpen,
+    closeTvMode,
     viewMode,
     handlePlayerBack,
     closeDetails,
@@ -1717,92 +2046,27 @@ export default function App() {
     isFilteringHome,
   ]);
 
-  useSpatialNavigation(handleSpatialBack);
+  useSpatialNavigation(handleSpatialBack, openTvMode);
 
   useEffect(() => {
-    const mq = window.matchMedia('(min-width: 1280px)');
-    const onChange = (e: MediaQueryListEvent) => {
+    const mq = window.matchMedia('(min-width: 640px)');
+    const evaluate = () => {
       const wasTv = prevLargeScreenRef.current;
-      const isTv = e.matches && isLikelyTvScreen();
+      const isTv = mq.matches && detectTvBrowser(loadTvModePreference());
       prevLargeScreenRef.current = isTv;
       if (!wasTv && isTv && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
         setTvOverlayOpen(true);
-      } else if (!e.matches) {
+      } else if (!mq.matches) {
         setTvOverlayOpen(false);
       }
     };
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
+    mq.addEventListener('change', evaluate);
+    window.addEventListener('resize', evaluate);
+    return () => {
+      mq.removeEventListener('change', evaluate);
+      window.removeEventListener('resize', evaluate);
+    };
   }, [viewMode, isSearchActive, isFilteringHome]);
-
-  const focusSectionCard = useCallback((sectionEl: HTMLElement | null) => {
-    if (!sectionEl) return;
-    document.documentElement.setAttribute('data-input-mode', 'keyboard');
-    sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    window.setTimeout(() => {
-      const card =
-        sectionEl.querySelector<HTMLElement>('[data-spatial-card="true"]') ||
-        sectionEl.querySelector<HTMLElement>('button:not(:disabled)');
-      card?.focus({ preventScroll: true });
-    }, 180);
-  }, []);
-
-  const handleTvJumpContinue = useCallback(() => {
-    setTvOverlayOpen(false);
-    setSearchQuery('');
-    setSearchPageActive(false);
-    setBrowseType('All');
-    setHomeTrendingBrowse(false);
-    setHomeGenre('All');
-    setHomeExplicit('All');
-    setHomeYear('All');
-    setHomeRating('0');
-    setHomeSort('trending');
-    setDetailStack([]);
-    setCurrentPlayerTitle(null);
-
-    if (continueEntries.length > 0) {
-      setViewMode('home');
-      window.setTimeout(() => {
-        focusSectionCard(continueSectionRef.current);
-      }, 90);
-    } else {
-      setActiveLibraryTab(laterSet.size > 0 && watchingSet.size === 0 ? 'later' : 'watching');
-      setViewMode('library');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  }, [continueEntries.length, focusSectionCard, laterSet.size, watchingSet.size]);
-
-  const handleTvJumpTrending = useCallback(() => {
-    setTvOverlayOpen(false);
-    setSearchQuery('');
-    setSearchPageActive(false);
-    setBrowseType('All');
-    setHomeTrendingBrowse(false);
-    setHomeGenre('All');
-    setHomeExplicit('All');
-    setHomeYear('All');
-    setHomeRating('0');
-    setHomeSort('trending');
-    setDetailStack([]);
-    setCurrentPlayerTitle(null);
-    setViewMode('home');
-    window.setTimeout(() => {
-      focusSectionCard(trendingSectionRef.current);
-    }, 90);
-  }, [focusSectionCard]);
-
-  const handleTvJumpSearch = useCallback(() => {
-    setTvOverlayOpen(false);
-    setDetailStack([]);
-    setCurrentPlayerTitle(null);
-    if (viewMode !== 'home') {
-      setViewMode('home');
-    }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-    document.documentElement.setAttribute('data-input-mode', 'keyboard');
-    setFocusSearchNonce((n) => n + 1);
-  }, [viewMode]);
 
   // Real History API URL Routing & Cold-Load Deep-Link Hydration
   const routeAbortRef = useRef<AbortController | null>(null);
@@ -1932,10 +2196,22 @@ export default function App() {
         setBrowseType('All');
         setHomeTrendingBrowse(false);
         setHomeGenre('All');
+        setHomeOrigin('All');
         setHomeExplicit('All');
         setHomeYear('All');
         setHomeRating('0');
         setHomeSort('trending');
+      } else if (path === '/tv') {
+        setViewMode('home');
+        setBrowseType('All');
+        setHomeTrendingBrowse(false);
+        setHomeGenre('All');
+        setHomeOrigin('All');
+        setHomeExplicit('All');
+        setHomeYear('All');
+        setHomeRating('0');
+        setHomeSort('trending');
+        setTvOverlayOpen(true);
       } else if (path === '/movies') {
         setViewMode('home');
         setBrowseType('Film');
@@ -2032,6 +2308,16 @@ export default function App() {
     } else if (browseType === 'Anime') {
       nextUrl = '/anime';
       nextTitle = 'Anime · DIYNOSK';
+    } else if (tvOverlayOpen && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
+      if (window.location.pathname === '/tv') {
+        nextUrl = '/tv';
+      }
+      nextTitle = 'DIYNOSK TV · Films, Series & Anime';
+    }
+
+    const currentSearch = window.location.search;
+    if (nextUrl === '/' && /^\?tv=(?:0|1|true|false)\b/i.test(currentSearch)) {
+      nextUrl = `/${currentSearch}`;
     }
 
     document.title = nextTitle;
@@ -2082,31 +2368,46 @@ export default function App() {
     currentDetailItem,
     activeLibraryTab,
     isSearchActive,
+    isFilteringHome,
     searchQuery,
     searchType,
     browseType,
+    tvOverlayOpen,
   ]);
+
+  const originHeadingLabel =
+    homeOrigin !== 'All'
+      ? ORIGIN_LANGUAGE_OPTIONS.find((opt) => opt.value === homeOrigin)?.label || ''
+      : '';
 
   const browseHeadingLabel =
     browseType === 'Film'
-      ? 'Movies'
+      ? originHeadingLabel
+        ? `${originHeadingLabel} Movies`
+        : 'Movies'
       : browseType === 'Series'
-        ? 'Series'
+        ? originHeadingLabel
+          ? `${originHeadingLabel} Series`
+          : 'Series'
         : browseType === 'Anime'
           ? 'Anime'
-          : homeTrendingBrowse && homeGenre === 'All'
-            ? 'Trending this week'
-            : homeGenre !== 'All'
-              ? homeGenre
-              : 'Browse titles';
+          : originHeadingLabel
+            ? originHeadingLabel
+            : homeTrendingBrowse && homeGenre === 'All'
+              ? 'Trending this week'
+              : homeGenre !== 'All'
+                ? homeGenre
+                : 'Browse titles';
+
+  const tvActive = tvOverlayOpen && !routeHydrating && viewMode !== 'player' && viewMode !== 'detail';
 
   return (
     <div
       className={`min-h-screen flex flex-col bg-[#070709] text-[#f4f1f0] ${
-        viewMode !== 'player' && viewMode !== 'detail' ? 'pb-[76px] md:pb-0' : ''
+        !tvActive && viewMode !== 'player' && viewMode !== 'detail' ? 'pb-[76px] md:pb-0' : ''
       }`}
     >
-      {viewMode !== 'player' && viewMode !== 'detail' && (
+      {!tvActive && viewMode !== 'player' && viewMode !== 'detail' && (
         <TopBar
           activeView={topBarActiveView}
           browseType={browseType}
@@ -2155,6 +2456,7 @@ export default function App() {
             setBrowseType(pick.type);
             setHomeTrendingBrowse(Boolean(pick.trendingBrowse));
             setHomeGenre(pick.genre || 'All');
+            setHomeOrigin('All');
             setHomeExplicit('All');
             setHomeYear('All');
             setHomeRating('0');
@@ -2165,7 +2467,7 @@ export default function App() {
           }}
           onOpenAdvancedSearch={() => setAdvancedOpen(true)}
           focusSearchNonce={focusSearchNonce}
-          onOpenTvMode={() => setTvOverlayOpen(true)}
+          onOpenTvMode={openTvMode}
         />
       )}
 
@@ -2179,7 +2481,7 @@ export default function App() {
       )}
 
       {/* Main Browse / Home / Search View */}
-      {viewMode === 'home' && (
+      {!tvActive && viewMode === 'home' && (
         <main className="flex-1">
           {!isSearchActive && !isFilteringHome && (
             <HeroShowcase
@@ -2213,6 +2515,7 @@ export default function App() {
                       setSearchPageActive(false);
                       setSearchType('All');
                       setSearchGenre('All');
+                      setSearchOrigin('All');
                       setSearchYear('All');
                       setSearchRating('0');
                       setSearchSort('relevance');
@@ -2227,10 +2530,15 @@ export default function App() {
                 <FilterBar
                   mode="search"
                   typeValue={searchType}
-                  onTypeChange={setSearchType}
+                  onTypeChange={(next) => {
+                    setSearchType(next);
+                    if (next === 'Anime') setSearchOrigin('All');
+                  }}
                   genre={searchGenre}
                   genres={GENRES}
                   onGenreChange={setSearchGenre}
+                  origin={searchOrigin}
+                  onOriginChange={setSearchOrigin}
                   year={searchYear}
                   years={searchYears}
                   onYearChange={setSearchYear}
@@ -2241,6 +2549,7 @@ export default function App() {
                   hasActiveFilters={
                     searchType !== 'All' ||
                     searchGenre !== 'All' ||
+                    searchOrigin !== 'All' ||
                     searchYear !== 'All' ||
                     Number(searchRating) > 0 ||
                     searchSort !== 'relevance'
@@ -2248,6 +2557,7 @@ export default function App() {
                   onReset={() => {
                     setSearchType('All');
                     setSearchGenre('All');
+                    setSearchOrigin('All');
                     setSearchYear('All');
                     setSearchRating('0');
                     setSearchSort('relevance');
@@ -2273,7 +2583,9 @@ export default function App() {
                         priority={idx < 6 ? 'high' : 'lazy'}
                         isFavorite={favoritesSet.has(item.title)}
                         isLater={laterSet.has(item.title)}
+                        personalRating={personalRatings[item.title]}
                         onOpenDetails={openDetails}
+                        onQuickPlay={(it) => openPlayer(it)}
                         onToggleFavorite={(t) => toggleCollection('favorites', t)}
                         onToggleLater={(t) => toggleCollection('later', t)}
                       />
@@ -2364,12 +2676,18 @@ export default function App() {
                           setBrowseType(next);
                           setHomeTrendingBrowse(false);
                         }
+                        if (next === 'Anime') setHomeOrigin('All');
                         if (next !== 'Anime') setHomeExplicit('All');
                         setCurrentPage(1);
                       }}
                       genre={homeGenre}
                       genres={GENRES}
                       onGenreChange={setHomeGenre}
+                      origin={homeOrigin}
+                      onOriginChange={(val) => {
+                        setHomeOrigin(val);
+                        setCurrentPage(1);
+                      }}
                       year={homeYear}
                       years={browseYears}
                       onYearChange={setHomeYear}
@@ -2381,6 +2699,7 @@ export default function App() {
                       onExplicitChange={setHomeExplicit}
                       hasActiveFilters={
                         homeGenre !== 'All' ||
+                        homeOrigin !== 'All' ||
                         homeExplicit !== 'All' ||
                         homeYear !== 'All' ||
                         Number(homeRating) > 0 ||
@@ -2388,6 +2707,7 @@ export default function App() {
                       }
                       onReset={() => {
                         setHomeGenre('All');
+                        setHomeOrigin('All');
                         setHomeExplicit('All');
                         setHomeYear('All');
                         setHomeRating('0');
@@ -2414,7 +2734,9 @@ export default function App() {
                             priority={idx < 6 ? 'high' : 'lazy'}
                             isFavorite={favoritesSet.has(item.title)}
                             isLater={laterSet.has(item.title)}
+                            personalRating={personalRatings[item.title]}
                             onOpenDetails={openDetails}
+                            onQuickPlay={(it) => openPlayer(it)}
                             onToggleFavorite={(t) => toggleCollection('favorites', t)}
                             onToggleLater={(t) => toggleCollection('later', t)}
                           />
@@ -2596,7 +2918,9 @@ export default function App() {
                               priority="high"
                               isFavorite={favoritesSet.has(item.title)}
                               isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
                               onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
                               onToggleFavorite={(t) => toggleCollection('favorites', t)}
                               onToggleLater={(t) => toggleCollection('later', t)}
                             />
@@ -2605,16 +2929,19 @@ export default function App() {
                       </section>
                     )}
 
-                    {/* Personalized "Because You Watched …" Shelf */}
+                    {/* Personalized "Because You Watched / Loved …" Shelf */}
                     {becauseYouWatched && (
-                      <section aria-label={`Because you watched ${becauseYouWatched.anchor.title}`} className="home-section">
+                      <section
+                        aria-label={`${becauseYouWatched.labelPrefix} ${becauseYouWatched.anchor.title}`}
+                        className="home-section"
+                      >
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                           <div className="flex min-w-0 items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white truncate">
-                              Because you watched {becauseYouWatched.anchor.title}
+                              {becauseYouWatched.labelPrefix} {becauseYouWatched.anchor.title}
                             </h2>
                             <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a] shrink-0">
-                              Matched by genre
+                              Matched to your ratings &amp; watch history
                             </span>
                           </div>
                           <button
@@ -2634,7 +2961,9 @@ export default function App() {
                               item={item}
                               isFavorite={favoritesSet.has(item.title)}
                               isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
                               onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
                               onToggleFavorite={(t) => toggleCollection('favorites', t)}
                               onToggleLater={(t) => toggleCollection('later', t)}
                             />
@@ -2697,7 +3026,9 @@ export default function App() {
                                 rank={idx + 1}
                                 isFavorite={favoritesSet.has(item.title)}
                                 isLater={laterSet.has(item.title)}
+                                personalRating={personalRatings[item.title]}
                                 onOpenDetails={openDetails}
+                                onQuickPlay={(it) => openPlayer(it)}
                                 onToggleFavorite={(t) => toggleCollection('favorites', t)}
                                 onToggleLater={(t) => toggleCollection('later', t)}
                               />
@@ -2725,6 +3056,7 @@ export default function App() {
                               setHomeTrendingBrowse(true);
                               setBrowseType('All');
                               setHomeGenre('All');
+                              setHomeOrigin('All');
                               setHomeExplicit('All');
                               setHomeYear('All');
                               setHomeRating('0');
@@ -2750,7 +3082,9 @@ export default function App() {
                               }
                               isFavorite={favoritesSet.has(item.title)}
                               isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
                               onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
                               onToggleFavorite={(t) => toggleCollection('favorites', t)}
                               onToggleLater={(t) => toggleCollection('later', t)}
                             />
@@ -2792,7 +3126,9 @@ export default function App() {
                               item={item}
                               isFavorite={favoritesSet.has(item.title)}
                               isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
                               onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
                               onToggleFavorite={(t) => toggleCollection('favorites', t)}
                               onToggleLater={(t) => toggleCollection('later', t)}
                             />
@@ -2800,6 +3136,134 @@ export default function App() {
                         </div>
                       </section>
                     )}
+
+                    {/* Explore by Studio & Origin Hubs */}
+                    <section aria-label="Explore by studio and region" className="home-section">
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex min-w-0 flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-4">
+                          <div className="flex items-baseline gap-3 shrink-0">
+                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
+                              Explore by studio &amp; region
+                            </h2>
+                            <span className="hidden 2xl:inline text-xs xl:text-sm text-[#8e888a]">
+                              {STUDIO_ORIGIN_HUBS.find((h) => h.id === activeStudioHub)?.subtitle}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (activeStudioHub === 'kdrama') {
+                              setSearchQuery('');
+                              setSearchPageActive(false);
+                              setBrowseType('All');
+                              setHomeTrendingBrowse(true);
+                              setHomeGenre('All');
+                              setHomeOrigin('ko');
+                              setHomeExplicit('All');
+                              setHomeYear('All');
+                              setHomeRating('0');
+                              setHomeSort('trending');
+                              setCurrentPage(1);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            } else if (activeStudioHub === 'turkish') {
+                              setSearchQuery('');
+                              setSearchPageActive(false);
+                              setBrowseType('All');
+                              setHomeTrendingBrowse(true);
+                              setHomeGenre('All');
+                              setHomeOrigin('tr');
+                              setHomeExplicit('All');
+                              setHomeYear('All');
+                              setHomeRating('0');
+                              setHomeSort('trending');
+                              setCurrentPage(1);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            } else if (activeStudioHub === 'arabic') {
+                              setSearchQuery('');
+                              setSearchPageActive(false);
+                              setBrowseType('All');
+                              setHomeTrendingBrowse(true);
+                              setHomeGenre('All');
+                              setHomeOrigin('ar');
+                              setHomeExplicit('All');
+                              setHomeYear('All');
+                              setHomeRating('0');
+                              setHomeSort('trending');
+                              setCurrentPage(1);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            } else if (activeStudioHub === 'ghibli' || activeStudioHub === 'mappa') {
+                              handleSelectKind('Anime');
+                            } else if (activeStudioHub === 'a24') {
+                              handleSelectKind('Film');
+                            } else {
+                              handleSelectKind('Series');
+                            }
+                          }}
+                          className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Explore in catalogue →
+                        </button>
+                      </div>
+
+                      <div
+                        role="tablist"
+                        aria-label="Studio and regional hubs"
+                        className="mb-4 flex max-w-full overflow-x-auto no-scrollbar items-center rounded-lg border border-white/[0.08] bg-[#101014] p-1 gap-1"
+                      >
+                        {STUDIO_ORIGIN_HUBS.map((hub) => {
+                          const active = activeStudioHub === hub.id;
+                          return (
+                            <button
+                              key={hub.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              onClick={() => setActiveStudioHub(hub.id)}
+                              className={`min-h-[44px] md:min-h-[34px] rounded-md px-3.5 py-1.5 text-xs xl:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                                active ? 'bg-[#e11d48] text-white' : 'text-[#b5afb2] hover:text-white'
+                              }`}
+                            >
+                              {hub.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {studioHubLoading && studioHubItems.length === 0 ? (
+                        <div
+                          className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6"
+                          aria-busy="true"
+                        >
+                          {Array.from({ length: 6 }, (_, idx) => (
+                            <div
+                              key={idx}
+                              className="aspect-[2/3] w-full rounded-lg border border-white/[0.06] skeleton-shimmer"
+                            />
+                          ))}
+                        </div>
+                      ) : studioHubItems.length > 0 ? (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                          {studioHubItems.slice(0, 12).map((item) => (
+                            <MediaCard
+                              key={`hub-${activeStudioHub}-${item.kind}-${item.id}`}
+                              item={item}
+                              isFavorite={favoritesSet.has(item.title)}
+                              isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
+                              onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
+                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                              onToggleLater={(t) => toggleCollection('later', t)}
+                            />
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="py-6 text-xs xl:text-sm text-[#9e989a]">
+                          No titles available in this hub right now. Try another studio or region.
+                        </p>
+                      )}
+                    </section>
 
                     {/* Curated by Mood / Genre Shelf */}
                     {curatedMoodItems.length > 0 && (
@@ -2856,6 +3320,7 @@ export default function App() {
                               onClick={() => {
                                 setHomeTrendingBrowse(true);
                                 setBrowseType('All');
+                                setHomeOrigin('All');
                                 setHomeExplicit('All');
                                 setHomeYear('All');
                                 if (curatedMood === 'action-scifi') {
@@ -2888,7 +3353,9 @@ export default function App() {
                               item={item}
                               isFavorite={favoritesSet.has(item.title)}
                               isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
                               onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
                               onToggleFavorite={(t) => toggleCollection('favorites', t)}
                               onToggleLater={(t) => toggleCollection('later', t)}
                             />
@@ -2926,7 +3393,9 @@ export default function App() {
                               }
                               isFavorite={favoritesSet.has(item.title)}
                               isLater={laterSet.has(item.title)}
+                              personalRating={personalRatings[item.title]}
                               onOpenDetails={openDetails}
+                              onQuickPlay={(it) => openPlayer(it)}
                               onToggleFavorite={(t) => toggleCollection('favorites', t)}
                               onToggleLater={(t) => toggleCollection('later', t)}
                             />
@@ -2960,6 +3429,8 @@ export default function App() {
               history: historySet,
             }}
             titleLookup={libraryLookup}
+            personalRatings={personalRatings}
+            customLists={customLists}
             episodeAlerts={visibleEpisodeAlerts}
             user={user}
             cloudSyncing={cloudSyncing}
@@ -2970,6 +3441,7 @@ export default function App() {
             onSelectTab={setActiveLibraryTab}
             onBrowseTitles={handleGoHome}
             onOpenDetails={openDetails}
+            onQuickPlay={(it) => openPlayer(it)}
             onWatchEpisode={(item, season, episode) => openPlayer(item, season, episode)}
             onDismissEpisodeAlert={handleDismissEpisodeAlert}
             onDismissAllEpisodeAlerts={handleDismissAllEpisodeAlerts}
@@ -2977,6 +3449,10 @@ export default function App() {
             onToggleLater={(t) => toggleCollection('later', t)}
             onRemoveItems={removeFromLibraryTab}
             onClearTab={clearLibraryTab}
+            onCreateCustomList={(name) => handleCreateCustomList(name)}
+            onRenameCustomList={handleRenameCustomList}
+            onDeleteCustomList={handleDeleteCustomList}
+            onRemoveFromCustomList={handleRemoveFromCustomList}
             onExportBackup={handleExportBackup}
             onImportBackup={(file) => void handleImportBackup(file)}
           />
@@ -2997,13 +3473,20 @@ export default function App() {
             progress={continueProgress[currentDetailItem.title]}
             isFavorite={favoritesSet.has(currentDetailItem.title)}
             isLater={laterSet.has(currentDetailItem.title)}
+            personalRating={personalRatings[currentDetailItem.title]}
+            personalRatingsMap={personalRatings}
+            customLists={customLists}
             favoritesSet={favoritesSet}
             laterSet={laterSet}
             watchedMap={watchedMap}
             onBack={closeDetails}
             onPlay={(item, season, episode) => openPlayer(item, season, episode)}
+            onQuickPlay={(it) => openPlayer(it)}
             onToggleFavorite={(t) => toggleCollection('favorites', t)}
             onToggleLater={(t) => toggleCollection('later', t)}
+            onRateTitle={handleRateTitle}
+            onToggleCustomList={handleToggleCustomList}
+            onCreateCustomList={handleCreateCustomList}
             onToggleEpisodeWatched={toggleEpisodeWatched}
             onOpenOtherDetails={openDetails}
             onSelectCast={setSelectedCast}
@@ -3084,7 +3567,7 @@ export default function App() {
       )}
 
       {/* Editorial Footer */}
-      {viewMode !== 'player' && viewMode !== 'detail' && (
+      {!tvActive && viewMode !== 'player' && viewMode !== 'detail' && (
         <footer className="border-t border-white/[0.08] py-7 xl:py-9">
           <div className="mx-auto flex max-w-[1720px] flex-col gap-4 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 text-[11px] xl:text-xs text-[#8e888a]">
             <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
@@ -3138,6 +3621,7 @@ export default function App() {
               query: searchQuery,
               type: searchType,
               genre: searchGenre !== 'All' ? searchGenre : homeGenre,
+              origin: searchOrigin !== 'All' ? searchOrigin : homeOrigin,
               year: searchYear !== 'All' ? searchYear : homeYear === 'All' ? '' : homeYear,
               rating: searchRating !== '0' ? searchRating : homeRating,
               sort: searchSort !== 'relevance' ? searchSort : homeSort,
@@ -3168,34 +3652,35 @@ export default function App() {
           />
         )}
 
-        {tvOverlayOpen && !routeHydrating && viewMode !== 'player' && viewMode !== 'detail' && (
+        {tvActive && (
           <TVModeOverlay
             open={tvOverlayOpen}
             continueEntries={continueEntries}
+            episodeAlerts={visibleEpisodeAlerts}
             trendingItems={tmdbItems}
+            newAndAiringItems={newAndAiringItems}
             animeItems={animeItems}
             topRatedItems={topRatedItems}
             favoritesSet={favoritesSet}
             laterSet={laterSet}
+            watchingSet={watchingSet}
             libraryLookup={libraryLookup}
-            onContinueWatching={handleTvJumpContinue}
-            onTrending={handleTvJumpTrending}
-            onSearch={handleTvJumpSearch}
-            onResumeEntry={(entry) => {
-              setTvOverlayOpen(false);
-              openPlayer(entry);
-            }}
-            onPlayItem={(item) => {
-              setTvOverlayOpen(false);
-              openPlayer(item);
-            }}
-            onOpenTitle={(item) => {
-              setTvOverlayOpen(false);
-              openDetails(item);
-            }}
-            onSurpriseMe={handleSurpriseMe}
+            watchedMap={watchedMap}
+            continueProgress={continueProgress}
+            personalRatings={personalRatings}
+            onToggleFavorite={(t) => toggleCollection('favorites', t)}
+            onToggleLater={(t) => toggleCollection('later', t)}
+            onRateTitle={handleRateTitle}
+            onWatchEpisode={(item, season, episode) => openPlayer(item, season, episode)}
+            onResumeEntry={(entry) => openPlayer(entry)}
+            onPlayItem={(item) => openPlayer(item)}
+            onOpenTrailer={(item) => setTrailerItem(item)}
+            onSurpriseMe={pickSurpriseTitle}
             onShowToast={showToast}
-            onClose={() => setTvOverlayOpen(false)}
+            onRegisterBackHandler={(fn) => {
+              tvBackHandlerRef.current = fn;
+            }}
+            onClose={closeTvMode}
           />
         )}
       </Suspense>

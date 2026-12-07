@@ -10,6 +10,7 @@ export interface ExternalSubtitleTrack {
   lang: 'ar';
   source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie' | 'Local file';
   qualityScore?: number;
+  isAi?: boolean;
   matchPercent?: number;
   coveredSeconds?: number;
 }
@@ -30,12 +31,19 @@ export interface SubtitleCue {
   start: number; // seconds
   end: number;   // seconds
   text: string;
+  isSign?: boolean;
 }
 
-const imdbCache = new Map<
-  string,
-  { imdbId: string; season: number; episode: number; isMovie: boolean; runtimeSeconds: number } | null
->();
+interface ResolvedImdbTarget {
+  imdbId: string;
+  tmdbId?: string;
+  season: number;
+  episode: number;
+  isMovie: boolean;
+  runtimeSeconds: number;
+}
+
+const imdbCache = new Map<string, ResolvedImdbTarget | null>();
 const trackListCache = new Map<string, SubtitleFetchBundle>();
 const parsedCueCache = new Map<string, SubtitleCue[]>();
 
@@ -51,7 +59,7 @@ async function resolveImdbViaTmdbSearch(
   season: number,
   episode: number,
   signal?: AbortSignal
-): Promise<{ imdbId: string; season: number; episode: number; isMovie: boolean; runtimeSeconds: number } | null> {
+): Promise<ResolvedImdbTarget | null> {
   const cleanTitle = String(titleText || '').trim();
   if (!cleanTitle) return null;
   try {
@@ -64,8 +72,9 @@ async function resolveImdbViaTmdbSearch(
       candidates.find((r) => (preferMovie ? r.media_type === 'movie' : r.media_type === 'tv')) || candidates[0];
     if (!chosen?.id) return null;
     const isMovie = chosen.media_type === 'movie';
+    const tmdbId = String(chosen.id);
     const details = await fetchJSON<any>(
-      `https://api.themoviedb.org/3/${isMovie ? 'movie' : 'tv'}/${encodeURIComponent(String(chosen.id))}?api_key=${TMDB_API_KEY}&append_to_response=external_ids`,
+      `https://api.themoviedb.org/3/${isMovie ? 'movie' : 'tv'}/${encodeURIComponent(tmdbId)}?api_key=${TMDB_API_KEY}&append_to_response=external_ids`,
       signal
     );
     const imdbId = String(details?.external_ids?.imdb_id || '').trim();
@@ -73,7 +82,14 @@ async function resolveImdbViaTmdbSearch(
     const runtimeMin = isMovie
       ? Number(details?.runtime) || 105
       : Number(details?.episode_run_time?.[0]) || Number(details?.last_episode_to_air?.runtime) || 24;
-    return { imdbId, season, episode, isMovie, runtimeSeconds: Math.max(60, Math.round(runtimeMin * 60)) };
+    return {
+      imdbId,
+      tmdbId,
+      season,
+      episode,
+      isMovie,
+      runtimeSeconds: Math.max(60, Math.round(runtimeMin * 60)),
+    };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     return null;
@@ -83,7 +99,7 @@ async function resolveImdbViaTmdbSearch(
 async function resolveImdbTarget(
   title: CurrentPlayerTitle,
   signal?: AbortSignal
-): Promise<{ imdbId: string; season: number; episode: number; isMovie: boolean; runtimeSeconds: number } | null> {
+): Promise<ResolvedImdbTarget | null> {
   const ep = Math.max(1, Number(title.episode) || 1);
   const season = Math.max(1, Number(title.season) || 1);
   const cacheKey = [
@@ -113,8 +129,9 @@ async function resolveImdbTarget(
         return null;
       }
       const runtimeMin = Number(data?.runtime) || 105;
-      const resolved = {
+      const resolved: ResolvedImdbTarget = {
         imdbId,
+        tmdbId: apiId,
         season,
         episode: ep,
         isMovie: true,
@@ -156,8 +173,9 @@ async function resolveImdbTarget(
         Number(tvData?.episode_run_time?.[0]) ||
         Number(tvData?.last_episode_to_air?.runtime) ||
         45;
-      const resolved = {
+      const resolved: ResolvedImdbTarget = {
         imdbId,
+        tmdbId: apiId,
         season,
         episode: ep,
         isMovie: false,
@@ -206,8 +224,12 @@ async function resolveImdbTarget(
               tmdbRuntimeMin ||
               (isMovie ? 95 : 24);
 
-            const resolved = {
+            const tmdbId = /^\d+$/.test(String(mappings.themoviedb_id || ''))
+              ? String(mappings.themoviedb_id)
+              : undefined;
+            const resolved: ResolvedImdbTarget = {
               imdbId,
+              tmdbId,
               season: mappedSeason,
               episode: mappedEp,
               isMovie,
@@ -298,7 +320,8 @@ async function queryProxyArabicTracks(
   imdbId: string,
   season: number,
   episode: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { tmdbId?: string; absEpisode?: number }
 ): Promise<ExternalSubtitleTrack[]> {
   if (typeof window !== 'undefined' && typeof fetch === 'function') {
     try {
@@ -308,6 +331,12 @@ async function queryProxyArabicTracks(
         season: String(season),
         episode: String(episode),
       });
+      if (opts?.tmdbId && /^\d+$/.test(opts.tmdbId)) {
+        params.set('tmdbId', opts.tmdbId);
+      }
+      if (!isMovie && opts?.absEpisode && opts.absEpisode > 0) {
+        params.set('absEpisode', String(opts.absEpisode));
+      }
       const res = await fetch(`/api/subtitles?${params.toString()}`, { signal });
       if (res.ok) {
         const data = (await res.json()) as { tracks?: ExternalSubtitleTrack[] };
@@ -323,6 +352,34 @@ async function queryProxyArabicTracks(
   return queryOpenSubtitlesArabic(isMovie, imdbId, season, episode, signal);
 }
 
+function mergeAndSortArabicTracks(lists: ExternalSubtitleTrack[][]): ExternalSubtitleTrack[] {
+  const byKey = new Map<string, ExternalSubtitleTrack>();
+  for (const list of lists) {
+    for (const track of list) {
+      const key = track.url || `${track.source}:${track.id}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, track);
+      } else {
+        const existingHumanBonus = existing.isAi ? 0 : 100;
+        const incomingHumanBonus = track.isAi ? 0 : 100;
+        if (
+          (track.qualityScore ?? 0) + incomingHumanBonus >
+          (existing.qualityScore ?? 0) + existingHumanBonus
+        ) {
+          byKey.set(key, track);
+        }
+      }
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => {
+    const aAi = a.isAi ? 1 : 0;
+    const bAi = b.isAi ? 1 : 0;
+    if (aAi !== bAi) return aAi - bAi;
+    return (b.qualityScore ?? 0) - (a.qualityScore ?? 0);
+  });
+}
+
 export async function fetchArabicSubtitleBundle(
   title: CurrentPlayerTitle,
   signal?: AbortSignal
@@ -335,40 +392,73 @@ export async function fetchArabicSubtitleBundle(
   const target = await resolveImdbTarget(title, signal);
   if (!target) return { tracks: [], runtimeSeconds: 0 };
 
-  let tracks = await queryProxyArabicTracks(
-    target.isMovie,
-    target.imdbId,
-    target.season,
-    target.episode,
-    signal
-  );
+  const primaryOpts = {
+    tmdbId: target.tmdbId,
+    absEpisode: !target.isMovie && title.kind === 'Anime' ? ep : undefined,
+  };
 
-  // Fallback for anime indexed under Season 1 with absolute episode numbering, or TMDB title lookup
-  if (tracks.length === 0 && title.kind === 'Anime') {
-    if (!target.isMovie && (target.season !== 1 || target.episode !== ep)) {
-      tracks = await queryProxyArabicTracks(false, target.imdbId, 1, ep, signal);
+  let tracks: ExternalSubtitleTrack[] = [];
+
+  if (!target.isMovie && title.kind === 'Anime') {
+    // Anime fansubs & OpenSubtitles use mixed numbering:
+    // (mappedSeason, mappedEpisode), (mappedSeason, absoluteEpisode), or (1, absoluteEpisode).
+    const queries: Array<{ s: number; e: number }> = [{ s: target.season, e: target.episode }];
+    if (ep !== target.episode) {
+      queries.push({ s: target.season, e: ep });
     }
-    if (tracks.length === 0 && title.title) {
-      const strippedTitle = title.title
-        .replace(/[:\-–]\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|final\s+season)$/i, '')
-        .replace(/\s+(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|final\s+season)$/i, '')
-        .trim();
-      const tmdbAlt = await resolveImdbViaTmdbSearch(
-        strippedTitle || title.title,
-        title.format === 'MOVIE',
-        1,
-        ep,
-        signal
-      );
-      if (tmdbAlt && tmdbAlt.imdbId !== target.imdbId) {
-        tracks = await queryProxyArabicTracks(
-          tmdbAlt.isMovie,
-          tmdbAlt.imdbId,
-          tmdbAlt.season,
-          tmdbAlt.episode,
-          signal
-        );
+    if (target.season !== 1 || target.episode !== ep) {
+      if (!queries.some((q) => q.s === 1 && q.e === ep)) {
+        queries.push({ s: 1, e: ep });
       }
+    }
+
+    const results = await Promise.allSettled(
+      queries.map((q) =>
+        queryProxyArabicTracks(false, target.imdbId, q.s, q.e, signal, primaryOpts)
+      )
+    );
+    const lists: ExternalSubtitleTrack[][] = [];
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value.length > 0) {
+        lists.push(r.value);
+      } else if (r.status === 'rejected' && r.reason instanceof DOMException && r.reason.name === 'AbortError') {
+        throw r.reason;
+      }
+    }
+    tracks = mergeAndSortArabicTracks(lists);
+  } else {
+    tracks = await queryProxyArabicTracks(
+      target.isMovie,
+      target.imdbId,
+      target.season,
+      target.episode,
+      signal,
+      primaryOpts
+    );
+  }
+
+  // Fallback: TMDB title lookup when anime AniZip mapping didn't return tracks
+  if (tracks.length === 0 && title.kind === 'Anime' && title.title) {
+    const strippedTitle = title.title
+      .replace(/[:\-–]\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|final\s+season)$/i, '')
+      .replace(/\s+(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|final\s+season)$/i, '')
+      .trim();
+    const tmdbAlt = await resolveImdbViaTmdbSearch(
+      strippedTitle || title.title,
+      title.format === 'MOVIE',
+      1,
+      ep,
+      signal
+    );
+    if (tmdbAlt && tmdbAlt.imdbId !== target.imdbId) {
+      tracks = await queryProxyArabicTracks(
+        tmdbAlt.isMovie,
+        tmdbAlt.imdbId,
+        tmdbAlt.season,
+        tmdbAlt.episode,
+        signal,
+        { tmdbId: tmdbAlt.tmdbId, absEpisode: ep }
+      );
     }
   }
 
@@ -403,34 +493,69 @@ function parseTimestampToSeconds(raw: string): number {
 }
 
 const SUBTITLE_PROMO_RE =
-  /(?:https?:\/\/|www\.|fb\.com|facebook\.com|t\.me\/|instagram\.com|twitter\.com|subscene|opensubtitles|over-blog\.com)/i;
+  /(?:https?:\/\/|www\.|fb\.com|facebook\.com|t\.me\/|x\.com\/|discord\.gg\/|instagram\.com|twitter\.com|subscene|opensubtitles|yifysubtitles|subdl\.com|arabscene|egybest|faselhd|witanime|anime4up|over-blog\.com)/i;
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/(?:&#39;|&apos;)/gi, "'")
+    .replace(/&laquo;/gi, '«')
+    .replace(/&raquo;/gi, '»')
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const n = parseInt(hex, 16);
+      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : '';
+    });
+}
 
 function normalizeArabicLinePunctuation(line: string): string {
   const trimmed = line.trim();
-  // Convert legacy LTR-hack single leading period/comma (e.g. ".مرحبا") into trailing punctuation, preserving ellipses ("...")
-  const singleLeadingDot = trimmed.match(/^\.([^\.\s].*[^\.\!\؟\s])$/);
-  if (singleLeadingDot && /[\u0600-\u06FF]/.test(singleLeadingDot[1])) {
-    return `${singleLeadingDot[1]}.`;
+  if (!trimmed) return '';
+
+  // Preserve optional speaker turn dash ("- ...")
+  const dashMatch = trimmed.match(/^(-\s+)(.+)$/);
+  const speakerPrefix = dashMatch ? dashMatch[1] : '';
+  const core = dashMatch ? dashMatch[2].trim() : trimmed;
+
+  // Convert Aegisub/SRT LTR-hack leading punctuation (e.g. "!مرحبا", ".سومرز", "...سأريكم", "؟من هناك")
+  const leadMatch = core.match(/^(\.{2,3}|[.!؟\?])\s*([^\s].*)$/);
+  if (leadMatch) {
+    const lead = leadMatch[1];
+    const body = leadMatch[2].trim();
+    if (body && !/^\d+\./.test(body) && /[\u0600-\u06FF]/.test(body)) {
+      if (/[.!؟\?…]$/.test(body)) {
+        // Already ends with terminal punctuation: strip redundant single leading punctuation if identical/simple
+        if (lead.length === 1) {
+          return `${speakerPrefix}${body}`;
+        }
+        return `${speakerPrefix}${core}`;
+      }
+      return `${speakerPrefix}${body}${lead}`;
+    }
   }
   return trimmed;
 }
 
 function cleanCueText(raw: string): string {
-  const cleaned = raw
+  const noTags = raw
     .replace(/\{\\[^}]+\}/g, '') // strip ASS/SSA override tags like {\an8}
     .replace(/<[^>]+>/g, '')     // strip HTML styling tags like <font>, <i>
-    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '') // strip forced BiDi embeddings that break RTL spans
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
+    .replace(/[\u202A-\u202E\u2066-\u2069]/g, ''); // strip forced BiDi embeddings that break RTL spans
+
+  return decodeHtmlEntities(noTags)
     .replace(/\r/g, '')
     .split('\n')
     .map((line) => normalizeArabicLinePunctuation(line))
     .filter((line) => line.length > 0 && !SUBTITLE_PROMO_RE.test(line))
     .join('\n')
     .trim();
-  return cleaned;
 }
 
 function splitAssFields(raw: string, expectedCols: number): string[] {
@@ -446,27 +571,33 @@ function splitAssFields(raw: string, expectedCols: number): string[] {
   return cols;
 }
 
+const ASS_SIGN_STYLE_RE =
+  /(?:^|\b)(?:sign|signs|ts|typeset|title|titles|logo|staff|credit|credits|banner|watermark|note|op|ed|lyrics|karaoke|kanji|romaji|romanji)(?:\b|[-_]|$)|\{next-ep/i;
+
 function parseAssSubtitles(normalized: string): SubtitleCue[] {
   const lines = normalized.split('\n');
   let inEvents = !/^\[Script Info\]/i.test(normalized);
   let startIdx = 1;
   let endIdx = 2;
+  let styleIdx = 3;
+  let effectIdx = 8;
   let textIdx = 9;
   let colCount = 10;
   const cues: SubtitleCue[] = [];
 
   for (const rawLine of lines) {
+    if (!inEvents) {
+      if (rawLine.startsWith('[') && /^\[Events\]\s*$/i.test(rawLine)) {
+        inEvents = true;
+      }
+      continue;
+    }
     const line = rawLine.trim();
     if (!line) continue;
-    if (/^\[Events\]$/i.test(line)) {
-      inEvents = true;
+    if (line.startsWith('[') && /^\[.+\]$/.test(line)) {
+      inEvents = /^\[Events\]$/i.test(line);
       continue;
     }
-    if (/^\[.+\]$/.test(line)) {
-      inEvents = false;
-      continue;
-    }
-    if (!inEvents) continue;
 
     if (/^Format:/i.test(line)) {
       const fields = line
@@ -479,6 +610,8 @@ function parseAssSubtitles(normalized: string): SubtitleCue[] {
       if (s !== -1 && e !== -1 && t !== -1) {
         startIdx = s;
         endIdx = e;
+        styleIdx = fields.indexOf('style');
+        effectIdx = fields.indexOf('effect');
         textIdx = t;
         colCount = fields.length;
       }
@@ -494,18 +627,35 @@ function parseAssSubtitles(normalized: string): SubtitleCue[] {
     const end = parseTimestampToSeconds(parts[endIdx]);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
 
+    const styleName = styleIdx !== -1 ? (parts[styleIdx] || '').trim() : '';
+    if (/-furigana$/i.test(styleName)) continue;
+
     const rawText = parts[textIdx];
     // Skip ASS vector drawing commands (e.g. {\p1}m 0 0 l 10 10)
     if (/\{\\p[1-9]\d*/i.test(rawText)) continue;
 
+    const effectName = effectIdx !== -1 ? (parts[effectIdx] || '').trim() : '';
+    const isSign =
+      ASS_SIGN_STYLE_RE.test(styleName) ||
+      /banner/i.test(effectName) ||
+      (/\{\\pos\(/i.test(rawText) && styleName.toLowerCase() !== 'default');
+
+    // Skip sub-100ms karaoke/FX animation frame slices
+    if (isSign && end - start < 0.1) continue;
+
     const text = cleanCueText(
       rawText
-        .replace(/\\N/gi, '\n')
+        .replace(/\\[Nn]/g, '\n')
         .replace(/\\h/g, ' ')
     );
     if (!text) continue;
 
-    cues.push({ start, end, text });
+    const prev = cues[cues.length - 1];
+    if (prev && Math.abs(prev.start - start) < 0.02 && Math.abs(prev.end - end) < 0.02 && prev.text === text) {
+      continue;
+    }
+
+    cues.push(isSign ? { start, end, text, isSign: true } : { start, end, text });
   }
 
   cues.sort((a, b) => a.start - b.start);
@@ -665,29 +815,47 @@ export async function pickBestWorkingArabicTrack(
     rankScore: number;
   }[] = [];
   const scoresByTrackId: Record<string, SubtitleMatchStats> = {};
+  const candidates = tracks.slice(0, 6);
 
-  for (const track of tracks.slice(0, 6)) {
-    try {
-      const cues = await fetchAndParseSubtitleTrack(track.url, signal);
+  for (let offset = 0; offset < candidates.length; offset += 3) {
+    const batch = candidates.slice(offset, offset + 3);
+    const settled = await Promise.allSettled(
+      batch.map(async (track) => {
+        const cues = await fetchAndParseSubtitleTrack(track.url, signal);
+        return { track, cues };
+      })
+    );
+
+    let hasStrongHumanMatch = false;
+    for (const outcome of settled) {
+      if (outcome.status === 'rejected') {
+        if (outcome.reason instanceof DOMException && outcome.reason.name === 'AbortError') {
+          throw outcome.reason;
+        }
+        continue;
+      }
+      const { track, cues } = outcome.value;
       if (!cues.length) continue;
+
       const stats = evaluateSubtitleMatch(cues, expectedDurationSec);
       if (stats) scoresByTrackId[track.id] = stats;
       const arabic = stats ? stats.arabicRatio >= 0.35 : sampleArabicRatio(cues) >= 0.35;
+      const humanBonus = arabic && !track.isAi ? 220 : track.isAi ? -140 : 0;
       const rankScore =
         (arabic ? 1000 : 0) +
+        humanBonus +
         (stats ? stats.matchPercent * 4 : Math.min(300, cues.length)) +
         (cues.length >= 45 ? 120 : 0) +
         (track.qualityScore || 0);
 
       evaluated.push({ track, cues, stats, arabic, rankScore });
 
-      // Fast-return if the very top release track already hits >= 92% Arabic match
-      if (arabic && stats && stats.matchPercent >= 92 && (track.qualityScore || 0) >= 0 && evaluated.length >= 2) {
-        break;
+      if (arabic && !track.isAi && stats && stats.matchPercent >= 90 && (track.qualityScore || 0) >= 0) {
+        hasStrongHumanMatch = true;
       }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
     }
+
+    if (hasStrongHumanMatch) break;
   }
 
   if (!evaluated.length) return null;
@@ -730,9 +898,10 @@ export function findActiveSubtitleCue(cues: SubtitleCue[], timeSeconds: number):
   if (!active.length) return null;
   if (active.length === 1) return active[0];
 
-  // Prefer normal dialogue cues (<= 25s) over long watermarks/credits when overlapping
-  const dialogue = active.filter((c) => c.end - c.start <= 25);
-  const chosen = (dialogue.length ? dialogue : active).slice(-2);
+  // Prefer spoken dialogue over ASS sign/typeset layers and long watermarks
+  const spokenDialogue = active.filter((c) => !c.isSign && c.end - c.start <= 25);
+  const normalDuration = spokenDialogue.length ? spokenDialogue : active.filter((c) => c.end - c.start <= 25);
+  const chosen = (normalDuration.length ? normalDuration : active).slice(-2);
   const uniqueLines = Array.from(new Set(chosen.map((c) => c.text)));
   return {
     start: chosen[0].start,
@@ -763,14 +932,14 @@ export function findNeighborSubtitleCues(
   }
   let prev: SubtitleCue | null = null;
   for (let i = Math.min(firstAfter - 1, cues.length - 1); i >= 0; i--) {
-    if (cues[i].start < t - 0.15 && cues[i].end - cues[i].start <= 25) {
+    if (cues[i].start < t - 0.15 && !cues[i].isSign && cues[i].end - cues[i].start <= 25) {
       prev = cues[i];
       break;
     }
   }
   let next: SubtitleCue | null = null;
   for (let i = firstAfter; i < cues.length; i++) {
-    if (cues[i].end - cues[i].start <= 25) {
+    if (!cues[i].isSign && cues[i].end - cues[i].start <= 25) {
       next = cues[i];
       break;
     }

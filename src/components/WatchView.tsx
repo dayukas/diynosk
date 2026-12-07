@@ -10,6 +10,7 @@ import {
   HelpCircle,
   LayoutGrid,
   List,
+  ListVideo,
   Maximize2,
   Minimize2,
   Pause,
@@ -103,6 +104,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [epOrder, setEpOrder] = useState<1 | -1>(1);
   const [compactMode, setCompactMode] = useState(false);
   const [epLimit, setEpLimit] = useState(24);
+  const [activeEpChunk, setActiveEpChunk] = useState(0);
   const [jumpInput, setJumpInput] = useState('');
   const [jumpMessage, setJumpMessage] = useState('');
   const [jumpErr, setJumpErr] = useState(false);
@@ -116,6 +118,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [stallPromptDismissed, setStallPromptDismissed] = useState(false);
   const [showStallHint, setShowStallHint] = useState(false);
   const [streamHelpOpen, setStreamHelpOpen] = useState(false);
+  const [episodeDrawerOpen, setEpisodeDrawerOpen] = useState(false);
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -145,13 +148,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const arLocalCuesRef = useRef<Record<string, SubtitleCue[]>>({});
   const arSelectedTrackIdRef = useRef('');
   arSelectedTrackIdRef.current = arSelectedTrackId;
-  const subClockRef = useRef<{ baseSec: number; capturedAt: number; playing: boolean; hasTelemetry: boolean }>({
+  const subClockRef = useRef<{
+    baseSec: number;
+    capturedAt: number;
+    playing: boolean;
+    hasTelemetry: boolean;
+    hasPeriodicTick: boolean;
+    lastTickAt: number;
+  }>({
     baseSec: 0,
     capturedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     playing: false,
     hasTelemetry: false,
+    hasPeriodicTick: false,
+    lastTickAt: 0,
   });
   const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerActiveBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const isAnimeMovie = currentTitle.kind === 'Anime' && currentTitle.format === 'MOVIE';
   const isFilmMode = currentTitle.kind === 'Film' || isAnimeMovie;
@@ -250,6 +263,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
       capturedAt: performance.now(),
       playing: false,
       hasTelemetry: false,
+      hasPeriodicTick: false,
+      lastTickAt: 0,
     };
   }, [activeStreamKey, lockedResumeSeconds]);
 
@@ -257,21 +272,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
     saveArabicSubtitlePrefs({ enabled: arSubEnabled, size: arSubSize, style: arSubStyle });
   }, [arSubEnabled, arSubSize, arSubStyle]);
 
-  const syncSubClock = useCallback((rawSec: unknown, playingState: boolean, fromTelemetry = true) => {
-    const num = Number(rawSec);
-    const hasTime = Number.isFinite(num) && num >= 0;
-    const prev = subClockRef.current;
-    const now = performance.now();
-    const currentEstimated = prev.playing ? prev.baseSec + (now - prev.capturedAt) / 1000 : prev.baseSec;
-    subClockRef.current = {
-      baseSec: hasTime ? num : currentEstimated,
-      capturedAt: now,
-      playing: playingState,
-      hasTelemetry: prev.hasTelemetry || fromTelemetry,
-    };
-    if (fromTelemetry) setSubHasTelemetry(true);
-    setSubPlaying(playingState);
-  }, []);
+  const syncSubClock = useCallback(
+    (rawSec: unknown, playingState: boolean, fromTelemetry = true, isTimeUpdate = false) => {
+      const num = Number(rawSec);
+      const hasTime = Number.isFinite(num) && num >= 0;
+      const prev = subClockRef.current;
+      const now = performance.now();
+      const currentEstimated = prev.playing ? prev.baseSec + (now - prev.capturedAt) / 1000 : prev.baseSec;
+      const nextPeriodicTick =
+        prev.hasPeriodicTick ||
+        (isTimeUpdate && playingState && prev.lastTickAt > 0 && now - prev.lastTickAt < 3500);
+      subClockRef.current = {
+        baseSec: hasTime ? num : currentEstimated,
+        capturedAt: now,
+        playing: playingState,
+        hasTelemetry: prev.hasTelemetry || fromTelemetry,
+        hasPeriodicTick: nextPeriodicTick,
+        lastTickAt: isTimeUpdate && playingState ? now : prev.lastTickAt,
+      };
+      if (fromTelemetry) setSubHasTelemetry(true);
+      setSubPlaying(playingState);
+    },
+    []
+  );
 
   const allArTracks = useMemo(() => [...arLocalTracks, ...arTracks], [arLocalTracks, arTracks]);
 
@@ -461,8 +484,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
     void subClockTick;
     const c = subClockRef.current;
     const rawElapsed = c.playing ? Math.max(0, (performance.now() - c.capturedAt) / 1000) : 0;
-    // If telemetry stops arriving (e.g. Vidy paused/buffering without pause event), freeze clock after 1.3s
-    const elapsed = c.hasTelemetry ? Math.min(1.3, rawElapsed) : rawElapsed;
+    // Cap elapsed time only when the iframe reliably emits periodic timeupdate ticks (prevents 1.3s freeze on play-only embeds)
+    const elapsed = c.hasPeriodicTick ? Math.min(2.0, rawElapsed) : rawElapsed;
     return Math.max(0, c.baseSec + elapsed);
   }, [subClockTick, subPlaying]);
 
@@ -654,6 +677,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
     activeEpisodeBtnRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [currentTitle.episode, currentTitle.season]);
 
+  useEffect(() => {
+    if (!episodeDrawerOpen) return;
+    const id = window.requestAnimationFrame(() => {
+      drawerActiveBtnRef.current?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [episodeDrawerOpen, currentTitle.episode, currentTitle.season]);
+
   // Countdown tick for auto-next overlay
   useEffect(() => {
     if (autoNextCountdown === null) return;
@@ -694,6 +725,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (!parsedPayload || typeof parsedPayload !== 'object') return;
       const msg = parsedPayload as Record<string, any>;
 
+      const isMatchingTelemetryTarget = (repSeason: unknown, repEp: unknown) => {
+        const s = Number(repSeason);
+        const e = Number(repEp);
+        if (Number.isFinite(e) && e > 0) {
+          const seasonOk =
+            currentTitle.kind !== 'Series' || !Number.isFinite(s) || s <= 0 || s === currentTitle.season;
+          return seasonOk && (e === currentTitle.episode || e === currentTitle.episode + 1);
+        }
+        if (currentTitle.kind === 'Series' && Number.isFinite(s) && s > 0 && s !== currentTitle.season) {
+          return false;
+        }
+        return true;
+      };
+
       if (
         (event.origin === 'https://www.vidy.st' || event.origin === 'https://vidy.st') &&
         effectiveSource === 'vidy'
@@ -706,10 +751,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
               : msg;
         const eventName = String(data.event || msg.event || msg.type || '').toLowerCase();
         if (!['play', 'playing', 'pause', 'paused', 'seeked', 'timeupdate', 'progress', 'ended'].includes(eventName)) return;
+        if (!isMatchingTelemetryTarget(data.season, data.episode)) return;
         const reportedTime = data.currentTime ?? data.timestamp ?? data.time ?? msg.currentTime ?? msg.time;
         const isPlaying = eventName !== 'pause' && eventName !== 'paused' && eventName !== 'ended';
         setPlaybackConfirmed(true);
-        syncSubClock(reportedTime, isPlaying);
+        syncSubClock(reportedTime, isPlaying, true, eventName === 'timeupdate' || eventName === 'progress');
         onProgressTick(
           {
             season: data.season,
@@ -728,8 +774,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const info = msg.data && typeof msg.data === 'object' ? msg.data : {};
         const status = String(info.event || '').toLowerCase();
         if (!['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(status)) return;
+        if (!isMatchingTelemetryTarget(info.season, info.episode)) return;
         setPlaybackConfirmed(true);
-        syncSubClock(info.currentTime, status !== 'pause' && status !== 'ended');
+        syncSubClock(info.currentTime, status !== 'pause' && status !== 'ended', true, status === 'timeupdate');
         onProgressTick(
           {
             season: info.season,
@@ -744,6 +791,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
       }
 
       if (event.origin === 'https://embed.vidrift.net' && effectiveSource === 'vidrift') {
+        if (msg.type === 'vidrift:exit') {
+          onBack();
+          return;
+        }
+        if (!isMatchingTelemetryTarget(msg.season, msg.episode)) return;
         setPlaybackConfirmed(true);
         if (msg.type === 'vidrift:episode') {
           onProgressTick({ season: msg.season, episode: msg.episode }, true);
@@ -752,11 +804,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
           msg.type === 'vidrift:paused' ||
           msg.type === 'vidrift:ended'
         ) {
-          syncSubClock(msg.currentTime, msg.type === 'vidrift:progress');
+          syncSubClock(msg.currentTime, msg.type === 'vidrift:progress', true, msg.type === 'vidrift:progress');
           onProgressTick(msg, msg.type !== 'vidrift:progress');
         }
         if (msg.type === 'vidrift:ended') triggerEnded();
-        else if (msg.type === 'vidrift:exit') onBack();
         return;
       }
 
@@ -770,9 +821,15 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const info = detail.player_info || {};
         const expected = currentTitle.kind === 'Film' ? 'movie' : 'tv';
         if (String(info.tmdb || '') !== String(currentTitle.apiId) || info.mediaType !== expected) return;
+        if (!isMatchingTelemetryTarget(info.season, info.episode)) return;
         const status = String(detail.player_status || '').toLowerCase();
         setPlaybackConfirmed(true);
-        syncSubClock(detail.player_progress, status !== 'paused' && status !== 'ended' && status !== 'completed');
+        syncSubClock(
+          detail.player_progress,
+          status !== 'paused' && status !== 'ended' && status !== 'completed',
+          true,
+          status === 'playing'
+        );
         onProgressTick(
           {
             season: info.season,
@@ -799,8 +856,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
           return;
         }
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
+          if (!isMatchingTelemetryTarget(data.season, data.episode)) return;
           setPlaybackConfirmed(true);
-          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended');
+          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended', true, eventName === 'timeupdate');
           onProgressTick(
             {
               season: data.season,
@@ -821,8 +879,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
         const eventName = String(data.event || '').toLowerCase();
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
+          if (!isMatchingTelemetryTarget(data.season, data.episode)) return;
           setPlaybackConfirmed(true);
-          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended');
+          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended', true, eventName === 'timeupdate');
           onProgressTick(
             {
               season: data.season,
@@ -843,7 +902,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const eventName = String(payload.event || '').toLowerCase();
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
-          syncSubClock(payload.currentTime, eventName !== 'pause' && eventName !== 'ended');
+          syncSubClock(payload.currentTime, eventName !== 'pause' && eventName !== 'ended', true, eventName === 'timeupdate');
           onProgressTick(
             {
               currentTime: payload.currentTime,
@@ -860,7 +919,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const eventName = String(msg.event || '').toLowerCase();
         if (['play', 'pause', 'seeked', 'timeupdate', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
-          syncSubClock(msg.currentTime, eventName !== 'pause' && eventName !== 'ended');
+          syncSubClock(msg.currentTime, eventName !== 'pause' && eventName !== 'ended', true, eventName === 'timeupdate');
           onProgressTick(
             {
               currentTime: msg.currentTime,
@@ -879,7 +938,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
         const data = msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, any>) : {};
         if (['play', 'pause', 'progress', 'timeupdate', 'seeked', 'ended'].includes(eventName)) {
           setPlaybackConfirmed(true);
-          syncSubClock(data.currentTime, eventName !== 'pause' && eventName !== 'ended');
+          syncSubClock(
+            data.currentTime,
+            eventName !== 'pause' && eventName !== 'ended',
+            true,
+            eventName === 'progress' || eventName === 'timeupdate'
+          );
           onProgressTick(
             {
               currentTime: data.currentTime,
@@ -895,7 +959,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (event.origin === 'https://megavid.buzz' && effectiveSource === 'megavid') {
         if (msg.type === 'watching-log') {
           setPlaybackConfirmed(true);
-          syncSubClock(msg.currentTime, true);
+          syncSubClock(msg.currentTime, true, true, true);
           onProgressTick(
             {
               currentTime: msg.currentTime,
@@ -915,7 +979,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [effectiveSource, currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, onProgressTick, syncSubClock, triggerEnded, advanceToNextEpisode, onBack]);
+  }, [
+    effectiveSource,
+    currentTitle.kind,
+    currentTitle.apiId,
+    currentTitle.anilistId,
+    currentTitle.season,
+    currentTitle.episode,
+    onProgressTick,
+    syncSubClock,
+    triggerEnded,
+    advanceToNextEpisode,
+    onBack,
+  ]);
 
   // Fullscreen sync
   useEffect(() => {
@@ -946,7 +1022,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
           const count = await fetchAnimeReleasedCount(currentTitle.anilistId, controller.signal);
           if (cancelled) return;
           setAnimeEpisodeCount(count);
-          onUpdateTitleState((prev) => ({ ...prev, episodes: count }));
+          if (count > 0) {
+            onUpdateTitleState((prev) => ({ ...prev, episodes: count }));
+          }
         } else if (currentTitle.kind === 'Series') {
           const loadedSeasons = await fetchTMDBSeasons(currentTitle.apiId, controller.signal);
           if (cancelled) return;
@@ -965,10 +1043,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
           onUpdateTitleState((prev) => ({
             ...prev,
             season: chosenSeason,
-            episodes: eps.length,
-            episode: eps.some((e) => Number(e.episode_number) === Number(prev.episode))
-              ? prev.episode
-              : Number(eps[0]?.episode_number || 1),
+            episodes: eps.length || prev.episodes,
+            episode:
+              eps.length === 0 || eps.some((e) => Number(e.episode_number) === Number(prev.episode))
+                ? prev.episode
+                : Number(eps[0].episode_number),
           }));
         }
       } catch {
@@ -985,14 +1064,56 @@ export const WatchView: React.FC<WatchViewProps> = ({
     };
   }, [currentTitle.title, currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, currentTitle.season, isFilmMode, retryNonce]);
 
+  const EP_CHUNK_SIZE = 50;
   const totalEps = currentTitle.kind === 'Anime' ? animeEpisodeCount : tmdbEpisodes.length;
-  const effectiveLimit = Math.max(epLimit, Number(currentTitle.episode) || 24);
+  const rawList = useMemo(
+    () =>
+      currentTitle.kind === 'Anime'
+        ? Array.from({ length: totalEps }, (_, i) => i + 1)
+        : tmdbEpisodes,
+    [currentTitle.kind, totalEps, tmdbEpisodes]
+  );
+  const episodeNumbers = useMemo(
+    () =>
+      rawList.map((entry) =>
+        currentTitle.kind === 'Anime' ? Number(entry) : Number((entry as TMDBEpisode).episode_number)
+      ),
+    [rawList, currentTitle.kind]
+  );
+  const minEpNum = episodeNumbers.length ? Math.min(...episodeNumbers) : 1;
+  const maxEpNum = episodeNumbers.length ? Math.max(...episodeNumbers) : totalEps;
+  const activeEpIndex = useMemo(() => {
+    const idx = episodeNumbers.findIndex((n) => n === Number(currentTitle.episode));
+    return idx >= 0 ? idx : 0;
+  }, [episodeNumbers, currentTitle.episode]);
+
+  const useChunks = totalEps > 60;
+  const chunkCount = useChunks ? Math.ceil(totalEps / EP_CHUNK_SIZE) : 1;
+  const chunkOptions = useMemo(() => {
+    if (!useChunks) return [];
+    return Array.from({ length: chunkCount }, (_, idx) => {
+      const startIdx = idx * EP_CHUNK_SIZE;
+      const endIdx = Math.min(totalEps - 1, startIdx + EP_CHUNK_SIZE - 1);
+      const startEp = episodeNumbers[startIdx] ?? startIdx + 1;
+      const endEp = episodeNumbers[endIdx] ?? endIdx + 1;
+      return { idx, label: `Ep ${startEp}–${endEp}` };
+    });
+  }, [useChunks, chunkCount, totalEps, episodeNumbers]);
+
+  useEffect(() => {
+    if (!useChunks) {
+      setActiveEpChunk(0);
+      return;
+    }
+    setActiveEpChunk(Math.floor(activeEpIndex / EP_CHUNK_SIZE));
+  }, [useChunks, activeEpIndex, currentTitle.season, currentTitle.title]);
+
+  const safeChunk = useChunks ? Math.max(0, Math.min(chunkCount - 1, activeEpChunk)) : 0;
+  const effectiveLimit = Math.max(epLimit, activeEpIndex + 1, 24);
   const visibleLimit = Math.min(effectiveLimit, totalEps);
-  const rawList =
-    currentTitle.kind === 'Anime'
-      ? Array.from({ length: totalEps }, (_, i) => i + 1)
-      : tmdbEpisodes;
-  const sliced = rawList.slice(0, visibleLimit);
+  const sliced = useChunks
+    ? rawList.slice(safeChunk * EP_CHUNK_SIZE, (safeChunk + 1) * EP_CHUNK_SIZE)
+    : rawList.slice(0, visibleLimit);
   const displayList = epOrder === -1 ? [...sliced].reverse() : sliced;
 
   const watchIdentity = episodeWatchIdentity(currentTitle);
@@ -1020,14 +1141,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const handleJumpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const num = Number(jumpInput);
-    if (!Number.isInteger(num) || num < 1 || num > totalEps) {
+    const foundIdx = episodeNumbers.indexOf(num);
+    if (!Number.isInteger(num) || foundIdx < 0) {
       setJumpErr(true);
-      setJumpMessage(totalEps ? `Enter 1 to ${totalEps}.` : 'Episodes still loading.');
+      setJumpMessage(totalEps ? `Enter ${minEpNum} to ${maxEpNum}.` : 'Episodes still loading.');
       return;
     }
     setJumpErr(false);
     setJumpMessage('');
-    if (num > epLimit) setEpLimit(Math.ceil(num / 24) * 24);
+    if (useChunks) {
+      setActiveEpChunk(Math.floor(foundIdx / EP_CHUNK_SIZE));
+    } else if (foundIdx + 1 > epLimit) {
+      setEpLimit(Math.ceil((foundIdx + 1) / 24) * 24);
+    }
     handleSelectEpisode(num);
     setJumpInput('');
   };
@@ -1054,7 +1180,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     }
   }, [pseudoFullscreen]);
 
-  // Keyboard shortcuts (N next ep, P prev ep, T theater, F fullscreen, S subtitles, R reload)
+  // Keyboard shortcuts (N next ep, P prev ep, E episodes drawer, T theater, F fullscreen, S subtitles, R reload)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -1068,7 +1194,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
         return;
       }
       const key = e.key.toLowerCase();
-      if (key === 'n' && nextTarget) {
+      if (key === 'escape' && episodeDrawerOpen) {
+        e.preventDefault();
+        setEpisodeDrawerOpen(false);
+      } else if (key === 'e' && !isFilmMode) {
+        e.preventDefault();
+        setEpisodeDrawerOpen((v) => !v);
+      } else if (key === 'n' && nextTarget) {
         e.preventDefault();
         advanceToNextEpisode();
       } else if (key === 'p' && prevTarget) {
@@ -1087,6 +1219,34 @@ export const WatchView: React.FC<WatchViewProps> = ({
           onShowToast(next ? 'Arabic subtitles ON' : 'Arabic subtitles OFF');
           return next;
         });
+      } else if ((e.key === '[' || e.key === '{') && arSubEnabled && arCues.length > 0) {
+        e.preventDefault();
+        const step = e.shiftKey ? 2 : 0.5;
+        const next = Math.max(-600, Math.min(600, Number((arOffsetSec + step).toFixed(1))));
+        updateArOffsetSec(next);
+        onShowToast(
+          Math.abs(next) < 0.05
+            ? 'Subtitle sync: 0s'
+            : next > 0
+              ? `Subtitles ${next.toFixed(1)}s earlier`
+              : `Subtitles ${Math.abs(next).toFixed(1)}s later`
+        );
+      } else if ((e.key === ']' || e.key === '}') && arSubEnabled && arCues.length > 0) {
+        e.preventDefault();
+        const step = e.shiftKey ? 2 : 0.5;
+        const next = Math.max(-600, Math.min(600, Number((arOffsetSec - step).toFixed(1))));
+        updateArOffsetSec(next);
+        onShowToast(
+          Math.abs(next) < 0.05
+            ? 'Subtitle sync: 0s'
+            : next > 0
+              ? `Subtitles ${next.toFixed(1)}s earlier`
+              : `Subtitles ${Math.abs(next).toFixed(1)}s later`
+        );
+      } else if (e.key === '\\' && arSubEnabled && arCues.length > 0) {
+        e.preventDefault();
+        updateArOffsetSec(0);
+        onShowToast('Subtitle sync reset to 0s');
       } else if (key === 'r' && effectiveInfo.url) {
         e.preventDefault();
         setStreamReloadKey((n) => n + 1);
@@ -1096,7 +1256,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [nextTarget, prevTarget, advanceToNextEpisode, goToEpisodeTarget, toggleFullscreen, effectiveInfo.url, effectiveInfo.label, onShowToast]);
+  }, [
+    episodeDrawerOpen,
+    isFilmMode,
+    nextTarget,
+    prevTarget,
+    advanceToNextEpisode,
+    goToEpisodeTarget,
+    toggleFullscreen,
+    arSubEnabled,
+    arCues.length,
+    arOffsetSec,
+    updateArOffsetSec,
+    effectiveInfo.url,
+    effectiveInfo.label,
+    onShowToast,
+  ]);
 
   const handleSelectAudioTrack = (track: AnimeAudioTrack) => {
     setAudioTrack(track);
@@ -1112,10 +1287,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const statusText = !effectiveInfo.url
     ? `${effectiveInfo.reason} Switch server or reload if playback stalls.`
     : effectiveInfo.subtitleMode === 'arabic_auto'
-      ? `${effectiveInfo.label} · Arabic subtitles requested by default when available · Shortcuts: N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
+      ? `${effectiveInfo.label} · Arabic subtitles requested by default when available · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
       : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
         ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift requests Arabic automatically) · Click the speaker icon inside Vidy if muted.`
-        : `${effectiveInfo.label} · Select Arabic in the player CC menu if available (${currentTitle.kind === 'Anime' ? 'VidRift' : 'VidRift, VidSrc & VidRock'} request Arabic by default) · Shortcuts: N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
+        : `${effectiveInfo.label} · Select Arabic in the player CC menu if available (${currentTitle.kind === 'Anime' ? 'VidRift' : 'VidRift, VidSrc & VidRock'} request Arabic by default) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
 
   const watchedCountInSeason = Object.keys(watchedSet).filter((k) =>
     currentTitle.kind === 'Anime'
@@ -1194,6 +1369,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
             <span className="hidden sm:inline">Share</span>
           </button>
 
+          {!isFilmMode && (
+            <button
+              type="button"
+              aria-expanded={episodeDrawerOpen}
+              onClick={() => setEpisodeDrawerOpen((v) => !v)}
+              title="Open in-player episode & season switcher drawer (E)"
+              className={`inline-flex min-h-[44px] xl:min-h-[46px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                episodeDrawerOpen
+                  ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                  : 'border-white/10 bg-[#121216] text-[#e4dfe0] hover:border-[#e11d48]/70 hover:text-white'
+              }`}
+            >
+              <ListVideo className="h-4 w-4" aria-hidden="true" />
+              <span>Episodes</span>
+            </button>
+          )}
+
           <button
             type="button"
             aria-pressed={theaterMode}
@@ -1253,11 +1445,206 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 type="button"
                 onClick={() => setPseudoFullscreen(false)}
                 aria-label="Exit fullscreen"
-                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/75 px-3 text-xs font-semibold text-white backdrop-blur-md hover:bg-black cursor-pointer"
+                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/80 px-3 text-xs font-semibold text-white hover:bg-black cursor-pointer"
               >
                 <Minimize2 className="h-4 w-4" aria-hidden="true" />
                 <span>Exit</span>
               </button>
+            )}
+
+            {/* In-Stage Episode & Season Switcher Trigger (works in Split, Theater, and Fullscreen) */}
+            {!isFilmMode && !episodeDrawerOpen && (
+              <button
+                type="button"
+                onClick={() => setEpisodeDrawerOpen(true)}
+                title="Browse seasons & episodes without leaving playback (E)"
+                aria-label="Open episode and season drawer"
+                className={`absolute top-3 left-3 z-30 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/85 px-3 text-xs font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-opacity cursor-pointer ${
+                  isFullscreen || pseudoFullscreen || theaterMode
+                    ? 'opacity-90 hover:opacity-100'
+                    : 'opacity-0 focus:opacity-100 group-hover:opacity-100 lg:opacity-75 hover:opacity-100'
+                }`}
+              >
+                <ListVideo className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                <span className="tabular-nums">
+                  {currentTitle.kind === 'Series'
+                    ? `S${currentTitle.season} · E${currentTitle.episode}`
+                    : `Ep ${currentTitle.episode}`}
+                </span>
+              </button>
+            )}
+
+            {/* Slide-Out In-Player Episode & Season Switcher Drawer */}
+            {!isFilmMode && episodeDrawerOpen && (
+              <>
+                <div
+                  aria-hidden="true"
+                  onClick={() => setEpisodeDrawerOpen(false)}
+                  className="absolute inset-0 z-30 bg-black/55"
+                />
+                <div
+                  role="dialog"
+                  aria-label="Episode and season switcher"
+                  className="absolute inset-y-0 right-0 z-40 flex w-[min(92vw,370px)] flex-col border-l border-white/[0.12] bg-[#0b0b10] shadow-[-16px_0_48px_rgba(0,0,0,0.85)]"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#fb7185]">
+                        Episode Switcher
+                      </p>
+                      <h3 className="truncate text-sm font-bold text-white">{currentTitle.title}</h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEpisodeDrawerOpen(false)}
+                      aria-label="Close episode drawer"
+                      className="grid h-10 w-10 shrink-0 place-items-center rounded-lg border border-white/10 bg-[#15151d] text-[#d4ced0] hover:border-white/30 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.06] px-3.5 py-2.5">
+                    {seasons.length > 1 && (
+                      <select
+                        aria-label="Switch season inside player"
+                        value={currentTitle.season}
+                        onChange={(e) => {
+                          const nextSeason = Number(e.target.value);
+                          setEpLimit(24);
+                          setActiveEpChunk(0);
+                          onUpdateTitleState((prev) => ({
+                            ...prev,
+                            season: nextSeason,
+                            episode: 1,
+                            watchedSeconds: 0,
+                            durationSeconds: 0,
+                            resumePending: false,
+                          }));
+                        }}
+                        className="min-h-[38px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white focus:border-[#e11d48]"
+                      >
+                        {seasons.map((s) => (
+                          <option key={s.season_number} value={s.season_number}>
+                            {s.name || `Season ${s.season_number}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {useChunks && chunkOptions.length > 1 && (
+                      <select
+                        aria-label="Select episode range in drawer"
+                        value={safeChunk}
+                        onChange={(e) => setActiveEpChunk(Number(e.target.value))}
+                        className="min-h-[38px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white tabular-nums focus:border-[#e11d48]"
+                      >
+                        {chunkOptions.map((c) => (
+                          <option key={c.idx} value={c.idx}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <form onSubmit={handleJumpSubmit} className="flex flex-1 min-w-[130px] items-center gap-1.5" noValidate>
+                      <input
+                        type="number"
+                        min={minEpNum}
+                        max={Math.max(minEpNum, maxEpNum)}
+                        value={jumpInput}
+                        onChange={(e) => {
+                          setJumpInput(e.target.value);
+                          setJumpMessage('');
+                          setJumpErr(false);
+                        }}
+                        placeholder={totalEps ? `Ep ${minEpNum}–${maxEpNum}` : 'Ep #'}
+                        disabled={totalEps === 0}
+                        aria-label="Jump to episode in drawer"
+                        className="min-h-[38px] w-full rounded-lg border border-white/12 bg-[#16161d] px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={totalEps === 0}
+                        className="min-h-[38px] shrink-0 rounded-lg border border-[#e11d48]/45 bg-[#e11d48]/20 px-3 text-xs font-semibold text-white hover:bg-[#e11d48] cursor-pointer"
+                      >
+                        Go
+                      </button>
+                    </form>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                    {epLoading ? (
+                      <p className="p-3 text-xs text-[#9e989a]">Loading episodes…</p>
+                    ) : totalEps === 0 ? (
+                      <p className="p-3 text-xs text-[#9e989a]">No released episodes found.</p>
+                    ) : (
+                      displayList.map((entry) => {
+                        const isAnime = currentTitle.kind === 'Anime';
+                        const epNum = isAnime ? Number(entry) : Number((entry as TMDBEpisode).episode_number);
+                        const epObj = isAnime ? null : (entry as TMDBEpisode);
+                        const seasonNum = isAnime ? 1 : currentTitle.season;
+                        const selected = epNum === Number(currentTitle.episode);
+                        const isWatched = Boolean(watchedSet[episodeWatchEntryKey(seasonNum, epNum)]);
+                        const still = epObj?.still_path ? `https://image.tmdb.org/t/p/w300${epObj.still_path}` : '';
+
+                        return (
+                          <button
+                            key={`drawer-ep-${epNum}`}
+                            ref={selected ? drawerActiveBtnRef : null}
+                            type="button"
+                            onClick={() => {
+                              handleSelectEpisode(epNum);
+                              setEpisodeDrawerOpen(false);
+                            }}
+                            className={`flex w-full items-center gap-3 rounded-xl border p-2 text-left transition-colors cursor-pointer ${
+                              selected
+                                ? 'border-[#e11d48] bg-[#221218]'
+                                : 'border-white/[0.06] bg-[#14141c] hover:border-white/25 hover:bg-[#1a1a24]'
+                            }`}
+                          >
+                            {still ? (
+                              <img
+                                src={still}
+                                alt=""
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className="h-11 w-18 shrink-0 rounded-md object-cover bg-[#181820]"
+                              />
+                            ) : (
+                              <span
+                                className={`grid h-10 w-10 shrink-0 place-items-center rounded-lg text-xs font-bold tabular-nums ${
+                                  selected
+                                    ? 'bg-[#e11d48] text-white'
+                                    : isWatched
+                                      ? 'bg-white/[0.06] text-[#9e989a]'
+                                      : 'bg-white/[0.1] text-white'
+                                }`}
+                              >
+                                {String(epNum).padStart(2, '0')}
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-white">
+                                {isAnime ? `Episode ${epNum}` : epObj?.name || `Episode ${epNum}`}
+                              </p>
+                              <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#9e989a] tabular-nums">
+                                <span>
+                                  {isAnime
+                                    ? `Ep ${String(epNum).padStart(2, '0')}`
+                                    : `S${String(seasonNum).padStart(2, '0')} · E${String(epNum).padStart(2, '0')}`}
+                                </span>
+                                {selected && <span className="font-semibold text-[#fb7185]">· Playing</span>}
+                                {!selected && isWatched && <span className="text-[#86efac]">· Watched</span>}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </>
             )}
             {embedded && effectiveInfo.url ? (
               <iframe
@@ -1315,16 +1702,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 <div
                   dir="rtl"
                   lang="ar"
-                  className={`max-w-[94%] sm:max-w-[82%] rounded-lg px-3.5 py-1.5 sm:px-4 sm:py-2 text-center font-semibold text-white leading-relaxed ${
+                  className={`font-arabic-sub max-w-[94%] sm:max-w-[82%] rounded-lg px-3.5 py-1.5 sm:px-4 sm:py-2 text-center font-semibold text-white leading-[1.65] ${
                     arSubStyle === 'clean'
-                      ? 'bg-transparent [text-shadow:0_2px_4px_rgba(0,0,0,0.98),0_0_12px_rgba(0,0,0,0.92),0_0_2px_rgba(0,0,0,1)]'
-                      : 'bg-black/80 shadow-[0_6px_24px_rgba(0,0,0,0.9)] backdrop-blur-[2px]'
+                      ? 'bg-transparent [text-shadow:0_2px_6px_rgba(0,0,0,0.95),0_0_14px_rgba(0,0,0,0.9)]'
+                      : arSubStyle === 'outline'
+                        ? 'bg-transparent [text-shadow:-1.5px_-1.5px_0_#000,1.5px_-1.5px_0_#000,-1.5px_1.5px_0_#000,1.5px_1.5px_0_#000,0_3px_10px_rgba(0,0,0,0.96)]'
+                        : 'bg-black/82 shadow-[0_6px_24px_rgba(0,0,0,0.9)] backdrop-blur-[2px]'
                   } ${
                     arSubSize === 'sm'
                       ? 'text-xs sm:text-sm xl:text-base'
-                      : arSubSize === 'lg'
-                        ? 'text-base sm:text-xl xl:text-2xl 2xl:text-3xl'
-                        : 'text-sm sm:text-lg xl:text-xl'
+                      : arSubSize === 'xl'
+                        ? 'text-lg sm:text-2xl xl:text-3xl 2xl:text-4xl'
+                        : arSubSize === 'lg'
+                          ? 'text-base sm:text-xl xl:text-2xl 2xl:text-3xl'
+                          : 'text-sm sm:text-lg xl:text-xl'
                   }`}
                 >
                   {activeArabicCue.text.split('\n').map((line, i) => (
@@ -1815,14 +2206,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </div>
                 </div>
 
-                {arTracksNote && (
+                {arTracksNote ? (
                   <p className="text-[11px] text-[#c8b89a]">{arTracksNote}</p>
-                )}
+                ) : selectedArTrack?.isAi ? (
+                  <p className="text-[11px] text-[#c8b89a]">
+                    Auto-translated track ({selectedArTrack.source}) — switch track above if a human translation is listed.
+                  </p>
+                ) : null}
 
                 {arCues.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <span className="text-[#9e989a] mr-0.5">Speech sync:</span>
+                      <span
+                        className="text-[#9e989a] mr-0.5"
+                        title="Fullscreen shortcuts: [ earlier 0.5s, ] later 0.5s (hold Shift for 2s), \ reset"
+                      >
+                        Speech sync:
+                      </span>
                       <button
                         type="button"
                         onClick={() => updateArOffsetSec((v) => v + 2)}
@@ -1948,6 +2348,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           <span className="px-2 text-[#9e989a]">Style</span>
                           {([
                             { id: 'boxed', label: 'Box' },
+                            { id: 'outline', label: 'Outline' },
                             { id: 'clean', label: 'Clean' },
                           ] as const).map((opt) => (
                             <button
@@ -1965,7 +2366,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
                         <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#121218] p-0.5 text-[11px]">
                           <span className="px-2 text-[#9e989a]">Size</span>
-                          {(['sm', 'md', 'lg'] as const).map((sz) => (
+                          {(['sm', 'md', 'lg', 'xl'] as const).map((sz) => (
                             <button
                               key={sz}
                               type="button"
@@ -2075,6 +2476,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     onChange={(e) => {
                       const nextSeason = Number(e.target.value);
                       setEpLimit(24);
+                      setActiveEpChunk(0);
                       onUpdateTitleState((prev) => ({
                         ...prev,
                         season: nextSeason,
@@ -2124,19 +2526,33 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </div>
 
           {!isFilmMode && (
-            <div className="border-b border-white/[0.06] px-3.5 py-2.5">
+            <div className="border-b border-white/[0.06] px-3.5 py-2.5 space-y-2">
+              {useChunks && chunkOptions.length > 1 && (
+                <select
+                  aria-label="Select episode range"
+                  value={safeChunk}
+                  onChange={(e) => setActiveEpChunk(Number(e.target.value))}
+                  className="min-h-[40px] lg:h-9 w-full rounded-lg border border-white/15 bg-[#191921] px-3 text-xs xl:text-sm font-semibold text-white tabular-nums focus:border-[#e11d48]"
+                >
+                  {chunkOptions.map((c) => (
+                    <option key={c.idx} value={c.idx}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              )}
               <form onSubmit={handleJumpSubmit} className="flex items-center gap-2" noValidate>
                 <input
                   type="number"
-                  min={1}
-                  max={Math.max(1, totalEps)}
+                  min={minEpNum}
+                  max={Math.max(minEpNum, maxEpNum)}
                   value={jumpInput}
                   onChange={(e) => {
                     setJumpInput(e.target.value);
                     setJumpMessage('');
                     setJumpErr(false);
                   }}
-                  placeholder={totalEps ? `Jump to ep (1–${totalEps})` : 'Jump to ep #'}
+                  placeholder={totalEps ? `Jump to ep (${minEpNum}–${maxEpNum})` : 'Jump to ep #'}
                   disabled={totalEps === 0}
                   aria-label="Jump to episode number"
                   className="min-h-[44px] lg:h-9 xl:h-10 w-full rounded-lg border border-white/12 bg-[#16161d] px-3 text-xs xl:text-sm text-white placeholder:text-[#7f797c] focus:border-[#e11d48] disabled:opacity-45"
@@ -2212,7 +2628,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   })}
                 </div>
 
-                {visibleLimit < totalEps && (
+                {!useChunks && visibleLimit < totalEps && (
                   <button
                     type="button"
                     onClick={() => setEpLimit((l) => l + 48)}
@@ -2328,7 +2744,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   })}
                 </div>
 
-                {visibleLimit < totalEps && (
+                {!useChunks && visibleLimit < totalEps && (
                   <button
                     type="button"
                     onClick={() => setEpLimit((l) => l + 24)}

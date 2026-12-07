@@ -26,6 +26,10 @@
     font-family: var(--font-display);
   }
 
+  .font-arabic-sub {
+    font-family: "Noto Sans Arabic", var(--font-body), system-ui, sans-serif;
+  }
+
   :where(a, button, input, select, textarea, [tabindex], [data-spatial-card]) {
     scroll-margin-top: 96px;
     scroll-margin-bottom: 64px;
@@ -37,7 +41,7 @@
   html[data-input-mode="keyboard"] :where(a, button, input, select, textarea, [tabindex]):focus {
     outline: 2.5px solid #ffffff;
     outline-offset: 2px;
-    box-shadow: 0 0 0 5px rgba(225, 29, 72, 0.78), 0 10px 26px rgba(0, 0, 0, 0.7);
+    box-shadow: 0 0 0 5px rgba(225, 29, 72, 0.82);
   }
 
   /* Unified search bar uses focus-within on the outer shell instead of an inner input ring */
@@ -56,7 +60,7 @@
   html[data-input-mode="keyboard"] .search-shell:focus-within {
     outline: 2.5px solid #ffffff;
     outline-offset: 2px;
-    box-shadow: 0 0 0 5px rgba(225, 29, 72, 0.75), 0 0 28px rgba(225, 29, 72, 0.25);
+    box-shadow: 0 0 0 5px rgba(225, 29, 72, 0.82);
   }
 
   @media (min-width: 1280px) {
@@ -65,7 +69,7 @@
     html[data-input-mode="keyboard"] .search-shell:focus-within {
       outline-width: 3px;
       outline-offset: 3px;
-      box-shadow: 0 0 0 6px rgba(225, 29, 72, 0.88), 0 16px 38px rgba(0, 0, 0, 0.82);
+      box-shadow: 0 0 0 6px rgba(225, 29, 72, 0.9);
     }
   }
 }

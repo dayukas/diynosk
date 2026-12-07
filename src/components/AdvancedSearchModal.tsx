@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, Mic, X } from 'lucide-react';
+import { ORIGIN_LANGUAGE_OPTIONS } from '../services/catalogApi';
 import type { MediaKind, SortMode } from '../types/media';
 import { useVoiceSearch } from '../hooks/useVoiceSearch';
 
@@ -7,6 +8,7 @@ export interface AdvancedSearchValues {
   query: string;
   type: 'All' | MediaKind;
   genre: string;
+  origin?: string;
   year: string;
   rating: string;
   sort: SortMode;
@@ -45,6 +47,7 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
   const [query, setQuery] = useState(initialValues.query);
   const [type, setType] = useState<'All' | MediaKind>(initialValues.type);
   const [genre, setGenre] = useState(initialValues.genre);
+  const [origin, setOrigin] = useState(initialValues.origin || 'All');
   const [year, setYear] = useState(initialValues.year);
   const [rating, setRating] = useState(initialValues.rating);
   const [sort, setSort] = useState<SortMode>(initialValues.sort);
@@ -65,6 +68,7 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
       setQuery(initialValues.query);
       setType(initialValues.type);
       setGenre(initialValues.genre);
+      setOrigin(initialValues.origin || 'All');
       setYear(initialValues.year);
       setRating(initialValues.rating);
       setSort(initialValues.sort);
@@ -88,18 +92,27 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
     stopListening();
     const cleanQuery = query.trim();
     const cleanYear = year.trim();
-    if (!cleanQuery && type === 'All' && genre === 'All' && !cleanYear && rating === '0' && sort === 'trending') {
+    if (
+      !cleanQuery &&
+      type === 'All' &&
+      genre === 'All' &&
+      origin === 'All' &&
+      !cleanYear &&
+      rating === '0' &&
+      sort === 'trending'
+    ) {
       setErrorMsg('Enter a title or choose at least one filter.');
       return;
     }
     setErrorMsg('');
-    onSubmit({ query: cleanQuery, type, genre, year: cleanYear, rating, sort });
+    onSubmit({ query: cleanQuery, type, genre, origin, year: cleanYear, rating, sort });
   };
 
   const handleReset = () => {
     setQuery('');
     setType('All');
     setGenre('All');
+    setOrigin('All');
     setYear('');
     setRating('0');
     setSort('trending');
@@ -198,6 +211,21 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
             </label>
 
             <label className="block space-y-1.5 text-xs xl:text-sm font-medium text-[#c8c2c4]">
+              <span>Origin / language</span>
+              <select
+                value={origin}
+                onChange={(e) => setOrigin(e.target.value)}
+                className="h-11 xl:h-12 w-full rounded-lg border border-white/15 bg-[#19191f] px-3 text-xs xl:text-sm text-white focus:border-[#e11d48]"
+              >
+                {ORIGIN_LANGUAGE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1.5 text-xs xl:text-sm font-medium text-[#c8c2c4]">
               <span>Release year</span>
               <input
                 type="number"
@@ -224,7 +252,7 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
               </select>
             </label>
 
-            <label className="block space-y-1.5 text-xs xl:text-sm font-medium text-[#c8c2c4] sm:col-span-2">
+            <label className="block space-y-1.5 text-xs xl:text-sm font-medium text-[#c8c2c4]">
               <span>Sort by</span>
               <select
                 value={sort}
