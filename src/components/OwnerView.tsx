@@ -15,6 +15,7 @@ import {
   Play,
   RefreshCw,
   Save,
+  Search,
   Server,
   ShieldCheck,
   Smartphone,
@@ -23,6 +24,7 @@ import {
   Trash2,
   Tv,
   Users,
+  X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
@@ -35,7 +37,9 @@ import {
   ALL_PLAYER_SERVERS,
   DEFAULT_SITE_CONFIG,
   OWNER_EMAILS,
-  isOwnerUser,
+  WAIFU_HELPER_EMAILS,
+  getDashboardMeta,
+  hasDashboardAccess,
 } from '../services/owner';
 
 interface OwnerViewProps {
@@ -104,7 +108,8 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
   onBackHome,
   onShowToast,
 }) => {
-  const verifiedOwner = isOwnerUser(user);
+  const verifiedOwner = hasDashboardAccess(user);
+  const dashboardMeta = useMemo(() => getDashboardMeta(user), [user]);
   const [activeTab, setActiveTab] = useState<OwnerSubTab>('overview');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
@@ -113,12 +118,20 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
   const [configDraft, setConfigDraft] = useState<SiteConfigSettings>(siteConfig);
   const [savingConfig, setSavingConfig] = useState(false);
   const [deletingVisitId, setDeletingVisitId] = useState('');
+  const [visitorSearch, setVisitorSearch] = useState('');
+  const [visitorDeviceFilter, setVisitorDeviceFilter] = useState<'all' | VisitorDeviceType>('all');
+  const [visitorAccountFilter, setVisitorAccountFilter] = useState<'all' | 'signedIn' | 'guest'>('all');
+  const [confirmBulkClear, setConfirmBulkClear] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const [health, setHealth] = useState<HealthCheckState>({
     tmdb: 'idle',
     anilist: 'idle',
     subtitles: 'idle',
     checkedAtMs: 0,
   });
+
+  const onSiteConfigSavedRef = React.useRef(onSiteConfigSaved);
+  onSiteConfigSavedRef.current = onSiteConfigSaved;
 
   useEffect(() => {
     setConfigDraft(siteConfig);
@@ -134,24 +147,28 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
       const result = await fb.fetchOwnerDashboardData();
       setData(result);
       setConfigDraft(result.siteConfig);
-      onSiteConfigSaved(result.siteConfig);
+      onSiteConfigSavedRef.current(result.siteConfig);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isPerm = /permission|insufficient/i.test(msg);
       setPermissionBlocked(isPerm);
       setErrorMsg(
         isPerm
-          ? 'Firestore rejected the owner query. Make sure the updated firestore.rules are deployed to your Firebase database.'
-          : 'Could not load owner analytics right now.'
+          ? 'Firestore rejected the dashboard query. Make sure the updated firestore.rules are deployed to your Firebase database.'
+          : 'Could not load dashboard analytics right now.'
       );
     } finally {
       setLoading(false);
     }
-  }, [verifiedOwner, onSiteConfigSaved]);
+  }, [verifiedOwner]);
 
   useEffect(() => {
     void loadAnalytics();
   }, [loadAnalytics]);
+
+  useEffect(() => {
+    setConfirmBulkClear(false);
+  }, [visitorSearch, visitorDeviceFilter, visitorAccountFilter, activeTab]);
 
   const runHealthChecks = useCallback(async () => {
     setHealth({ tmdb: 'checking', anilist: 'checking', subtitles: 'checking', checkedAtMs: Date.now() });
@@ -321,18 +338,59 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
     }
   };
 
+  const filteredVisits = useMemo(() => {
+    const visits = data?.recentVisits || [];
+    const q = visitorSearch.trim().toLowerCase();
+    return visits.filter((v) => {
+      if (visitorDeviceFilter !== 'all' && v.deviceType !== visitorDeviceFilter) return false;
+      if (visitorAccountFilter === 'signedIn' && !v.signedIn) return false;
+      if (visitorAccountFilter === 'guest' && v.signedIn) return false;
+      if (q) {
+        const hay = `${v.visitorId} ${v.entryPath} ${v.referrerHost || 'direct'}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data?.recentVisits, visitorSearch, visitorDeviceFilter, visitorAccountFilter]);
+
+  const handleBulkDeleteVisits = async () => {
+    const targetIds = filteredVisits.slice(0, 100).map((v) => v.visitId);
+    if (targetIds.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      const fb = await import('../services/firebase');
+      const deletedCount = await fb.deleteOwnerSiteVisits(targetIds);
+      const deletedSet = new Set(targetIds);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              totalVisitsAllTime: Math.max(0, prev.totalVisitsAllTime - deletedCount),
+              recentVisits: prev.recentVisits.filter((v) => !deletedSet.has(v.visitId)),
+            }
+          : prev
+      );
+      setConfirmBulkClear(false);
+      onShowToast(`Removed ${deletedCount} visit record${deletedCount === 1 ? '' : 's'}`);
+    } catch {
+      onShowToast('Could not clear visitor records');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   const handleExportAnalytics = () => {
     if (!data) return;
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `diynosk-owner-analytics-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `diynosk-${dashboardMeta.isWaifuHelper ? 'waifu-hub' : 'owner'}-analytics-${new Date().toISOString().slice(0, 10)}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    onShowToast('Owner analytics exported');
+    onShowToast(`${dashboardMeta.navLabel} analytics exported`);
   };
 
   if (!verifiedOwner) return null;
@@ -341,7 +399,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
 
   return (
     <section
-      aria-label="Owner Studio"
+      aria-label={dashboardMeta.studioTitle}
       className="mx-auto min-h-[75vh] w-full max-w-[1720px] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 pt-6 pb-20 space-y-6"
     >
       {/* Top Studio Header */}
@@ -350,12 +408,12 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#e11d48]/45 bg-[#e11d48]/14 px-2.5 py-1 text-[11px] font-bold uppercase tracking-[0.14em] text-[#fb7185]">
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-              Owner Only
+              {dashboardMeta.badgeLabel}
             </span>
             <span className="text-xs text-[#9e989a] truncate">{user?.email}</span>
           </div>
           <h1 className="font-display text-2xl sm:text-3xl xl:text-4xl font-extrabold tracking-tight text-white">
-            DIYNOSK Owner Studio
+            {dashboardMeta.studioTitle}
           </h1>
           <p className="text-xs sm:text-sm text-[#9e989a]">
             Live visitor traffic, stream telemetry, synced accounts, and site-wide server &amp; announcement controls.
@@ -398,7 +456,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
       {/* Sub-navigation Tabs */}
       <div
         role="tablist"
-        aria-label="Owner dashboard sections"
+        aria-label={`${dashboardMeta.navLabel} dashboard sections`}
         className="flex max-w-full overflow-x-auto no-scrollbar items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#0e0e14] p-1.5"
       >
         {(
@@ -557,31 +615,33 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-14 items-end gap-1.5 sm:gap-2 pt-4 h-48">
-                    {analytics.last14Days.map((day) => {
-                      const heightPct = day.count > 0 ? Math.max(10, Math.round((day.count / analytics.peakDayCount) * 100)) : 4;
-                      return (
-                        <div key={day.dateKey} className="flex h-full flex-col items-center justify-end gap-1.5 group">
-                          <span className="text-[10px] font-semibold text-[#e4dfe0] opacity-80 group-hover:opacity-100 tabular-nums">
-                            {day.count > 0 ? day.count : ''}
-                          </span>
-                          <div className="w-full flex-1 flex items-end">
-                            <div
-                              title={`${day.label}: ${day.count} visit${day.count === 1 ? '' : 's'}`}
-                              style={{ height: `${heightPct}%` }}
-                              className={`w-full rounded-t-md transition-all ${
-                                day.count > 0
-                                  ? 'bg-gradient-to-t from-[#9f1239] to-[#fb7185] group-hover:from-[#e11d48] group-hover:to-[#fda4af]'
-                                  : 'bg-white/[0.06]'
-                              }`}
-                            />
+                  <div className="overflow-x-auto pb-1">
+                    <div className="grid min-w-[490px] sm:min-w-0 grid-cols-14 items-end gap-1.5 sm:gap-2 pt-4 h-48">
+                      {analytics.last14Days.map((day) => {
+                        const heightPct = day.count > 0 ? Math.max(10, Math.round((day.count / analytics.peakDayCount) * 100)) : 4;
+                        return (
+                          <div key={day.dateKey} className="flex h-full flex-col items-center justify-end gap-1.5 group">
+                            <span className="text-[10px] font-semibold text-[#e4dfe0] opacity-80 group-hover:opacity-100 tabular-nums">
+                              {day.count > 0 ? day.count : ''}
+                            </span>
+                            <div className="w-full flex-1 flex items-end">
+                              <div
+                                title={`${day.label}: ${day.count} visit${day.count === 1 ? '' : 's'}`}
+                                style={{ height: `${heightPct}%` }}
+                                className={`w-full rounded-t-md transition-all ${
+                                  day.count > 0
+                                    ? 'bg-gradient-to-t from-[#9f1239] to-[#fb7185] group-hover:from-[#e11d48] group-hover:to-[#fda4af]'
+                                    : 'bg-white/[0.06]'
+                                }`}
+                              />
+                            </div>
+                            <span className="text-[10px] text-[#8e888a] truncate max-w-full tabular-nums">
+                              {day.dateKey.slice(5)}
+                            </span>
                           </div>
-                          <span className="text-[10px] text-[#8e888a] truncate max-w-full tabular-nums">
-                            {day.dateKey.slice(5)}
-                          </span>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 </section>
 
@@ -772,22 +832,61 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                     })}
                   </div>
 
-                  <div className="pt-2 border-t border-white/[0.07] space-y-2">
-                    <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#9e989a]">
-                      Authorized Owner Emails
-                    </p>
-                    <div className="space-y-1 text-xs text-[#d4ced0]">
-                      {OWNER_EMAILS.map((email) => (
-                        <div key={email} className="flex items-center justify-between gap-2">
-                          <span className="truncate">{email}</span>
-                          {user?.email?.toLowerCase() === email && (
-                            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
-                              Active
-                            </span>
-                          )}
+                  <div className="pt-2 border-t border-white/[0.07] space-y-2.5">
+                    {dashboardMeta.isWaifuHelper ? (
+                      <>
+                        <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#9e989a]">
+                          Waifu Hub Access
+                        </p>
+                        <div className="space-y-1 text-xs text-[#d4ced0]">
+                          {WAIFU_HELPER_EMAILS.map((email) => (
+                            <div key={email} className="flex items-center justify-between gap-2">
+                              <span className="truncate">{email}</span>
+                              {user?.email?.toLowerCase() === email && (
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#9e989a]">
+                            Authorized Owner Emails
+                          </p>
+                          <div className="space-y-1 text-xs text-[#d4ced0]">
+                            {OWNER_EMAILS.map((email) => (
+                              <div key={email} className="flex items-center justify-between gap-2">
+                                <span className="truncate">{email}</span>
+                                {user?.email?.toLowerCase() === email && (
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                                    Active
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="space-y-1.5 pt-1.5 border-t border-white/[0.05]">
+                          <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#9e989a]">
+                            Waifu Hub Helper
+                          </p>
+                          <div className="space-y-1 text-xs text-[#d4ced0]">
+                            {WAIFU_HELPER_EMAILS.map((email) => (
+                              <div key={email} className="flex items-center justify-between gap-2">
+                                <span className="truncate">{email}</span>
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-[#fb7185]">
+                                  Waifu Hub
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </section>
               </div>
@@ -1071,18 +1170,116 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
           {/* RECENT VISITORS TAB */}
           {activeTab === 'visitors' && (
             <section className="rounded-2xl border border-white/[0.09] bg-[#0e0e14] overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
-                <div>
-                  <h2 className="font-display text-lg font-bold text-white">Recent Visitor Sessions</h2>
-                  <p className="text-xs text-[#9e989a]">
-                    Latest {data?.recentVisits.length ?? 0} sessions recorded across the site (non-PII telemetry).
-                  </p>
+              <div className="flex flex-col gap-3.5 border-b border-white/[0.08] px-5 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-white">Recent Visitor Sessions</h2>
+                    <p className="text-xs text-[#9e989a] tabular-nums">
+                      Showing {Math.min(filteredVisits.length, 100)} of {filteredVisits.length} matching sessions ({data?.recentVisits.length ?? 0} total loaded, non-PII telemetry).
+                    </p>
+                  </div>
+
+                  {filteredVisits.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      {!confirmBulkClear ? (
+                        <button
+                          type="button"
+                          disabled={bulkDeleting}
+                          onClick={() => setConfirmBulkClear(true)}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/12 bg-[#14141d] px-3 text-xs font-semibold text-[#e4dfe0] hover:border-[#e11d48]/60 hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                          <span>
+                            Clear {Math.min(filteredVisits.length, 100)} shown
+                          </span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={bulkDeleting}
+                            onClick={() => void handleBulkDeleteVisits()}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#e11d48] px-3 text-xs font-semibold text-white hover:bg-[#be123c] disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {bulkDeleting
+                                ? 'Clearing…'
+                                : `Confirm delete (${Math.min(filteredVisits.length, 100)})`}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={bulkDeleting}
+                            onClick={() => setConfirmBulkClear(false)}
+                            className="min-h-[38px] rounded-xl border border-white/12 bg-[#14141d] px-3 text-xs font-medium text-[#b5afb2] hover:text-white cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Filter Controls */}
+                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8e888a]"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      value={visitorSearch}
+                      onChange={(e) => setVisitorSearch(e.target.value)}
+                      placeholder="Filter by visitor ID, route (/anime), or referrer…"
+                      aria-label="Filter recent visitors"
+                      className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#14141d] pl-9 pr-8 text-xs text-white placeholder:text-[#787276] focus:border-[#e11d48] focus:outline-none"
+                    />
+                    {visitorSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setVisitorSearch('')}
+                        aria-label="Clear visitor search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center rounded-full text-[#9e989a] hover:bg-white/10 hover:text-white cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <select
+                    aria-label="Filter by device type"
+                    value={visitorDeviceFilter}
+                    onChange={(e) => setVisitorDeviceFilter(e.target.value as 'all' | VisitorDeviceType)}
+                    className="min-h-[40px] rounded-xl border border-white/12 bg-[#14141d] px-3 text-xs font-medium text-white focus:border-[#e11d48]"
+                  >
+                    <option value="all">All devices</option>
+                    <option value="desktop">Desktop</option>
+                    <option value="mobile">Mobile</option>
+                    <option value="tablet">Tablet</option>
+                    <option value="tv">TV Mode</option>
+                  </select>
+
+                  <select
+                    aria-label="Filter by account status"
+                    value={visitorAccountFilter}
+                    onChange={(e) => setVisitorAccountFilter(e.target.value as 'all' | 'signedIn' | 'guest')}
+                    className="min-h-[40px] rounded-xl border border-white/12 bg-[#14141d] px-3 text-xs font-medium text-white focus:border-[#e11d48]"
+                  >
+                    <option value="all">All visitors</option>
+                    <option value="guest">Guests only</option>
+                    <option value="signedIn">Signed-in only</option>
+                  </select>
                 </div>
               </div>
 
-              {!data?.recentVisits.length ? (
+              {!filteredVisits.length ? (
                 <p className="px-5 py-10 text-sm text-[#9e989a] text-center">
-                  No visitor sessions logged yet.
+                  {data?.recentVisits.length
+                    ? 'No visitor sessions match your current filter.'
+                    : 'No visitor sessions logged yet.'}
                 </p>
               ) : (
                 <div className="overflow-x-auto">
@@ -1099,7 +1296,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.05]">
-                      {data.recentVisits.slice(0, 100).map((v) => {
+                      {filteredVisits.slice(0, 100).map((v) => {
                         const devMeta = DEVICE_META[v.deviceType];
                         const DevIcon = devMeta.icon;
                         return (
@@ -1136,7 +1333,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                             <td className="px-4 py-3 text-right">
                               <button
                                 type="button"
-                                disabled={deletingVisitId === v.visitId}
+                                disabled={deletingVisitId === v.visitId || bulkDeleting}
                                 onClick={() => void handleDeleteVisit(v.visitId)}
                                 aria-label={`Delete visit ${v.visitId}`}
                                 title="Delete visit entry"
@@ -1182,6 +1379,8 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                         <th className="px-4 py-3 font-semibold">Watching</th>
                         <th className="px-4 py-3 font-semibold">Watch Later</th>
                         <th className="px-4 py-3 font-semibold">Favorites</th>
+                        <th className="px-4 py-3 font-semibold">History</th>
+                        <th className="px-4 py-3 font-semibold">Ratings</th>
                         <th className="px-4 py-3 font-semibold">Episodes Watched</th>
                         <th className="px-4 py-3 font-semibold">Custom Lists</th>
                         <th className="px-4 py-3 font-semibold">Last Synced</th>
@@ -1201,6 +1400,8 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                           <td className="px-4 py-3 text-[#e4dfe0]">{u.watchingCount}</td>
                           <td className="px-4 py-3 text-[#e4dfe0]">{u.laterCount}</td>
                           <td className="px-4 py-3 text-[#e4dfe0]">{u.favoritesCount}</td>
+                          <td className="px-4 py-3 text-[#e4dfe0]">{u.historyCount}</td>
+                          <td className="px-4 py-3 text-[#e4dfe0]">{u.ratingsCount}</td>
                           <td className="px-4 py-3 text-[#e4dfe0]">{u.watchedEpisodesCount}</td>
                           <td className="px-4 py-3 text-[#e4dfe0]">{u.customListsCount}</td>
                           <td className="px-4 py-3 text-[#9e989a] whitespace-nowrap">

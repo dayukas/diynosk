@@ -70,7 +70,8 @@ import {
   ALL_PLAYER_SERVERS,
   DEFAULT_SITE_CONFIG,
   detectVisitorDeviceType,
-  isOwnerUser,
+  getDashboardMeta,
+  hasDashboardAccess,
   loadCachedSiteConfig,
   saveCachedSiteConfig,
 } from './services/owner';
@@ -264,6 +265,8 @@ export default function App() {
   const [focusSearchNonce, setFocusSearchNonce] = useState(0);
   const [tvOverlayOpen, setTvOverlayOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
+    const cachedCfg = loadCachedSiteConfig();
+    if (cachedCfg && !cachedCfg.enableTvMode) return false;
     const path = window.location.pathname.replace(/\/+$/, '') || '/';
     return (path === '/' || path === '/tv') && detectTvBrowser(loadTvModePreference());
   });
@@ -272,7 +275,32 @@ export default function App() {
   );
   const tvBackHandlerRef = useRef<(() => boolean) | null>(null);
 
+  // Firebase Cloud Account Sync & Owner Studio state
+  const [user, setUser] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [siteConfig, setSiteConfig] = useState<SiteConfigSettings>(() => loadCachedSiteConfig() || DEFAULT_SITE_CONFIG);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+  const isOwner = useMemo(() => hasDashboardAccess(user), [user]);
+  const dashboardMeta = useMemo(() => getDashboardMeta(user), [user]);
+  const isOwnerRef = useRef(isOwner);
+  isOwnerRef.current = isOwner;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const authCheckedRef = useRef(authChecked);
+  authCheckedRef.current = authChecked;
+  const enableTvModeRef = useRef(siteConfig.enableTvMode);
+  enableTvModeRef.current = siteConfig.enableTvMode;
+  const visitLoggedRef = useRef(false);
+  const cloudExistsRef = useRef(false);
+  const cloudHydratedRef = useRef(false);
+  const lastSyncedSigRef = useRef('');
+  const popstateActiveRef = useRef(false);
+  const initialRouteParsedRef = useRef(false);
+
   const openTvMode = useCallback(() => {
+    if (!enableTvModeRef.current) return;
     saveTvModePreference('tv');
     setTvOverlayOpen(true);
   }, []);
@@ -282,24 +310,16 @@ export default function App() {
     setTvOverlayOpen(false);
   }, []);
 
-  // Firebase Cloud Account Sync & Owner Studio state
-  const [user, setUser] = useState<User | null>(null);
-  const [authChecked, setAuthChecked] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [cloudSyncing, setCloudSyncing] = useState(false);
-  const [siteConfig, setSiteConfig] = useState<SiteConfigSettings>(() => loadCachedSiteConfig() || DEFAULT_SITE_CONFIG);
-  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
-  const isOwner = useMemo(() => isOwnerUser(user), [user]);
-  const isOwnerRef = useRef(isOwner);
-  isOwnerRef.current = isOwner;
-  const authCheckedRef = useRef(authChecked);
-  authCheckedRef.current = authChecked;
-  const visitLoggedRef = useRef(false);
-  const cloudExistsRef = useRef(false);
-  const cloudHydratedRef = useRef(false);
-  const lastSyncedSigRef = useRef('');
-  const popstateActiveRef = useRef(false);
-  const initialRouteParsedRef = useRef(false);
+  const handleSiteConfigSaved = useCallback((nextConfig: SiteConfigSettings) => {
+    setSiteConfig(nextConfig);
+    saveCachedSiteConfig(nextConfig);
+  }, []);
+
+  useEffect(() => {
+    if (!siteConfig.enableTvMode && tvOverlayOpen) {
+      setTvOverlayOpen(false);
+    }
+  }, [siteConfig.enableTvMode, tvOverlayOpen]);
 
   useEffect(() => {
     if (!siteConfig.allowExplicitAnime && homeExplicit !== 'All') {
@@ -309,7 +329,7 @@ export default function App() {
 
   useEffect(() => {
     setAnnouncementDismissed(false);
-  }, [siteConfig.announcementText, siteConfig.announcementEnabled]);
+  }, [siteConfig.announcementText, siteConfig.announcementEnabled, siteConfig.announcementTone]);
 
   // Toast
   const [toastMsg, setToastMsg] = useState('');
@@ -1678,15 +1698,6 @@ export default function App() {
       persistPlayerProgress(playerObj);
       setViewMode('player');
       window.scrollTo(0, 0);
-
-      void loadFirebaseModule().then((fb) => {
-        void fb.recordPlayEvent(
-          item.kind,
-          item.kind === 'Anime' ? mediaAnilistId || mediaApiId : mediaApiId,
-          item.title,
-          resolvedProvider
-        );
-      });
     },
     [
       continueProgress,
@@ -1697,6 +1708,32 @@ export default function App() {
       viewMode,
     ]
   );
+
+  // Record initial play and any in-player server switches (deduped per title+server/session)
+  useEffect(() => {
+    if (viewMode !== 'player' || !currentPlayerTitle?.title || !currentPlayerTitle?.sourceProvider) {
+      return;
+    }
+    const mediaId =
+      currentPlayerTitle.kind === 'Anime'
+        ? currentPlayerTitle.anilistId || currentPlayerTitle.apiId
+        : currentPlayerTitle.apiId;
+    void loadFirebaseModule().then((fb) => {
+      void fb.recordPlayEvent(
+        currentPlayerTitle.kind,
+        mediaId || currentPlayerTitle.title,
+        currentPlayerTitle.title,
+        currentPlayerTitle.sourceProvider
+      );
+    });
+  }, [
+    viewMode,
+    currentPlayerTitle?.title,
+    currentPlayerTitle?.kind,
+    currentPlayerTitle?.apiId,
+    currentPlayerTitle?.anilistId,
+    currentPlayerTitle?.sourceProvider,
+  ]);
 
   const handlePlayerProgressTick = useCallback(
     (pos: { season?: number; episode?: number; currentTime?: number; duration?: number }, force = false) => {
@@ -2147,17 +2184,17 @@ export default function App() {
     isFilteringHome,
   ]);
 
-  useSpatialNavigation(handleSpatialBack, openTvMode);
+  useSpatialNavigation(handleSpatialBack, siteConfig.enableTvMode ? openTvMode : undefined);
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 640px)');
     const evaluate = () => {
       const wasTv = prevLargeScreenRef.current;
-      const isTv = mq.matches && detectTvBrowser(loadTvModePreference());
+      const isTv = siteConfig.enableTvMode && mq.matches && detectTvBrowser(loadTvModePreference());
       prevLargeScreenRef.current = isTv;
       if (!wasTv && isTv && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
         setTvOverlayOpen(true);
-      } else if (!mq.matches) {
+      } else if (!mq.matches || !siteConfig.enableTvMode) {
         setTvOverlayOpen(false);
       }
     };
@@ -2167,7 +2204,7 @@ export default function App() {
       mq.removeEventListener('change', evaluate);
       window.removeEventListener('resize', evaluate);
     };
-  }, [viewMode, isSearchActive, isFilteringHome]);
+  }, [viewMode, isSearchActive, isFilteringHome, siteConfig.enableTvMode]);
 
   // Real History API URL Routing & Cold-Load Deep-Link Hydration
   const routeAbortRef = useRef<AbortController | null>(null);
@@ -2292,7 +2329,7 @@ export default function App() {
       setSearchQuery('');
       setSearchPageActive(false);
 
-      if (path === '/owner') {
+      if (path === '/owner' || path === '/waifu-hub') {
         setSearchPageActive(false);
         if (isOwnerRef.current) {
           setViewMode('owner');
@@ -2324,7 +2361,7 @@ export default function App() {
         setHomeYear('All');
         setHomeRating('0');
         setHomeSort('trending');
-        setTvOverlayOpen(true);
+        setTvOverlayOpen(enableTvModeRef.current);
       } else if (path === '/movies') {
         setViewMode('home');
         setBrowseType('Film');
@@ -2363,24 +2400,30 @@ export default function App() {
   useEffect(() => {
     if (!authChecked) return;
     const path = window.location.pathname.replace(/\/+$/, '') || '/';
-    if (path === '/owner') {
-      if (isOwner && viewMode !== 'owner') {
-        setViewMode('owner');
-      } else if (!isOwner && viewMode !== 'not-found') {
-        setNotFoundPath('/owner');
+    if (path === '/owner' || path === '/waifu-hub') {
+      if (isOwner) {
+        if (viewModeRef.current !== 'owner') {
+          setViewMode('owner');
+        }
+      } else if (viewModeRef.current === 'owner') {
+        setViewMode('home');
+      } else if (viewModeRef.current !== 'not-found') {
+        setNotFoundPath(path);
         setViewMode('not-found');
       }
       return;
     }
-    if (viewMode === 'owner' && !isOwner) {
+    if (viewModeRef.current === 'owner' && !isOwner) {
       setViewMode('home');
     }
-  }, [authChecked, isOwner, viewMode]);
+  }, [authChecked, isOwner]);
 
   useEffect(() => {
     if (routeHydrating) return;
+    const currentNormalizedPath = window.location.pathname.replace(/\/+$/, '');
     const pendingOwnerDeepLink =
-      !authChecked && window.location.pathname.replace(/\/+$/, '') === '/owner';
+      !authChecked &&
+      (currentNormalizedPath === '/owner' || currentNormalizedPath === '/waifu-hub');
     if (pendingOwnerDeepLink) return;
 
     const toRouteKind = (k: MediaKind) => (k === 'Film' ? 'movie' : k === 'Series' ? 'tv' : 'anime');
@@ -2425,8 +2468,8 @@ export default function App() {
       nextUrl = notFoundPath || window.location.pathname;
       nextTitle = 'Page Not Found · DIYNOSK';
     } else if (viewMode === 'owner') {
-      nextUrl = '/owner';
-      nextTitle = 'Owner Studio · DIYNOSK';
+      nextUrl = dashboardMeta.routePath;
+      nextTitle = dashboardMeta.documentTitle;
     } else if (viewMode === 'library') {
       nextUrl = activeLibraryTab !== 'watching' ? `/library?tab=${activeLibraryTab}` : '/library';
       nextTitle = 'My Library · DIYNOSK';
@@ -2444,7 +2487,7 @@ export default function App() {
     } else if (browseType === 'Anime') {
       nextUrl = '/anime';
       nextTitle = 'Anime · DIYNOSK';
-    } else if (tvOverlayOpen && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
+    } else if (tvOverlayOpen && siteConfig.enableTvMode && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
       if (window.location.pathname === '/tv') {
         nextUrl = '/tv';
       }
@@ -2510,6 +2553,9 @@ export default function App() {
     searchType,
     browseType,
     tvOverlayOpen,
+    siteConfig.enableTvMode,
+    dashboardMeta.routePath,
+    dashboardMeta.documentTitle,
   ]);
 
   const originHeadingLabel =
@@ -2536,7 +2582,12 @@ export default function App() {
                 ? homeGenre
                 : 'Browse titles';
 
-  const tvActive = tvOverlayOpen && !routeHydrating && viewMode !== 'player' && viewMode !== 'detail';
+  const tvActive =
+    siteConfig.enableTvMode &&
+    tvOverlayOpen &&
+    !routeHydrating &&
+    viewMode !== 'player' &&
+    viewMode !== 'detail';
 
   return (
     <div
@@ -2558,6 +2609,7 @@ export default function App() {
           user={user}
           authBusy={authBusy}
           isOwner={isOwner}
+          ownerLabel={dashboardMeta.navLabel}
           onSignIn={() => void handleSignIn()}
           onShowToast={showToast}
           onGoHome={handleGoHome}
@@ -2644,26 +2696,42 @@ export default function App() {
           >
             {siteConfig.announcementEnabled &&
               siteConfig.announcementText.trim() &&
-              !announcementDismissed && (
-                <div
-                  role="region"
-                  aria-label="Site announcement"
-                  className="mb-6 flex items-center justify-between gap-3 rounded-xl border border-[#e11d48]/35 bg-gradient-to-r from-[#e11d48]/14 via-[#151118] to-[#121218] px-4 py-3 text-xs sm:text-sm text-[#f4f1f0]"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <Megaphone className="h-4 w-4 shrink-0 text-[#fb7185]" aria-hidden="true" />
-                    <p className="min-w-0 leading-relaxed">{siteConfig.announcementText}</p>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Dismiss announcement"
-                    onClick={() => setAnnouncementDismissed(true)}
-                    className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#b5afb2] hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+              !announcementDismissed && (() => {
+                const tone = siteConfig.announcementTone;
+                const containerToneClass =
+                  tone === 'info'
+                    ? 'border-sky-400/35 bg-gradient-to-r from-sky-500/14 via-[#101621] to-[#121218] text-sky-50'
+                    : tone === 'highlight'
+                      ? 'border-amber-400/35 bg-gradient-to-r from-amber-500/14 via-[#19150c] to-[#121218] text-amber-50'
+                      : 'border-[#e11d48]/45 bg-gradient-to-r from-[#e11d48]/18 via-[#191015] to-[#121218] text-[#fff1f2]';
+                const iconToneClass =
+                  tone === 'info'
+                    ? 'text-sky-400'
+                    : tone === 'highlight'
+                      ? 'text-amber-300'
+                      : 'text-[#fb7185]';
+                return (
+                  <div
+                    role="region"
+                    aria-label="Site announcement"
+                    data-announcement-tone={tone}
+                    className={`mb-6 flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs sm:text-sm ${containerToneClass}`}
                   >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              )}
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Megaphone className={`h-4 w-4 shrink-0 ${iconToneClass}`} aria-hidden="true" />
+                      <p className="min-w-0 leading-relaxed">{siteConfig.announcementText}</p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Dismiss announcement"
+                      onClick={() => setAnnouncementDismissed(true)}
+                      className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#b5afb2] hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                );
+              })()}
 
             {/* Search Results View */}
             {isSearchActive ? (
@@ -3703,10 +3771,7 @@ export default function App() {
           <OwnerView
             user={user}
             siteConfig={siteConfig}
-            onSiteConfigSaved={(nextConfig) => {
-              setSiteConfig(nextConfig);
-              saveCachedSiteConfig(nextConfig);
-            }}
+            onSiteConfigSaved={handleSiteConfigSaved}
             onBackHome={handleGoHome}
             onShowToast={showToast}
           />
@@ -3883,6 +3948,7 @@ export default function App() {
             activeView={topBarActiveView}
             browseType={browseType}
             isOwner={isOwner}
+            ownerLabel={dashboardMeta.navLabel}
             onGoHome={handleGoHome}
             onSelectKind={handleSelectKind}
             onOpenLibrary={handleOpenLibrary}

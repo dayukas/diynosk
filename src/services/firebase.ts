@@ -17,6 +17,7 @@ import {
   setDoc,
   Timestamp,
   updateDoc,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -35,7 +36,7 @@ import type {
 } from '../types/media';
 import {
   DEFAULT_SITE_CONFIG,
-  isOwnerUser,
+  hasDashboardAccess,
   loadCachedSiteConfig,
   sanitizeSiteConfig,
   saveCachedSiteConfig,
@@ -435,7 +436,7 @@ export async function recordPlayEvent(
   const cleanId = String(mediaId || mediaTitle || 'unknown').trim().slice(0, 64) || 'unknown';
   const cleanTitle = String(mediaTitle || 'Untitled').trim().slice(0, 160) || 'Untitled';
   const cleanProvider = String(provider || '').trim().slice(0, 32);
-  const dedupeKey = `${cleanKind}:${cleanId}`;
+  const dedupeKey = `${cleanKind}:${cleanId}:${cleanProvider || 'default'}`;
 
   try {
     const raw = sessionStorage.getItem(SESSION_PLAY_EVENTS_KEY);
@@ -502,7 +503,7 @@ export async function fetchPublicSiteConfig(forceRefresh = false): Promise<SiteC
 }
 
 export async function fetchOwnerDashboardData(): Promise<OwnerDashboardData> {
-  if (!isOwnerUser(auth.currentUser)) {
+  if (!hasDashboardAccess(auth.currentUser)) {
     throw new Error('Owner verification required.');
   }
 
@@ -617,7 +618,7 @@ export async function fetchOwnerDashboardData(): Promise<OwnerDashboardData> {
 }
 
 export async function saveOwnerSiteConfig(nextConfig: SiteConfigSettings): Promise<SiteConfigSettings> {
-  if (!isOwnerUser(auth.currentUser) || !auth.currentUser?.email) {
+  if (!hasDashboardAccess(auth.currentUser) || !auth.currentUser?.email) {
     throw new Error('Owner verification required.');
   }
 
@@ -660,7 +661,7 @@ export async function saveOwnerSiteConfig(nextConfig: SiteConfigSettings): Promi
 }
 
 export async function deleteOwnerSiteVisit(visitId: string): Promise<void> {
-  if (!isOwnerUser(auth.currentUser)) {
+  if (!hasDashboardAccess(auth.currentUser)) {
     throw new Error('Owner verification required.');
   }
   const cleanId = String(visitId || '').trim();
@@ -670,5 +671,24 @@ export async function deleteOwnerSiteVisit(visitId: string): Promise<void> {
     await deleteDoc(doc(db, 'site_visits', cleanId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteOwnerSiteVisits(visitIds: string[]): Promise<number> {
+  if (!hasDashboardAccess(auth.currentUser)) {
+    throw new Error('Owner verification required.');
+  }
+  const cleanIds = [...new Set(visitIds.map((id) => String(id || '').trim()).filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id)))].slice(0, 100);
+  if (cleanIds.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const id of cleanIds) {
+      batch.delete(doc(db, 'site_visits', id));
+    }
+    await batch.commit();
+    return cleanIds.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `site_visits batch(${cleanIds.length})`);
   }
 }

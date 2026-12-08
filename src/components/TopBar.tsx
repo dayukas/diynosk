@@ -50,6 +50,7 @@ interface TopBarProps {
   recentSearches?: string[];
   user?: User | null;
   isOwner?: boolean;
+  ownerLabel?: string;
   authBusy?: boolean;
   onSignIn?: () => void;
   onShowToast?: (msg: string) => void;
@@ -88,6 +89,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   recentSearches = [],
   user = null,
   isOwner = false,
+  ownerLabel = 'Owner',
   authBusy = false,
   onSignIn,
   onShowToast,
@@ -292,7 +294,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     ...(isOwner && onOpenOwner
       ? [
           {
-            label: 'Owner',
+            label: ownerLabel || 'Owner',
             active: activeView === 'owner',
             onClick: () => {
               setMenuOpen(false);

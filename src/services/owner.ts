@@ -7,6 +7,10 @@ export const OWNER_EMAILS: readonly string[] = [
   'yukasyanas@gmail.com',
 ];
 
+export const WAIFU_HELPER_EMAILS: readonly string[] = [
+  'mohssineazerty174@gmail.com',
+];
+
 const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v1';
 const SITE_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -51,11 +55,62 @@ export function isOwnerEmail(email?: string | null): boolean {
   return OWNER_EMAILS.includes(normalized);
 }
 
+export function isWaifuHelperEmail(email?: string | null): boolean {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return WAIFU_HELPER_EMAILS.includes(normalized);
+}
+
 export function isOwnerUser(
   user?: { email?: string | null; emailVerified?: boolean | null } | null
 ): boolean {
   if (!user || user.emailVerified !== true) return false;
   return isOwnerEmail(user.email);
+}
+
+export function isWaifuHelperUser(
+  user?: { email?: string | null; emailVerified?: boolean | null } | null
+): boolean {
+  if (!user || user.emailVerified !== true) return false;
+  return isWaifuHelperEmail(user.email);
+}
+
+export function hasDashboardAccess(
+  user?: { email?: string | null; emailVerified?: boolean | null } | null
+): boolean {
+  return isOwnerUser(user) || isWaifuHelperUser(user);
+}
+
+export interface DashboardBrandingMeta {
+  isWaifuHelper: boolean;
+  navLabel: string;
+  badgeLabel: string;
+  studioTitle: string;
+  routePath: '/owner' | '/waifu-hub';
+  documentTitle: string;
+}
+
+export function getDashboardMeta(
+  user?: { email?: string | null; emailVerified?: boolean | null } | null
+): DashboardBrandingMeta {
+  if (isWaifuHelperUser(user) && !isOwnerUser(user)) {
+    return {
+      isWaifuHelper: true,
+      navLabel: 'Waifu Hub',
+      badgeLabel: 'Waifu Hub',
+      studioTitle: 'DIYNOSK Waifu Hub',
+      routePath: '/waifu-hub',
+      documentTitle: 'Waifu Hub · DIYNOSK',
+    };
+  }
+  return {
+    isWaifuHelper: false,
+    navLabel: 'Owner',
+    badgeLabel: 'Owner Only',
+    studioTitle: 'DIYNOSK Owner Studio',
+    routePath: '/owner',
+    documentTitle: 'Owner Studio · DIYNOSK',
+  };
 }
 
 export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): SiteConfigSettings {

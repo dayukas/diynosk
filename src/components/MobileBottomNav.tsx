@@ -6,6 +6,7 @@ interface MobileBottomNavProps {
   activeView: 'home' | 'browse' | 'library' | 'detail' | 'player' | 'search' | 'owner';
   browseType: 'All' | MediaKind;
   isOwner?: boolean;
+  ownerLabel?: string;
   onGoHome: () => void;
   onSelectKind: (kind: MediaKind) => void;
   onOpenLibrary: () => void;
@@ -16,6 +17,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   activeView,
   browseType,
   isOwner = false,
+  ownerLabel = 'Owner',
   onGoHome,
   onSelectKind,
   onOpenLibrary,
@@ -61,7 +63,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
 
   if (isOwner && onOpenOwner) {
     tabs.push({
-      label: 'Owner',
+      label: ownerLabel || 'Owner',
       active: activeView === 'owner',
       icon: ShieldCheck,
       onClick: onOpenOwner,
@@ -82,7 +84,9 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
               type="button"
               onClick={tab.onClick}
               aria-current={tab.active ? 'page' : undefined}
-              className={`relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-0.5 py-1.5 font-medium transition-colors cursor-pointer ${
+                tabs.length === 6 ? 'text-[10px] sm:text-[11px]' : 'text-[11px]'
+              } ${
                 tab.active ? 'text-white font-semibold' : 'text-[#9e989a] hover:text-white'
               }`}
             >
@@ -98,7 +102,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
                 }`}
                 aria-hidden="true"
               />
-              <span className="leading-none">{tab.label}</span>
+              <span className="leading-none whitespace-nowrap">{tab.label}</span>
             </button>
           );
         })}

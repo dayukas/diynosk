@@ -2,5 +2,7 @@ User-agent: *
 Allow: /
 Disallow: /library
 Disallow: /watch/
+Disallow: /owner
+Disallow: /waifu-hub
 
 Sitemap: https://diynosk.ds-yukas.workers.dev/sitemap.xml

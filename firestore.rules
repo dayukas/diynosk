@@ -35,6 +35,18 @@ service cloud.firestore {
         ];
     }
 
+    function isWaifuHelper() {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() in [
+          'mohssineazerty174@gmail.com'
+        ];
+    }
+
+    function hasDashboardAccess() {
+      return isOwner() || isWaifuHelper();
+    }
+
     function isValidStringList(arr, maxItems) {
       return arr is list &&
         arr.size() <= maxItems &&
@@ -263,8 +275,8 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner() || (isVerifiedUser() && request.auth.uid == userId));
-      allow list: if isOwner();
+      allow get: if isValidId(userId) && (hasDashboardAccess() || (isVerifiedUser() && request.auth.uid == userId));
+      allow list: if hasDashboardAccess();
       allow create: if isSignedIn() &&
         isValidId(userId) &&
         isVerifiedUser() &&
@@ -296,25 +308,25 @@ service cloud.firestore {
     }
 
     match /site_visits/{visitId} {
-      allow get, list: if isOwner();
+      allow get, list: if hasDashboardAccess();
       allow create: if isValidId(visitId) && isValidSiteVisit(incoming(), visitId);
       allow update: if false;
-      allow delete: if isValidId(visitId) && isOwner();
+      allow delete: if isValidId(visitId) && hasDashboardAccess();
     }
 
     match /site_events/{eventId} {
-      allow get, list: if isOwner();
+      allow get, list: if hasDashboardAccess();
       allow create: if isValidId(eventId) && isValidSiteEvent(incoming(), eventId);
       allow update: if false;
-      allow delete: if isValidId(eventId) && isOwner();
+      allow delete: if isValidId(eventId) && hasDashboardAccess();
     }
 
     match /site_config/{configId} {
       allow get: if isValidId(configId) && configId == 'settings';
-      allow list: if isOwner();
-      allow create: if isValidId(configId) && isOwner() && isValidSiteConfig(incoming(), configId);
+      allow list: if hasDashboardAccess();
+      allow create: if isValidId(configId) && hasDashboardAccess() && isValidSiteConfig(incoming(), configId);
       allow update: if isValidId(configId) &&
-        isOwner() &&
+        hasDashboardAccess() &&
         isValidSiteConfig(incoming(), configId) &&
         incoming().configId == existing().configId &&
         incoming().diff(existing()).affectedKeys().hasOnly([
@@ -331,7 +343,7 @@ service cloud.firestore {
           'updatedBy',
           'updatedAt'
         ]);
-      allow delete: if isValidId(configId) && isOwner();
+      allow delete: if isValidId(configId) && hasDashboardAccess();
     }
   }
 }

@@ -1,13 +1,13 @@
 # DIYNOSK Firestore Security Specification
 
 ## 1. Data Invariants
-1. Every synced library document lives exclusively at `/users/{userId}` where `userId` matches `^[a-zA-Z0-9_\-]+$` (<= 128 chars) and strictly equals `request.auth.uid` for writes, while verified owners (`fykemy7685@gmail.com`, `yukasyanas@gmail.com`) may read/list summary metrics.
+1. Every synced library document lives exclusively at `/users/{userId}` where `userId` matches `^[a-zA-Z0-9_\-]+$` (<= 128 chars) and strictly equals `request.auth.uid` for writes, while verified owners (`fykemy7685@gmail.com`, `yukasyanas@gmail.com`) and the authorized Waifu Hub helper (`mohssineazerty174@gmail.com`) may read/list summary metrics (`hasDashboardAccess()`).
 2. Unauthenticated or unverified-email requests (`request.auth.token.email_verified != true`) cannot read, create, update, or delete any `/users/{userId}` document.
-3. Collection listing (`allow list`) on `/users`, `/site_visits`, `/site_events`, and `/site_config` is strictly restricted to verified owners (`isOwner()`).
+3. Collection listing (`allow list`) on `/users`, `/site_visits`, `/site_events`, and `/site_config` is strictly restricted to verified dashboard members (`hasDashboardAccess()`).
 4. `ownerId` and `createdAt` on `/users/{userId}` are immutable after creation; `createdAt` (on create) and `updatedAt` (on create & update) must equal `request.time`.
 5. No unbounded lists or ghost keys: `watching`, `later`, `favorites`, and `history` are bounded to `<= 500` strings; `continueProgress <= 200`, `watchedEpisodes <= 300`, `titleCache <= 500`, optional `ratings <= 500`, optional `customLists <= 30` (each <= 250 title strings); `keys().hasOnly(...)` and `affectedKeys().hasOnly(...)` reject all extra fields.
-6. Visitor telemetry records at `/site_visits/{visitId}` and `/site_events/{eventId}` are write-once (`allow update: if false`), contain zero PII, strictly match `dateKey` (`^\d{4}-\d{2}-\d{2}$`), bounded string lengths, and `createdAt == request.time`; reads (`get`, `list`) and deletes are strictly restricted to `isOwner()`.
-7. Live site configuration at `/site_config/settings` is readable only by document ID `'settings'` (`allow get` on that single non-PII doc), while `list`, `create`, `update`, and `delete` are strictly restricted to `isOwner()`.
+6. Visitor telemetry records at `/site_visits/{visitId}` and `/site_events/{eventId}` are write-once (`allow update: if false`), contain zero PII, strictly match `dateKey` (`^\d{4}-\d{2}-\d{2}$`), bounded string lengths, and `createdAt == request.time`; reads (`get`, `list`) and deletes are strictly restricted to `hasDashboardAccess()`.
+7. Live site configuration at `/site_config/settings` is readable only by document ID `'settings'` (`allow get` on that single non-PII doc), while `list`, `create`, `update`, and `delete` are strictly restricted to `hasDashboardAccess()`.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (All Must Yield `PERMISSION_DENIED`)
 1. Unauthenticated read (`get` or `list`) of `/users/userA`.
