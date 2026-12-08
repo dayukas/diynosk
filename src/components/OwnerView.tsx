@@ -501,9 +501,9 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
               <p className="font-semibold text-white">{errorMsg}</p>
               {permissionBlocked && (
                 <p className="text-xs text-[#d6ccb4] leading-relaxed">
-                  Owner reads require the updated <code className="text-white">firestore.rules</code> (with{' '}
+                  Dashboard reads require the updated <code className="text-white">firestore.rules</code> (with{' '}
                   <code className="text-white">site_visits</code>, <code className="text-white">site_events</code>,{' '}
-                  <code className="text-white">site_config</code>, and owner access on{' '}
+                  <code className="text-white">site_config</code>, and verified dashboard access on{' '}
                   <code className="text-white">users</code>) to be deployed to your Firebase project.
                 </p>
               )}
@@ -597,7 +597,9 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                     {(data?.totalUsersAllTime ?? 0).toLocaleString()}
                   </p>
                   <p className="text-xs text-[#b5afb2] tabular-nums">
-                    Authorized owners: {OWNER_EMAILS.length} verified emails
+                    {dashboardMeta.isWaifuHelper
+                      ? 'Waifu Hub · Verified access'
+                      : `Authorized owners: ${OWNER_EMAILS.length} verified emails`}
                   </p>
                 </article>
               </div>

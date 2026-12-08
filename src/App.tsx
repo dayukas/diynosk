@@ -1655,7 +1655,11 @@ export default function App() {
         savedProvider ||
         (!disabled.has(preferredDefault)
           ? preferredDefault
-          : ALL_PLAYER_SERVERS.find((s) => !disabled.has(s.id))?.id || preferredDefault);
+          : ALL_PLAYER_SERVERS.find(
+              (s) =>
+                !disabled.has(s.id) &&
+                (item.kind === 'Anime' ? s.scope !== 'film_series' : s.scope !== 'anime')
+            )?.id || preferredDefault);
 
       const mediaApiId = String((item as MediaItem).apiId || item.id || '');
       const mediaAnilistId = String(
@@ -2642,11 +2646,13 @@ export default function App() {
           }}
           onSubmitSearch={() => {
             if (!searchQuery.trim()) return;
+            popstateActiveRef.current = false;
             setRecentSearches(saveRecentSearch(searchQuery));
             setSearchPageActive(true);
             setViewMode('home');
           }}
           onSelectRecentSearch={(q) => {
+            popstateActiveRef.current = false;
             setRecentSearches(saveRecentSearch(q));
             setSearchQuery(q);
             setSearchPageActive(true);
@@ -2655,6 +2661,7 @@ export default function App() {
           onRemoveRecentSearch={(q) => setRecentSearches(removeRecentSearch(q))}
           onClearRecentSearches={() => setRecentSearches(clearRecentSearches())}
           onSelectQuickPick={(pick: SearchQuickPick) => {
+            popstateActiveRef.current = false;
             setSearchQuery('');
             setSearchPageActive(false);
             setBrowseType(pick.type);
@@ -3870,9 +3877,46 @@ export default function App() {
                 <span>Uses the TMDB API (not endorsed by TMDB).</span>
               </a>
             </div>
-            <p className="text-[11px] text-[#6d686a]">
-              Live catalogue powered by TMDB + AniList · Players: VidRift, VidCloud, AnimeEmbed, MegaVid, Vidy, VidNest, VidPrime, VidRock, VidLink, VidSrc
-            </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-white/[0.05]">
+              <p className="text-[11px] text-[#6d686a]">
+                Live catalogue powered by TMDB + AniList · Players: VidRift, VidCloud, AnimeEmbed, MegaVid, Vidy, VidNest, VidPrime, VidRock, VidLink, VidSrc
+              </p>
+
+              <div className="group/sig inline-flex items-center gap-2.5 self-start sm:self-auto shrink-0 select-none">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                  className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover/sig:scale-110"
+                >
+                  <path
+                    d="M12 2.5L15.2 9.2L21.5 12L15.2 14.8L12 21.5L8.8 14.8L2.5 12L8.8 9.2L12 2.5Z"
+                    stroke="#fb7185"
+                    strokeWidth="1.5"
+                    fill="rgba(225, 29, 72, 0.16)"
+                  />
+                  <path
+                    d="M12 6.8L13.5 10.5L17.2 12L13.5 13.5L12 17.2L10.5 13.5L6.8 12L10.5 10.5L12 6.8Z"
+                    fill="#f4f1f0"
+                  />
+                </svg>
+
+                <div className="relative inline-flex items-baseline gap-1.5 pb-0.5 text-xs xl:text-[13px] tracking-[0.02em]">
+                  <span className="font-normal text-[#8e888a]">by</span>
+                  <span className="font-display font-bold tracking-[0.03em] creator-signature-text">
+                    DS_yukas
+                  </span>
+                  <span className="text-[#fb7185]/80 font-normal">and</span>
+                  <span className="font-display font-bold tracking-[0.03em] creator-signature-text">
+                    kagami
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] origin-left scale-x-50 bg-gradient-to-r from-[#e11d48]/85 via-[#fda4af]/70 to-transparent transition-transform duration-200 group-hover/sig:scale-x-100"
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         </footer>
       )}

@@ -220,11 +220,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
     sourceInfo.url && activeAllowed
       ? activeSource
       : SOURCES.find((s) => !disabledSet.has(s) && getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack).url) ||
-        SOURCES.find((s) => getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack).url) ||
         null;
   const effectiveInfo = effectiveSource
     ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack)
-    : sourceInfo;
+    : {
+        ...sourceInfo,
+        url: '',
+        reason: activeAllowed
+          ? sourceInfo.reason || 'No compatible servers are currently enabled.'
+          : 'This streaming server is currently disabled.',
+      };
 
   const nextAvailableServer = useMemo(() => {
     const valid = SOURCES.filter((src) => {
@@ -1284,12 +1289,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
   ]);
 
   const handleSelectAudioTrack = (track: AnimeAudioTrack) => {
-    setAudioTrack(track);
     if (track === 'dub' && effectiveSource && !getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, 'dub').supportsDubToggle) {
-      setActiveSource('vidcloud');
-      onUpdateTitleState((prev) => ({ ...prev, sourceProvider: 'vidcloud' }));
-      onShowToast('Switched to VidCloud (Dub)');
+      const dubFallback = SOURCES.find(
+        (s) => !disabledSet.has(s) && getPlayerSourceInfo(s, lockedTitleForUrl, 'dub').supportsDubToggle
+      );
+      if (!dubFallback) {
+        onShowToast('Dub server is currently disabled in site settings');
+        return;
+      }
+      setAudioTrack('dub');
+      setActiveSource(dubFallback);
+      onUpdateTitleState((prev) => ({ ...prev, sourceProvider: dubFallback }));
+      onShowToast(`Switched to ${getPlayerSourceInfo(dubFallback, lockedTitleForUrl, 'dub').label} (Dub)`);
     } else {
+      setAudioTrack(track);
       onShowToast(track === 'dub' ? 'Switched audio to Dub' : 'Switched audio to Sub');
     }
   };

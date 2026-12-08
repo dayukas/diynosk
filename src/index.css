@@ -145,6 +145,32 @@
   scrollbar-width: none;
 }
 
+@keyframes signature-sheen {
+  0%, 100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+.creator-signature-text {
+  background-image: linear-gradient(
+    115deg,
+    #f4f1f0 0%,
+    #f4f1f0 32%,
+    #fda4af 48%,
+    #fb7185 56%,
+    #f4f1f0 72%,
+    #f4f1f0 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: signature-sheen 7s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;
@@ -157,5 +183,9 @@
   }
   .skeleton-shimmer {
     animation: none;
+  }
+  .creator-signature-text {
+    animation: none;
+    background-position: 50% 50%;
   }
 }
