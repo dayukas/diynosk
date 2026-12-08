@@ -71,12 +71,243 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SiteVisit": {
+      "title": "SiteVisit",
+      "description": "Non-PII session visit record created once per browsing session for owner-only analytics.",
+      "type": "object",
+      "properties": {
+        "visitId": {
+          "type": "string",
+          "description": "Unique session visit identifier matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateKey": {
+          "type": "string",
+          "description": "UTC calendar day in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "visitorId": {
+          "type": "string",
+          "description": "Anonymous persistent browser visitor identifier.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entryPath": {
+          "type": "string",
+          "description": "Sanitized entry pathname visited on session start.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "deviceType": {
+          "type": "string",
+          "description": "Detected surface category.",
+          "enum": ["desktop", "mobile", "tablet", "tv"]
+        },
+        "signedIn": {
+          "type": "boolean",
+          "description": "Whether the visitor had an active signed-in session."
+        },
+        "referrerHost": {
+          "type": "string",
+          "description": "External referrer hostname if present, or empty string.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the visit was recorded."
+        }
+      },
+      "required": [
+        "visitId",
+        "dateKey",
+        "visitorId",
+        "entryPath",
+        "deviceType",
+        "signedIn",
+        "referrerHost",
+        "createdAt"
+      ]
+    },
+    "SiteEvent": {
+      "title": "SiteEvent",
+      "description": "Non-PII playback start telemetry record for owner-only popularity insights.",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "description": "Unique event identifier matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventType": {
+          "type": "string",
+          "description": "Telemetry event kind.",
+          "enum": ["play"]
+        },
+        "dateKey": {
+          "type": "string",
+          "description": "UTC calendar day in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "visitorId": {
+          "type": "string",
+          "description": "Anonymous persistent browser visitor identifier.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaKind": {
+          "type": "string",
+          "description": "Catalogue category played.",
+          "enum": ["Film", "Series", "Anime"]
+        },
+        "mediaId": {
+          "type": "string",
+          "description": "Catalogue provider ID for the title.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mediaTitle": {
+          "type": "string",
+          "description": "Title name played.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "provider": {
+          "type": "string",
+          "description": "Initial embed player provider selected.",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the event was recorded."
+        }
+      },
+      "required": [
+        "eventId",
+        "eventType",
+        "dateKey",
+        "visitorId",
+        "mediaKind",
+        "mediaId",
+        "mediaTitle",
+        "provider",
+        "createdAt"
+      ]
+    },
+    "SiteConfig": {
+      "title": "SiteConfig",
+      "description": "Owner-managed live site configuration and announcement settings.",
+      "type": "object",
+      "properties": {
+        "configId": {
+          "type": "string",
+          "description": "Configuration document key ('settings').",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^settings$"
+        },
+        "announcementEnabled": {
+          "type": "boolean",
+          "description": "Whether the site-wide announcement banner is displayed."
+        },
+        "announcementText": {
+          "type": "string",
+          "description": "Announcement banner message shown to visitors.",
+          "maxLength": 240
+        },
+        "announcementTone": {
+          "type": "string",
+          "description": "Visual severity/style tone of the announcement banner.",
+          "enum": ["info", "highlight", "alert"]
+        },
+        "maintenanceNotice": {
+          "type": "string",
+          "description": "Optional player/server maintenance status note.",
+          "maxLength": 240
+        },
+        "defaultFilmServer": {
+          "type": "string",
+          "description": "Preferred default embed provider for films and series.",
+          "maxLength": 24
+        },
+        "defaultAnimeServer": {
+          "type": "string",
+          "description": "Preferred default embed provider for anime.",
+          "maxLength": 24
+        },
+        "disabledServers": {
+          "type": "array",
+          "description": "Bounded list of up to 15 embed provider IDs temporarily disabled by the owner."
+        },
+        "allowExplicitAnime": {
+          "type": "boolean",
+          "description": "Whether the explicit anime filter option is available."
+        },
+        "enableEpisodeAlerts": {
+          "type": "boolean",
+          "description": "Whether watchlist new-episode alerts are enabled."
+        },
+        "enableTvMode": {
+          "type": "boolean",
+          "description": "Whether 10-foot TV Mode entry points are enabled."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Verified owner email that saved the configuration.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were last updated."
+        }
+      },
+      "required": [
+        "configId",
+        "announcementEnabled",
+        "announcementText",
+        "announcementTone",
+        "maintenanceNotice",
+        "defaultFilmServer",
+        "defaultAnimeServer",
+        "disabledServers",
+        "allowExplicitAnime",
+        "enableEpisodeAlerts",
+        "enableTvMode",
+        "updatedBy",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserLibrary" },
       "description": "Private owner-only library document synced across devices for an authenticated user."
+    },
+    "/site_visits/{visitId}": {
+      "schema": { "$ref": "#/entities/SiteVisit" },
+      "description": "Write-once anonymous session visit records readable only by site owners."
+    },
+    "/site_events/{eventId}": {
+      "schema": { "$ref": "#/entities/SiteEvent" },
+      "description": "Write-once anonymous stream play events readable only by site owners."
+    },
+    "/site_config/{configId}": {
+      "schema": { "$ref": "#/entities/SiteConfig" },
+      "description": "Live site settings managed exclusively by verified site owners."
     }
   }
 }

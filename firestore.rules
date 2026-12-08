@@ -26,6 +26,15 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isOwner() {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() in [
+          'fykemy7685@gmail.com',
+          'yukasyanas@gmail.com'
+        ];
+    }
+
     function isValidStringList(arr, maxItems) {
       return arr is list &&
         arr.size() <= maxItems &&
@@ -101,9 +110,161 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSiteVisit(data, visitId) {
+      return data.keys().hasAll([
+          'visitId',
+          'dateKey',
+          'visitorId',
+          'entryPath',
+          'deviceType',
+          'signedIn',
+          'referrerHost',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'visitId',
+          'dateKey',
+          'visitorId',
+          'entryPath',
+          'deviceType',
+          'signedIn',
+          'referrerHost',
+          'createdAt'
+        ]) &&
+        data.visitId is string &&
+        data.visitId == visitId &&
+        data.visitId.size() > 0 &&
+        data.visitId.size() <= 128 &&
+        data.visitId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.visitorId is string &&
+        data.visitorId.size() > 0 &&
+        data.visitorId.size() <= 64 &&
+        data.visitorId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.entryPath is string &&
+        data.entryPath.size() > 0 &&
+        data.entryPath.size() <= 160 &&
+        data.deviceType is string &&
+        data.deviceType in ['desktop', 'mobile', 'tablet', 'tv'] &&
+        data.signedIn is bool &&
+        data.referrerHost is string &&
+        data.referrerHost.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidSiteEvent(data, eventId) {
+      return data.keys().hasAll([
+          'eventId',
+          'eventType',
+          'dateKey',
+          'visitorId',
+          'mediaKind',
+          'mediaId',
+          'mediaTitle',
+          'provider',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'eventId',
+          'eventType',
+          'dateKey',
+          'visitorId',
+          'mediaKind',
+          'mediaId',
+          'mediaTitle',
+          'provider',
+          'createdAt'
+        ]) &&
+        data.eventId is string &&
+        data.eventId == eventId &&
+        data.eventId.size() > 0 &&
+        data.eventId.size() <= 128 &&
+        data.eventId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.eventType is string &&
+        data.eventType in ['play'] &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.visitorId is string &&
+        data.visitorId.size() > 0 &&
+        data.visitorId.size() <= 64 &&
+        data.visitorId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.mediaKind is string &&
+        data.mediaKind in ['Film', 'Series', 'Anime'] &&
+        data.mediaId is string &&
+        data.mediaId.size() > 0 &&
+        data.mediaId.size() <= 64 &&
+        data.mediaTitle is string &&
+        data.mediaTitle.size() > 0 &&
+        data.mediaTitle.size() <= 160 &&
+        data.provider is string &&
+        data.provider.size() <= 32 &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidSiteConfig(data, configId) {
+      return configId == 'settings' &&
+        data.keys().hasAll([
+          'configId',
+          'announcementEnabled',
+          'announcementText',
+          'announcementTone',
+          'maintenanceNotice',
+          'defaultFilmServer',
+          'defaultAnimeServer',
+          'disabledServers',
+          'allowExplicitAnime',
+          'enableEpisodeAlerts',
+          'enableTvMode',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'configId',
+          'announcementEnabled',
+          'announcementText',
+          'announcementTone',
+          'maintenanceNotice',
+          'defaultFilmServer',
+          'defaultAnimeServer',
+          'disabledServers',
+          'allowExplicitAnime',
+          'enableEpisodeAlerts',
+          'enableTvMode',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.configId is string &&
+        data.configId == 'settings' &&
+        data.announcementEnabled is bool &&
+        data.announcementText is string &&
+        data.announcementText.size() <= 240 &&
+        data.announcementTone is string &&
+        data.announcementTone in ['info', 'highlight', 'alert'] &&
+        data.maintenanceNotice is string &&
+        data.maintenanceNotice.size() <= 240 &&
+        data.defaultFilmServer is string &&
+        data.defaultFilmServer.size() <= 24 &&
+        data.defaultAnimeServer is string &&
+        data.defaultAnimeServer.size() <= 24 &&
+        isValidStringList(data.disabledServers, 15) &&
+        data.allowExplicitAnime is bool &&
+        data.enableEpisodeAlerts is bool &&
+        data.enableTvMode is bool &&
+        data.updatedBy is string &&
+        data.updatedBy.size() > 0 &&
+        data.updatedBy.size() <= 120 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
-      allow list: if false;
+      allow get: if isValidId(userId) && (isOwner() || (isVerifiedUser() && request.auth.uid == userId));
+      allow list: if isOwner();
       allow create: if isSignedIn() &&
         isValidId(userId) &&
         isVerifiedUser() &&
@@ -132,6 +293,45 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isSignedIn() && isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    match /site_visits/{visitId} {
+      allow get, list: if isOwner();
+      allow create: if isValidId(visitId) && isValidSiteVisit(incoming(), visitId);
+      allow update: if false;
+      allow delete: if isValidId(visitId) && isOwner();
+    }
+
+    match /site_events/{eventId} {
+      allow get, list: if isOwner();
+      allow create: if isValidId(eventId) && isValidSiteEvent(incoming(), eventId);
+      allow update: if false;
+      allow delete: if isValidId(eventId) && isOwner();
+    }
+
+    match /site_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'settings';
+      allow list: if isOwner();
+      allow create: if isValidId(configId) && isOwner() && isValidSiteConfig(incoming(), configId);
+      allow update: if isValidId(configId) &&
+        isOwner() &&
+        isValidSiteConfig(incoming(), configId) &&
+        incoming().configId == existing().configId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'announcementEnabled',
+          'announcementText',
+          'announcementTone',
+          'maintenanceNotice',
+          'defaultFilmServer',
+          'defaultAnimeServer',
+          'disabledServers',
+          'allowExplicitAnime',
+          'enableEpisodeAlerts',
+          'enableTvMode',
+          'updatedBy',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(configId) && isOwner();
     }
   }
 }

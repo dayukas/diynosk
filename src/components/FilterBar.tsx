@@ -148,6 +148,7 @@ interface FilterBarProps {
   onSortChange: (next: SortMode) => void;
   explicit?: ExplicitMode;
   onExplicitChange?: (next: ExplicitMode) => void;
+  allowExplicitAnime?: boolean;
   hasActiveFilters: boolean;
   onReset: () => void;
   onSurpriseMe?: () => void;
@@ -178,6 +179,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   onSortChange,
   explicit = 'All',
   onExplicitChange,
+  allowExplicitAnime = true,
   hasActiveFilters,
   onReset,
   onSurpriseMe,
@@ -231,7 +233,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   ];
 
   const showCategoryTabs = mode === 'search' || typeValue === 'All';
-  const showExplicitFilter = mode === 'browse' && typeValue === 'Anime' && Boolean(onExplicitChange);
+  const showExplicitFilter =
+    allowExplicitAnime && mode === 'browse' && typeValue === 'Anime' && Boolean(onExplicitChange);
   const showOriginFilter = Boolean(onOriginChange) && typeValue !== 'Anime';
 
   return (

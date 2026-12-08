@@ -39,7 +39,7 @@ const SEARCH_QUICK_PICKS: ReadonlyArray<SearchQuickPick> = [
 ];
 
 interface TopBarProps {
-  activeView: 'home' | 'browse' | 'library' | 'detail' | 'player' | 'search';
+  activeView: 'home' | 'browse' | 'library' | 'detail' | 'player' | 'search' | 'owner';
   browseType: 'All' | MediaKind;
   overlayHero?: boolean;
   searchQuery: string;
@@ -49,12 +49,14 @@ interface TopBarProps {
   searchPageActive?: boolean;
   recentSearches?: string[];
   user?: User | null;
+  isOwner?: boolean;
   authBusy?: boolean;
   onSignIn?: () => void;
   onShowToast?: (msg: string) => void;
   onGoHome: () => void;
   onSelectKind: (kind: MediaKind) => void;
   onOpenLibrary: () => void;
+  onOpenOwner?: () => void;
   onSearchChange: (value: string) => void;
   onSearchTypeChange: (type: 'All' | MediaKind) => void;
   onSelectSearchResult?: (item: MediaItem) => void;
@@ -85,12 +87,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   searchPageActive = false,
   recentSearches = [],
   user = null,
+  isOwner = false,
   authBusy = false,
   onSignIn,
   onShowToast,
   onGoHome,
   onSelectKind,
   onOpenLibrary,
+  onOpenOwner,
   onSearchChange,
   onSearchTypeChange,
   onSelectSearchResult,
@@ -285,6 +289,18 @@ export const TopBar: React.FC<TopBarProps> = ({
         onOpenLibrary();
       },
     },
+    ...(isOwner && onOpenOwner
+      ? [
+          {
+            label: 'Owner',
+            active: activeView === 'owner',
+            onClick: () => {
+              setMenuOpen(false);
+              onOpenOwner();
+            },
+          },
+        ]
+      : []),
   ];
 
   const activeNavIdx = navItems.findIndex((item) => item.active);

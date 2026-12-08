@@ -1,23 +1,32 @@
 import React from 'react';
-import { Bookmark, Clapperboard, Home, Sparkles, Tv } from 'lucide-react';
+import { Bookmark, Clapperboard, Home, ShieldCheck, Sparkles, Tv } from 'lucide-react';
 import type { MediaKind } from '../types/media';
 
 interface MobileBottomNavProps {
-  activeView: 'home' | 'browse' | 'library' | 'detail' | 'player' | 'search';
+  activeView: 'home' | 'browse' | 'library' | 'detail' | 'player' | 'search' | 'owner';
   browseType: 'All' | MediaKind;
+  isOwner?: boolean;
   onGoHome: () => void;
   onSelectKind: (kind: MediaKind) => void;
   onOpenLibrary: () => void;
+  onOpenOwner?: () => void;
 }
 
 export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   activeView,
   browseType,
+  isOwner = false,
   onGoHome,
   onSelectKind,
   onOpenLibrary,
+  onOpenOwner,
 }) => {
-  const tabs = [
+  const tabs: Array<{
+    label: string;
+    active: boolean;
+    icon: React.ComponentType<{ className?: string }>;
+    onClick: () => void;
+  }> = [
     {
       label: 'Home',
       active: activeView === 'home',
@@ -48,14 +57,23 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
       icon: Bookmark,
       onClick: onOpenLibrary,
     },
-  ] as const;
+  ];
+
+  if (isOwner && onOpenOwner) {
+    tabs.push({
+      label: 'Owner',
+      active: activeView === 'owner',
+      icon: ShieldCheck,
+      onClick: onOpenOwner,
+    });
+  }
 
   return (
     <nav
       aria-label="Mobile bottom navigation"
       className="md:hidden fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.09] bg-[#08080c]/95 backdrop-blur-2xl pb-[env(safe-area-inset-bottom)] shadow-[0_-12px_32px_rgba(0,0,0,0.65)]"
     >
-      <div className="grid grid-cols-5 items-stretch">
+      <div className={`grid items-stretch ${tabs.length === 6 ? 'grid-cols-6' : 'grid-cols-5'}`}>
         {tabs.map((tab) => {
           const Icon = tab.icon;
           return (

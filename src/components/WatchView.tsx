@@ -59,6 +59,8 @@ import {
 interface WatchViewProps {
   currentTitle: CurrentPlayerTitle;
   watchedMap: Record<string, Record<string, number>>;
+  disabledServers?: PlayerSourceId[];
+  maintenanceNotice?: string;
   onBack: () => void;
   onUpdateTitleState: (updater: (prev: CurrentPlayerTitle) => CurrentPlayerTitle) => void;
   onProgressTick: (pos: { season?: number; episode?: number; currentTime?: number; duration?: number }, force?: boolean) => void;
@@ -83,6 +85,8 @@ const SOURCES: PlayerSourceId[] = [
 export const WatchView: React.FC<WatchViewProps> = ({
   currentTitle,
   watchedMap,
+  disabledServers = [],
+  maintenanceNotice = '',
   onBack,
   onUpdateTitleState,
   onProgressTick,
@@ -209,16 +213,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
   );
 
   // Resolve compatible source whenever title/episode changes without reloading on progress ticks
+  const disabledSet = useMemo(() => new Set(disabledServers), [disabledServers]);
   const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack);
-  const effectiveSource: PlayerSourceId | null = sourceInfo.url
-    ? activeSource
-    : SOURCES.find((s) => getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack).url) || null;
+  const activeAllowed = !disabledSet.has(activeSource);
+  const effectiveSource: PlayerSourceId | null =
+    sourceInfo.url && activeAllowed
+      ? activeSource
+      : SOURCES.find((s) => !disabledSet.has(s) && getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack).url) ||
+        SOURCES.find((s) => getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack).url) ||
+        null;
   const effectiveInfo = effectiveSource
     ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack)
     : sourceInfo;
 
   const nextAvailableServer = useMemo(() => {
     const valid = SOURCES.filter((src) => {
+      if (disabledSet.has(src)) return false;
       const filmSeriesOnly = src === 'vidsrc' || src === 'vidlink' || src === 'vidrock' || src === 'vidprime';
       const animeOnly = src === 'vidcloud' || src === 'animeembed' || src === 'megavid';
       const hidden =
@@ -234,7 +244,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       id: nextId,
       label: getPlayerSourceInfo(nextId, lockedTitleForUrl, audioTrack).label,
     };
-  }, [currentTitle.kind, lockedTitleForUrl, audioTrack, effectiveSource]);
+  }, [currentTitle.kind, lockedTitleForUrl, audioTrack, effectiveSource, disabledSet]);
 
   useEffect(() => {
     setActiveSource(currentTitle.sourceProvider || (currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy'));
@@ -1892,6 +1902,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.07] bg-[#16161d] p-1"
                 >
                   {SOURCES.map((src) => {
+                    if (disabledSet.has(src)) return null;
                     const filmSeriesOnly = src === 'vidsrc' || src === 'vidlink' || src === 'vidrock' || src === 'vidprime';
                     const animeOnly = src === 'vidcloud' || src === 'animeembed' || src === 'megavid';
                     const hidden =
@@ -2439,6 +2450,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </div>
                 )}
               </div>
+            )}
+
+            {maintenanceNotice && (
+              <p className="rounded-lg border border-amber-500/30 bg-[#18140d] px-3 py-2 text-xs text-amber-100">
+                {maintenanceNotice}
+              </p>
             )}
 
             <p className={`text-xs xl:text-sm leading-relaxed ${!effectiveInfo.url ? 'text-[#fda4af]' : 'text-[#958f93]'}`}>

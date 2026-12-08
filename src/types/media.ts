@@ -164,3 +164,68 @@ export interface CurrentPlayerTitle {
   episodes: number;
   genres: string[];
 }
+
+export type VisitorDeviceType = 'desktop' | 'mobile' | 'tablet' | 'tv';
+
+export interface SiteVisitRecord {
+  visitId: string;
+  dateKey: string;
+  visitorId: string;
+  entryPath: string;
+  deviceType: VisitorDeviceType;
+  signedIn: boolean;
+  referrerHost: string;
+  createdAtMs: number;
+}
+
+export interface SiteEventRecord {
+  eventId: string;
+  eventType: 'play';
+  dateKey: string;
+  visitorId: string;
+  mediaKind: MediaKind;
+  mediaId: string;
+  mediaTitle: string;
+  provider: string;
+  createdAtMs: number;
+}
+
+export interface SiteConfigSettings {
+  configId: 'settings';
+  announcementEnabled: boolean;
+  announcementText: string;
+  announcementTone: 'info' | 'highlight' | 'alert';
+  maintenanceNotice: string;
+  defaultFilmServer: PlayerSourceId;
+  defaultAnimeServer: PlayerSourceId;
+  disabledServers: PlayerSourceId[];
+  allowExplicitAnime: boolean;
+  enableEpisodeAlerts: boolean;
+  enableTvMode: boolean;
+  updatedBy: string;
+  updatedAtMs?: number;
+}
+
+export interface OwnerUserSummary {
+  uid: string;
+  watchingCount: number;
+  laterCount: number;
+  favoritesCount: number;
+  historyCount: number;
+  continueCount: number;
+  watchedEpisodesCount: number;
+  ratingsCount: number;
+  customListsCount: number;
+  updatedAtMs: number;
+}
+
+export interface OwnerDashboardData {
+  totalVisitsAllTime: number;
+  totalUsersAllTime: number;
+  recentVisits: SiteVisitRecord[];
+  recentEvents: SiteEventRecord[];
+  userSummaries: OwnerUserSummary[];
+  siteConfig: SiteConfigSettings;
+  fetchedAtMs: number;
+}
+

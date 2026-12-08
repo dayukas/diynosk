@@ -1,0 +1,133 @@
+import type { PlayerSourceId, SiteConfigSettings, VisitorDeviceType } from '../types/media';
+import { detectTvBrowser } from './tvDetection';
+import { loadTvModePreference } from './storage';
+
+export const OWNER_EMAILS: readonly string[] = [
+  'fykemy7685@gmail.com',
+  'yukasyanas@gmail.com',
+];
+
+const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v1';
+const SITE_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export const ALL_PLAYER_SERVERS: ReadonlyArray<{
+  id: PlayerSourceId;
+  label: string;
+  scope: 'all' | 'film_series' | 'anime';
+}> = [
+  { id: 'vidy', label: 'Vidy', scope: 'all' },
+  { id: 'vidrift', label: 'VidRift', scope: 'all' },
+  { id: 'vidnest', label: 'VidNest', scope: 'all' },
+  { id: 'vidprime', label: 'VidPrime', scope: 'film_series' },
+  { id: 'vidrock', label: 'VidRock', scope: 'film_series' },
+  { id: 'vidlink', label: 'VidLink', scope: 'film_series' },
+  { id: 'vidsrc', label: 'VidSrc', scope: 'film_series' },
+  { id: 'vidcloud', label: 'VidCloud', scope: 'anime' },
+  { id: 'animeembed', label: 'AnimeEmbed', scope: 'anime' },
+  { id: 'megavid', label: 'MegaVid', scope: 'anime' },
+];
+
+const VALID_SERVER_IDS = new Set<string>(ALL_PLAYER_SERVERS.map((s) => s.id));
+
+export const DEFAULT_SITE_CONFIG: SiteConfigSettings = {
+  configId: 'settings',
+  announcementEnabled: false,
+  announcementText: '',
+  announcementTone: 'highlight',
+  maintenanceNotice: '',
+  defaultFilmServer: 'vidy',
+  defaultAnimeServer: 'vidrift',
+  disabledServers: [],
+  allowExplicitAnime: true,
+  enableEpisodeAlerts: true,
+  enableTvMode: true,
+  updatedBy: '',
+  updatedAtMs: 0,
+};
+
+export function isOwnerEmail(email?: string | null): boolean {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return OWNER_EMAILS.includes(normalized);
+}
+
+export function isOwnerUser(
+  user?: { email?: string | null; emailVerified?: boolean | null } | null
+): boolean {
+  if (!user || user.emailVerified !== true) return false;
+  return isOwnerEmail(user.email);
+}
+
+export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): SiteConfigSettings {
+  const tone = raw?.announcementTone;
+  const announcementTone: SiteConfigSettings['announcementTone'] =
+    tone === 'info' || tone === 'alert' || tone === 'highlight' ? tone : 'highlight';
+
+  const defaultFilmServer = VALID_SERVER_IDS.has(String(raw?.defaultFilmServer || ''))
+    ? (raw!.defaultFilmServer as PlayerSourceId)
+    : DEFAULT_SITE_CONFIG.defaultFilmServer;
+
+  const defaultAnimeServer = VALID_SERVER_IDS.has(String(raw?.defaultAnimeServer || ''))
+    ? (raw!.defaultAnimeServer as PlayerSourceId)
+    : DEFAULT_SITE_CONFIG.defaultAnimeServer;
+
+  const disabledServers: PlayerSourceId[] = [];
+  const seen = new Set<string>();
+  for (const s of Array.isArray(raw?.disabledServers) ? raw!.disabledServers : []) {
+    const id = String(s || '');
+    if (VALID_SERVER_IDS.has(id) && !seen.has(id) && disabledServers.length < 15) {
+      seen.add(id);
+      disabledServers.push(id as PlayerSourceId);
+    }
+  }
+
+  return {
+    configId: 'settings',
+    announcementEnabled: Boolean(raw?.announcementEnabled),
+    announcementText: String(raw?.announcementText || '').trim().slice(0, 240),
+    announcementTone,
+    maintenanceNotice: String(raw?.maintenanceNotice || '').trim().slice(0, 240),
+    defaultFilmServer,
+    defaultAnimeServer,
+    disabledServers,
+    allowExplicitAnime: raw?.allowExplicitAnime !== false,
+    enableEpisodeAlerts: raw?.enableEpisodeAlerts !== false,
+    enableTvMode: raw?.enableTvMode !== false,
+    updatedBy: String(raw?.updatedBy || '').trim().slice(0, 120),
+    updatedAtMs: Number(raw?.updatedAtMs) || 0,
+  };
+}
+
+export function loadCachedSiteConfig(): SiteConfigSettings | null {
+  try {
+    const raw = sessionStorage.getItem(SITE_CONFIG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { cachedAt: number; data: SiteConfigSettings };
+    if (!parsed || Date.now() - Number(parsed.cachedAt || 0) > SITE_CONFIG_CACHE_TTL_MS) {
+      return null;
+    }
+    return sanitizeSiteConfig(parsed.data);
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedSiteConfig(config: SiteConfigSettings): void {
+  try {
+    sessionStorage.setItem(
+      SITE_CONFIG_CACHE_KEY,
+      JSON.stringify({ cachedAt: Date.now(), data: sanitizeSiteConfig(config) })
+    );
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function detectVisitorDeviceType(): VisitorDeviceType {
+  if (typeof window === 'undefined') return 'desktop';
+  if (detectTvBrowser(loadTvModePreference())) return 'tv';
+  const width = window.innerWidth || 1024;
+  if (width < 640) return 'mobile';
+  if (width < 1024) return 'tablet';
+  return 'desktop';
+}

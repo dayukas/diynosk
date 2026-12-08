@@ -1,12 +1,21 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  collection,
+  deleteDoc,
   doc,
+  getCountFromServer,
+  getDoc,
   getDocFromServer,
+  getDocs,
   getFirestore,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -15,8 +24,22 @@ import type {
   ContinueProgressEntry,
   CustomUserList,
   MediaItem,
+  MediaKind,
+  OwnerDashboardData,
+  OwnerUserSummary,
   PersonalRatingsMap,
+  SiteConfigSettings,
+  SiteEventRecord,
+  SiteVisitRecord,
+  VisitorDeviceType,
 } from '../types/media';
+import {
+  DEFAULT_SITE_CONFIG,
+  isOwnerUser,
+  loadCachedSiteConfig,
+  sanitizeSiteConfig,
+  saveCachedSiteConfig,
+} from './owner';
 import { sanitizeCustomLists, sanitizePersonalRatings, type EpisodeWatchMap } from './storage';
 
 const app = initializeApp(firebaseConfig);
@@ -306,5 +329,346 @@ export async function saveUserLibraryToCloud(
     }
   } catch (error) {
     handleFirestoreError(error, existsInCloud ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+// ---------- Visitor Telemetry, Live Site Config & Owner Console ----------
+
+const VISITOR_ID_KEY = 'diynosk-visitor-id-v1';
+const SESSION_VISIT_LOGGED_KEY = 'diynosk-session-visit-logged-v1';
+const SESSION_PLAY_EVENTS_KEY = 'diynosk-session-play-events-v1';
+
+function randomToken(len = 10): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+
+function getUtcDateKey(ms = Date.now()): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function timestampToMs(val: unknown): number {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (val && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  return 0;
+}
+
+export function getOrCreateVisitorId(): string {
+  try {
+    const existingId = localStorage.getItem(VISITOR_ID_KEY);
+    if (existingId && /^[a-zA-Z0-9_-]{8,64}$/.test(existingId)) {
+      return existingId;
+    }
+    const created = `vis_${Date.now().toString(36)}_${randomToken(8)}`;
+    localStorage.setItem(VISITOR_ID_KEY, created);
+    return created;
+  } catch {
+    return `vis_${Date.now().toString(36)}_${randomToken(8)}`;
+  }
+}
+
+export async function recordSiteVisit(
+  entryPath: string,
+  deviceType: VisitorDeviceType,
+  signedIn: boolean
+): Promise<void> {
+  try {
+    if (sessionStorage.getItem(SESSION_VISIT_LOGGED_KEY) === '1') return;
+    sessionStorage.setItem(SESSION_VISIT_LOGGED_KEY, '1');
+  } catch {
+    // proceed best-effort if sessionStorage is restricted
+  }
+
+  const dateKey = getUtcDateKey();
+  const visitId = `v_${dateKey.replace(/-/g, '')}_${Date.now().toString(36)}_${randomToken(6)}`;
+  const visitorId = getOrCreateVisitorId().slice(0, 64);
+  const cleanPath = (String(entryPath || '/').split('?')[0] || '/').slice(0, 160) || '/';
+
+  let referrerHost = '';
+  try {
+    if (typeof document !== 'undefined' && document.referrer) {
+      const refUrl = new URL(document.referrer);
+      if (refUrl.hostname && refUrl.hostname !== window.location.hostname) {
+        referrerHost = refUrl.hostname.slice(0, 120);
+      }
+    }
+  } catch {
+    referrerHost = '';
+  }
+
+  const path = `site_visits/${visitId}`;
+  try {
+    await setDoc(doc(db, 'site_visits', visitId), {
+      visitId,
+      dateKey,
+      visitorId,
+      entryPath: cleanPath,
+      deviceType,
+      signedIn: Boolean(signedIn),
+      referrerHost,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    } catch {
+      // Telemetry is silent to visitors
+    }
+  }
+}
+
+export async function recordPlayEvent(
+  mediaKind: MediaKind,
+  mediaId: string,
+  mediaTitle: string,
+  provider: string
+): Promise<void> {
+  const cleanKind: MediaKind =
+    mediaKind === 'Film' || mediaKind === 'Series' || mediaKind === 'Anime' ? mediaKind : 'Film';
+  const cleanId = String(mediaId || mediaTitle || 'unknown').trim().slice(0, 64) || 'unknown';
+  const cleanTitle = String(mediaTitle || 'Untitled').trim().slice(0, 160) || 'Untitled';
+  const cleanProvider = String(provider || '').trim().slice(0, 32);
+  const dedupeKey = `${cleanKind}:${cleanId}`;
+
+  try {
+    const raw = sessionStorage.getItem(SESSION_PLAY_EVENTS_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    if (list.includes(dedupeKey) || list.length >= 12) return;
+    sessionStorage.setItem(SESSION_PLAY_EVENTS_KEY, JSON.stringify([...list, dedupeKey]));
+  } catch {
+    // best-effort session throttle
+  }
+
+  const dateKey = getUtcDateKey();
+  const eventId = `e_${dateKey.replace(/-/g, '')}_${Date.now().toString(36)}_${randomToken(6)}`;
+  const visitorId = getOrCreateVisitorId().slice(0, 64);
+  const path = `site_events/${eventId}`;
+
+  try {
+    await setDoc(doc(db, 'site_events', eventId), {
+      eventId,
+      eventType: 'play',
+      dateKey,
+      visitorId,
+      mediaKind: cleanKind,
+      mediaId: cleanId,
+      mediaTitle: cleanTitle,
+      provider: cleanProvider,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    } catch {
+      // Telemetry is silent to visitors
+    }
+  }
+}
+
+export async function fetchPublicSiteConfig(forceRefresh = false): Promise<SiteConfigSettings> {
+  if (!forceRefresh) {
+    const cached = loadCachedSiteConfig();
+    if (cached) return cached;
+  }
+
+  const path = 'site_config/settings';
+  try {
+    const snap = await getDoc(doc(db, 'site_config', 'settings'));
+    if (!snap.exists()) {
+      saveCachedSiteConfig(DEFAULT_SITE_CONFIG);
+      return DEFAULT_SITE_CONFIG;
+    }
+    const raw = snap.data() as Record<string, any>;
+    const sanitized = sanitizeSiteConfig({
+      ...raw,
+      updatedAtMs: timestampToMs(raw.updatedAt),
+    });
+    saveCachedSiteConfig(sanitized);
+    return sanitized;
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.GET, path);
+    } catch {
+      return DEFAULT_SITE_CONFIG;
+    }
+  }
+}
+
+export async function fetchOwnerDashboardData(): Promise<OwnerDashboardData> {
+  if (!isOwnerUser(auth.currentUser)) {
+    throw new Error('Owner verification required.');
+  }
+
+  const visitsCol = collection(db, 'site_visits');
+  const eventsCol = collection(db, 'site_events');
+  const usersCol = collection(db, 'users');
+
+  let totalVisitsAllTime = 0;
+  let totalUsersAllTime = 0;
+
+  try {
+    const [visitsCountSnap, usersCountSnap] = await Promise.all([
+      getCountFromServer(visitsCol),
+      getCountFromServer(usersCol),
+    ]);
+    totalVisitsAllTime = visitsCountSnap.data().count;
+    totalUsersAllTime = usersCountSnap.data().count;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'site_visits|users');
+  }
+
+  let recentVisits: SiteVisitRecord[] = [];
+  try {
+    const visitsSnap = await getDocs(query(visitsCol, orderBy('createdAt', 'desc'), limit(300)));
+    recentVisits = visitsSnap.docs.map((d) => {
+      const data = d.data() as Record<string, any>;
+      return {
+        visitId: String(data.visitId || d.id),
+        dateKey: String(data.dateKey || ''),
+        visitorId: String(data.visitorId || ''),
+        entryPath: String(data.entryPath || '/'),
+        deviceType:
+          data.deviceType === 'mobile' || data.deviceType === 'tablet' || data.deviceType === 'tv'
+            ? data.deviceType
+            : 'desktop',
+        signedIn: Boolean(data.signedIn),
+        referrerHost: String(data.referrerHost || ''),
+        createdAtMs: timestampToMs(data.createdAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'site_visits');
+  }
+
+  let recentEvents: SiteEventRecord[] = [];
+  try {
+    const eventsSnap = await getDocs(query(eventsCol, orderBy('createdAt', 'desc'), limit(200)));
+    recentEvents = eventsSnap.docs.map((d) => {
+      const data = d.data() as Record<string, any>;
+      return {
+        eventId: String(data.eventId || d.id),
+        eventType: 'play',
+        dateKey: String(data.dateKey || ''),
+        visitorId: String(data.visitorId || ''),
+        mediaKind:
+          data.mediaKind === 'Series' || data.mediaKind === 'Anime' ? data.mediaKind : 'Film',
+        mediaId: String(data.mediaId || ''),
+        mediaTitle: String(data.mediaTitle || ''),
+        provider: String(data.provider || ''),
+        createdAtMs: timestampToMs(data.createdAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'site_events');
+  }
+
+  let userSummaries: OwnerUserSummary[] = [];
+  try {
+    const usersSnap = await getDocs(query(usersCol, orderBy('updatedAt', 'desc'), limit(60)));
+    userSummaries = usersSnap.docs.map((d) => {
+      const data = d.data() as Record<string, any>;
+      const watchedEpisodesObj =
+        data.watchedEpisodes && typeof data.watchedEpisodes === 'object' ? data.watchedEpisodes : {};
+      let watchedEpisodesCount = 0;
+      for (const eps of Object.values(watchedEpisodesObj)) {
+        if (eps && typeof eps === 'object') {
+          watchedEpisodesCount += Object.keys(eps as Record<string, unknown>).length;
+        }
+      }
+      return {
+        uid: d.id,
+        watchingCount: Array.isArray(data.watching) ? data.watching.length : 0,
+        laterCount: Array.isArray(data.later) ? data.later.length : 0,
+        favoritesCount: Array.isArray(data.favorites) ? data.favorites.length : 0,
+        historyCount: Array.isArray(data.history) ? data.history.length : 0,
+        continueCount:
+          data.continueProgress && typeof data.continueProgress === 'object'
+            ? Object.keys(data.continueProgress).length
+            : 0,
+        watchedEpisodesCount,
+        ratingsCount:
+          data.ratings && typeof data.ratings === 'object' ? Object.keys(data.ratings).length : 0,
+        customListsCount: Array.isArray(data.customLists) ? data.customLists.length : 0,
+        updatedAtMs: timestampToMs(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'users');
+  }
+
+  const siteConfig = await fetchPublicSiteConfig(true);
+
+  return {
+    totalVisitsAllTime: Math.max(totalVisitsAllTime, recentVisits.length),
+    totalUsersAllTime: Math.max(totalUsersAllTime, userSummaries.length),
+    recentVisits,
+    recentEvents,
+    userSummaries,
+    siteConfig,
+    fetchedAtMs: Date.now(),
+  };
+}
+
+export async function saveOwnerSiteConfig(nextConfig: SiteConfigSettings): Promise<SiteConfigSettings> {
+  if (!isOwnerUser(auth.currentUser) || !auth.currentUser?.email) {
+    throw new Error('Owner verification required.');
+  }
+
+  const path = 'site_config/settings';
+  const docRef = doc(db, 'site_config', 'settings');
+  const sanitized = sanitizeSiteConfig({
+    ...nextConfig,
+    updatedBy: auth.currentUser.email,
+  });
+
+  const payload = {
+    configId: 'settings' as const,
+    announcementEnabled: sanitized.announcementEnabled,
+    announcementText: sanitized.announcementText,
+    announcementTone: sanitized.announcementTone,
+    maintenanceNotice: sanitized.maintenanceNotice,
+    defaultFilmServer: sanitized.defaultFilmServer,
+    defaultAnimeServer: sanitized.defaultAnimeServer,
+    disabledServers: sanitized.disabledServers,
+    allowExplicitAnime: sanitized.allowExplicitAnime,
+    enableEpisodeAlerts: sanitized.enableEpisodeAlerts,
+    enableTvMode: sanitized.enableTvMode,
+    updatedBy: sanitized.updatedBy,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      await setDoc(docRef, payload);
+    } else {
+      await updateDoc(docRef, payload);
+    }
+    const saved: SiteConfigSettings = { ...sanitized, updatedAtMs: Date.now() };
+    saveCachedSiteConfig(saved);
+    return saved;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteOwnerSiteVisit(visitId: string): Promise<void> {
+  if (!isOwnerUser(auth.currentUser)) {
+    throw new Error('Owner verification required.');
+  }
+  const cleanId = String(visitId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) return;
+  const path = `site_visits/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'site_visits', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
