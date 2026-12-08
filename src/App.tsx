@@ -1934,6 +1934,9 @@ export default function App() {
 
   // Navigation Handlers
   const handleGoHome = useCallback(() => {
+    popstateActiveRef.current = false;
+    routeAbortRef.current?.abort();
+    setRouteHydrating(false);
     setSearchQuery('');
     setSearchPageActive(false);
     setSearchType('All');
@@ -1954,6 +1957,9 @@ export default function App() {
   }, []);
 
   const handleSelectKind = useCallback((kind: MediaKind) => {
+    popstateActiveRef.current = false;
+    routeAbortRef.current?.abort();
+    setRouteHydrating(false);
     setSearchQuery('');
     setSearchPageActive(false);
     setBrowseType(kind);
@@ -1972,6 +1978,9 @@ export default function App() {
   }, []);
 
   const handleOpenLibrary = useCallback(() => {
+    popstateActiveRef.current = false;
+    routeAbortRef.current?.abort();
+    setRouteHydrating(false);
     setSearchQuery('');
     setSearchPageActive(false);
     setDetailStack([]);
@@ -1982,6 +1991,9 @@ export default function App() {
 
   const handleOpenOwner = useCallback(() => {
     if (!isOwnerRef.current) return;
+    popstateActiveRef.current = false;
+    routeAbortRef.current?.abort();
+    setRouteHydrating(false);
     setSearchQuery('');
     setSearchPageActive(false);
     setDetailStack([]);
@@ -2587,7 +2599,8 @@ export default function App() {
     tvOverlayOpen &&
     !routeHydrating &&
     viewMode !== 'player' &&
-    viewMode !== 'detail';
+    viewMode !== 'detail' &&
+    viewMode !== 'owner';
 
   return (
     <div
