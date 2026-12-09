@@ -153,6 +153,7 @@ export interface DetailExtras {
 
 export interface CurrentPlayerTitle {
   title: string;
+  altTitles?: string[];
   kind: MediaKind;
   source: MediaSource;
   sourceProvider: PlayerSourceId | '';
@@ -162,6 +163,10 @@ export interface CurrentPlayerTitle {
   apiId: string;
   anilistId: string;
   malId: string;
+  tmdbId?: string;
+  tmdbSeason?: number;
+  tmdbEpisodeOffset?: number;
+  tmdbMediaType?: 'movie' | 'tv';
   witanimeSlug?: string;
   witanimeUrl?: string;
   format: string;

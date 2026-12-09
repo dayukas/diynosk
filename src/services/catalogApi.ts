@@ -243,14 +243,34 @@ function normalizeJikan(item: any): MediaItem | null {
   };
 }
 
+export interface WitAnimeMirrorOption {
+  id: string;
+  label: string;
+  quality: string;
+  version: string;
+  lang: string;
+  url?: string;
+  mediaType?: 'iframe' | 'video';
+  referrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
+}
+
 export interface WitAnimeSourceResolution {
   available: boolean;
   slug: string;
   episode: number;
   watchUrl: string;
-  sources: Array<{ label: string; url: string; quality?: string }>;
+  sources: Array<{
+    id?: string;
+    label: string;
+    url: string;
+    quality?: string;
+    mediaType?: 'iframe' | 'video';
+    referrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
+    sandbox?: boolean | string;
+  }>;
+  mirrors?: WitAnimeMirrorOption[];
   downloads: Array<{ label: string; url: string; quality?: string }>;
-  subtitleTracks: Array<{ label: string; url: string; lang: 'ar' }>;
+  subtitleTracks: Array<{ label: string; url: string; lang: string }>;
   blockedByAntiBot?: boolean;
   statusCode?: number;
   reason?: string;
@@ -337,12 +357,33 @@ export async function fetchWitAnimeDetail(
 }
 
 export async function fetchWitAnimeSources(
-  opts: { slug?: string; title?: string; episode?: number },
+  opts: {
+    slug?: string;
+    title?: string;
+    titles?: string[];
+    format?: string;
+    episode?: number;
+    prefer?: string;
+    track?: 'sub' | 'dub';
+  },
   signal?: AbortSignal
 ): Promise<WitAnimeSourceResolution> {
   const params = new URLSearchParams({ episode: String(Math.max(1, Number(opts.episode) || 1)) });
   if (opts.slug) params.set('slug', opts.slug);
   if (opts.title) params.set('title', opts.title);
+  if (Array.isArray(opts.titles)) {
+    const seen = new Set<string>();
+    for (const t of opts.titles) {
+      const clean = String(t || '').trim();
+      if (clean && !seen.has(clean.toLowerCase())) {
+        seen.add(clean.toLowerCase());
+        params.append('titles', clean);
+      }
+    }
+  }
+  if (opts.format) params.set('format', opts.format);
+  if (opts.prefer) params.set('prefer', opts.prefer);
+  if (opts.track) params.set('track', opts.track);
   return apiJSON<WitAnimeSourceResolution>(`/api/witanime/sources?${params.toString()}`, {}, signal);
 }
 

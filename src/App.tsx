@@ -1670,6 +1670,7 @@ export default function App() {
 
       const playerObj: CurrentPlayerTitle = {
         title: item.title,
+        altTitles: 'altTitles' in item && Array.isArray(item.altTitles) ? item.altTitles : undefined,
         kind: item.kind,
         source: item.source || '',
         sourceProvider: resolvedProvider,
@@ -1807,6 +1808,26 @@ export default function App() {
     },
     [markEpisodeComplete, persistPlayerProgress]
   );
+
+  const handleUpdatePlayerTitleState = useCallback(
+    (updater: (prev: CurrentPlayerTitle) => CurrentPlayerTitle) => {
+      setCurrentPlayerTitle((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        if (next === prev) return prev;
+        persistPlayerProgress(next);
+        return next;
+      });
+    },
+    [persistPlayerProgress]
+  );
+
+  const handlePlayerEpisodeEnded = useCallback(() => {
+    setCurrentPlayerTitle((prev) => {
+      if (prev) markEpisodeComplete(prev);
+      return prev;
+    });
+  }, [markEpisodeComplete]);
 
   // Library Export & Import Backup
   const handleExportBackup = useCallback(() => {
@@ -3767,18 +3788,9 @@ export default function App() {
             disabledServers={siteConfig.disabledServers}
             maintenanceNotice={siteConfig.maintenanceNotice}
             onBack={handlePlayerBack}
-            onUpdateTitleState={(updater) => {
-              setCurrentPlayerTitle((prev) => {
-                if (!prev) return prev;
-                const next = updater(prev);
-                persistPlayerProgress(next);
-                return next;
-              });
-            }}
+            onUpdateTitleState={handleUpdatePlayerTitleState}
             onProgressTick={handlePlayerProgressTick}
-            onEpisodeEnded={() => {
-              if (currentPlayerTitle) markEpisodeComplete(currentPlayerTitle);
-            }}
+            onEpisodeEnded={handlePlayerEpisodeEnded}
             onToggleEpisodeWatched={toggleEpisodeWatched}
             onShowToast={showToast}
           />

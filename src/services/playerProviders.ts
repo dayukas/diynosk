@@ -7,12 +7,16 @@ export interface PlayerSourceInfo {
   subtitleCapability?: 'manual';
   subtitleMode?: 'arabic_auto' | 'manual_cc';
   supportsDubToggle?: boolean;
+  mediaType?: 'iframe' | 'video';
+  referrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
 }
 
 export interface PlayerSourceOptions {
   arabicSubUrl?: string;
   witanimeEmbedUrl?: string;
   witanimeError?: string;
+  witanimeMediaType?: 'iframe' | 'video';
+  witanimeReferrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
 }
 
 export function getPlayerSourceInfo(
@@ -96,17 +100,34 @@ export function getPlayerSourceInfo(
         : { label: 'VidLink', url: '', reason: 'VidLink requires a TMDB series ID.' };
     }
     if (currentTitle.kind === 'Anime') {
-      const mal = String(currentTitle.malId || '');
-      const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
-      params.set('fallback', 'true');
-      return numeric(mal)
-        ? {
-            label: 'VidLink',
-            url: `https://vidlink.pro/anime/${mal}/${ep}/${track}?${params}`,
-            supportsDubToggle: true,
-            ...(arabicSubUrl ? { subtitleMode: 'arabic_auto' as const } : {}),
-          }
-        : { label: 'VidLink', url: '', reason: 'VidLink anime needs a MyAnimeList ID.' };
+      const tmdbId = String(currentTitle.tmdbId || '').trim();
+      if (!numeric(tmdbId)) {
+        return {
+          label: 'VidLink',
+          url: '',
+          reason: 'Matching TMDB entry for VidLink…',
+          ...(arabicSubUrl ? { subtitleMode: 'arabic_auto' as const } : {}),
+        };
+      }
+      const isTmdbMovie =
+        currentTitle.tmdbMediaType === 'movie' || currentTitle.format === 'MOVIE';
+      if (isTmdbMovie) {
+        return {
+          label: 'VidLink',
+          url: `https://vidlink.pro/movie/${tmdbId}?${params}`,
+          ...(arabicSubUrl ? { subtitleMode: 'arabic_auto' as const } : {}),
+        };
+      }
+      const mappedSeason = String(Math.max(1, Number(currentTitle.tmdbSeason) || 1));
+      const mappedEp = String(
+        Math.max(1, Number(episode) + (Number(currentTitle.tmdbEpisodeOffset) || 0))
+      );
+      params.set('nextbutton', 'true');
+      return {
+        label: 'VidLink',
+        url: `https://vidlink.pro/tv/${tmdbId}/${mappedSeason}/${mappedEp}?${params}`,
+        ...(arabicSubUrl ? { subtitleMode: 'arabic_auto' as const } : {}),
+      };
     }
   }
 
@@ -159,15 +180,33 @@ export function getPlayerSourceInfo(
         : { label: 'VidSrc.su', url: '', reason: 'VidSrc.su requires a TMDB series ID.' };
     }
     if (currentTitle.kind === 'Anime') {
-      const id = String(currentTitle.anilistId || '');
-      const ep = currentTitle.format === 'MOVIE' ? '1' : episode;
-      return numeric(id)
-        ? {
-            label: 'VidSrc.su',
-            url: `https://vidsrc.su/embed/anime/${id}/${ep}?sub=ar`,
-            subtitleMode: 'arabic_auto',
-          }
-        : { label: 'VidSrc.su', url: '', reason: 'This anime has no AniList ID.' };
+      const tmdbId = String(currentTitle.tmdbId || '').trim();
+      if (!numeric(tmdbId)) {
+        return {
+          label: 'VidSrc.su',
+          url: '',
+          reason: 'Matching TMDB entry for VidSrc.su…',
+          subtitleMode: 'arabic_auto',
+        };
+      }
+      const isTmdbMovie =
+        currentTitle.tmdbMediaType === 'movie' || currentTitle.format === 'MOVIE';
+      if (isTmdbMovie) {
+        return {
+          label: 'VidSrc.su',
+          url: `https://vidsrc.su/embed/movie/${tmdbId}?sub=ar`,
+          subtitleMode: 'arabic_auto',
+        };
+      }
+      const mappedSeason = String(Math.max(1, Number(currentTitle.tmdbSeason) || 1));
+      const mappedEp = String(
+        Math.max(1, Number(episode) + (Number(currentTitle.tmdbEpisodeOffset) || 0))
+      );
+      return {
+        label: 'VidSrc.su',
+        url: `https://vidsrc.su/embed/tv/${tmdbId}/${mappedSeason}/${mappedEp}?sub=ar`,
+        subtitleMode: 'arabic_auto',
+      };
     }
   }
 
@@ -307,6 +346,7 @@ export function getPlayerSourceInfo(
             label: 'VidSrc',
             url: `https://vidsrc.sh/embed/movie/${apiId}${resumeParam}${resumeParam ? '&' : '?'}ds_lang=ar`,
             subtitleMode: 'arabic_auto',
+            referrerPolicy: 'origin',
           }
         : { label: 'VidSrc', url: '', reason: 'VidSrc requires a TMDB movie ID.' };
     }
@@ -316,10 +356,41 @@ export function getPlayerSourceInfo(
             label: 'VidSrc',
             url: `https://vidsrc.sh/embed/tv/${apiId}/${season}/${episode}${resumeParam}${resumeParam ? '&' : '?'}ds_lang=ar`,
             subtitleMode: 'arabic_auto',
+            referrerPolicy: 'origin',
           }
         : { label: 'VidSrc', url: '', reason: 'VidSrc requires a TMDB series ID.' };
     }
-    return { label: 'VidSrc', url: '', reason: 'VidSrc is available for films and series only.' };
+    if (currentTitle.kind === 'Anime') {
+      const tmdbId = String(currentTitle.tmdbId || '').trim();
+      if (!numeric(tmdbId)) {
+        return {
+          label: 'VidSrc',
+          url: '',
+          reason: 'Matching TMDB entry for VidSrc…',
+          subtitleMode: 'arabic_auto',
+        };
+      }
+      const isTmdbMovie =
+        currentTitle.tmdbMediaType === 'movie' || currentTitle.format === 'MOVIE';
+      if (isTmdbMovie) {
+        return {
+          label: 'VidSrc',
+          url: `https://vidsrc.sh/embed/movie/${tmdbId}${resumeParam}${resumeParam ? '&' : '?'}ds_lang=ar`,
+          subtitleMode: 'arabic_auto',
+          referrerPolicy: 'origin',
+        };
+      }
+      const mappedSeason = String(Math.max(1, Number(currentTitle.tmdbSeason) || 1));
+      const mappedEp = String(
+        Math.max(1, Number(episode) + (Number(currentTitle.tmdbEpisodeOffset) || 0))
+      );
+      return {
+        label: 'VidSrc',
+        url: `https://vidsrc.sh/embed/tv/${tmdbId}/${mappedSeason}/${mappedEp}${resumeParam}${resumeParam ? '&' : '?'}ds_lang=ar`,
+        subtitleMode: 'arabic_auto',
+        referrerPolicy: 'origin',
+      };
+    }
   }
 
   if (provider === 'vidrock') {
@@ -426,6 +497,8 @@ export function getPlayerSourceInfo(
         label: 'WitAnime',
         url: embedUrl,
         subtitleMode: 'arabic_auto',
+        mediaType: options?.witanimeMediaType || 'iframe',
+        referrerPolicy: options?.witanimeReferrerPolicy || 'no-referrer',
       };
     }
     return {

@@ -256,6 +256,59 @@ async function resolveImdbTarget(
 }
 
 const malIdCache = new Map<string, string>();
+const aniZipCache = new Map<string, any>();
+
+export interface ResolvedAnimeTmdbTarget {
+  tmdbId: string;
+  tmdbSeason: number;
+  tmdbEpisodeOffset: number;
+  tmdbMediaType: 'movie' | 'tv';
+}
+
+const animeTmdbCache = new Map<string, ResolvedAnimeTmdbTarget | null>();
+
+function extractAnimeSeasonFromTitle(raw: string): number {
+  const s = ` ${String(raw || '').toLowerCase()} `;
+  const ord = s.match(/\b(\d+)(?:st|nd|rd|th)\s+season\b/);
+  if (ord) return Number(ord[1]);
+  const sea = s.match(/\b(?:season|part|cour)\s*(\d+)\b/);
+  if (sea) return Number(sea[1]);
+  const rom = s.match(/\b(ii|iii|iv|v)\b/);
+  if (rom) {
+    const map: Record<string, number> = { ii: 2, iii: 3, iv: 4, v: 5 };
+    return map[rom[1]] || 0;
+  }
+  const trail = s.trim().match(/\s([2-9])$/);
+  if (trail) return Number(trail[1]);
+  return 0;
+}
+
+function stripAnimeSeasonSuffix(raw: string): string {
+  return String(raw || '')
+    .replace(/\((?:tv|ona|ova|movie|special)\)/gi, ' ')
+    .replace(/\b\d+(?:st|nd|rd|th)\s+season\b/gi, ' ')
+    .replace(/\b(?:final\s+season|the\s+final\s+season|season\s*\d+|part\s*\d+|cour\s*\d+)\b/gi, ' ')
+    .replace(/\b(?:ii|iii|iv|v)\b$/i, ' ')
+    .replace(/\s+[2-9]$/, '')
+    .replace(/[:\-–—]\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function fetchAniZipCached(anilistId: string, signal?: AbortSignal): Promise<any | null> {
+  if (aniZipCache.has(anilistId)) return aniZipCache.get(anilistId) ?? null;
+  try {
+    const data = await fetchJSON<any>(
+      `https://api.ani.zip/mappings?anilist_id=${encodeURIComponent(anilistId)}`,
+      signal
+    );
+    aniZipCache.set(anilistId, data || null);
+    return data || null;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return null;
+  }
+}
 
 export async function resolveAnimeMalId(
   anilistId: string | number | undefined,
@@ -264,19 +317,220 @@ export async function resolveAnimeMalId(
   const cleanId = String(anilistId || '').trim();
   if (!/^\d+$/.test(cleanId)) return '';
   if (malIdCache.has(cleanId)) return malIdCache.get(cleanId) || '';
+  const aniZip = await fetchAniZipCached(cleanId, signal);
+  const mal = String(aniZip?.mappings?.mal_id || '').trim();
+  const valid = /^\d+$/.test(mal) ? mal : '';
+  malIdCache.set(cleanId, valid);
+  return valid;
+}
+
+export async function resolveAnimeTmdbTarget(
+  title: CurrentPlayerTitle,
+  signal?: AbortSignal
+): Promise<ResolvedAnimeTmdbTarget | null> {
+  if (title.kind !== 'Anime') return null;
+  const cacheKey = [
+    String(title.anilistId || ''),
+    String(title.title || '').toLowerCase(),
+    String(title.format || ''),
+    String(title.year || ''),
+  ].join('::');
+  if (animeTmdbCache.has(cacheKey)) return animeTmdbCache.get(cacheKey) ?? null;
+
+  const isMovieHint = title.format === 'MOVIE';
+  const cleanAnilist = String(title.anilistId || '').trim();
+  const allTitles = [title.title, ...(title.altTitles || [])]
+    .map((t) => String(t || '').trim())
+    .filter(Boolean);
+  const seasonHint = Math.max(
+    0,
+    ...allTitles.map((t) => extractAnimeSeasonFromTitle(t))
+  );
+  const yearNum = /^\d{4}$/.test(String(title.year || '')) ? Number(title.year) : 0;
+
+  let candidateTmdbId = '';
+  let resolvedMediaType: 'movie' | 'tv' = isMovieHint ? 'movie' : 'tv';
+
+  // 1. Fast path: ani.zip mappings when available
+  if (/^\d+$/.test(cleanAnilist)) {
+    const aniZip = await fetchAniZipCached(cleanAnilist, signal);
+    const mappings = aniZip?.mappings || {};
+    const zipTmdb = String(mappings.themoviedb_id || '').trim();
+    if (/^\d+$/.test(zipTmdb)) {
+      candidateTmdbId = zipTmdb;
+      resolvedMediaType =
+        isMovieHint || String(mappings.type || '').toUpperCase() === 'MOVIE' ? 'movie' : 'tv';
+      if (resolvedMediaType === 'movie') {
+        const movieTarget: ResolvedAnimeTmdbTarget = {
+          tmdbId: zipTmdb,
+          tmdbSeason: 1,
+          tmdbEpisodeOffset: 0,
+          tmdbMediaType: 'movie',
+        };
+        animeTmdbCache.set(cacheKey, movieTarget);
+        return movieTarget;
+      }
+      const ep1 = aniZip?.episodes?.['1'];
+      const zipSeason = Number(ep1?.seasonNumber);
+      const zipEp1 = Number(ep1?.episodeNumber);
+      if (Number.isFinite(zipSeason) && zipSeason >= 1 && Number.isFinite(zipEp1) && zipEp1 >= 1) {
+        const tvTarget: ResolvedAnimeTmdbTarget = {
+          tmdbId: zipTmdb,
+          tmdbSeason: zipSeason,
+          tmdbEpisodeOffset: Math.max(0, zipEp1 - 1),
+          tmdbMediaType: 'tv',
+        };
+        animeTmdbCache.set(cacheKey, tvTarget);
+        return tvTarget;
+      }
+    }
+  }
+
+  // 2. TMDB Search path (covers 2026+ anime & sequels not yet indexed in ani.zip)
+  if (!candidateTmdbId) {
+    const queryCandidates: string[] = [];
+    const pushQ = (q: string) => {
+      const clean = q.trim();
+      if (!clean || /^[\u3000-\u9fff\uff00-\uffef\s!?.]+$/.test(clean)) return;
+      if (!queryCandidates.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+        queryCandidates.push(clean);
+      }
+    };
+    for (const raw of allTitles) {
+      pushQ(stripAnimeSeasonSuffix(raw));
+      pushQ(raw.replace(/\((?:tv|ona|ova|movie|special)\)/gi, ' ').trim());
+      if (raw.includes(':')) pushQ(stripAnimeSeasonSuffix(raw.split(':')[0]));
+    }
+
+    const searchKind = isMovieHint ? 'movie' : 'tv';
+    for (const q of queryCandidates.slice(0, 3)) {
+      try {
+        const search = await fetchJSON<{ results?: any[] }>(
+          `https://api.themoviedb.org/3/search/${searchKind}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(q)}&include_adult=false&language=en-US`,
+          signal
+        );
+        const results = Array.isArray(search?.results) ? search.results : [];
+        const anim = results.find((r) => Array.isArray(r?.genre_ids) && r.genre_ids.includes(16));
+        const chosen = anim || results[0];
+        if (chosen?.id && /^\d+$/.test(String(chosen.id))) {
+          candidateTmdbId = String(chosen.id);
+          resolvedMediaType = searchKind;
+          break;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+    }
+  }
+
+  if (!candidateTmdbId) {
+    animeTmdbCache.set(cacheKey, null);
+    return null;
+  }
+
+  if (resolvedMediaType === 'movie') {
+    const res: ResolvedAnimeTmdbTarget = {
+      tmdbId: candidateTmdbId,
+      tmdbSeason: 1,
+      tmdbEpisodeOffset: 0,
+      tmdbMediaType: 'movie',
+    };
+    animeTmdbCache.set(cacheKey, res);
+    return res;
+  }
+
+  // 3. Resolve exact TMDB season & cour episode offset (e.g., Jigokuraku S2 = S1 Ep14, Frieren S2 = S1 Ep29)
   try {
-    const aniZip = await fetchJSON<any>(
-      `https://api.ani.zip/mappings?anilist_id=${encodeURIComponent(cleanId)}`,
+    const tvDetails = await fetchJSON<{ seasons?: any[] }>(
+      `https://api.themoviedb.org/3/tv/${encodeURIComponent(candidateTmdbId)}?api_key=${TMDB_API_KEY}`,
       signal
     );
-    const mal = String(aniZip?.mappings?.mal_id || '').trim();
-    const valid = /^\d+$/.test(mal) ? mal : '';
-    malIdCache.set(cleanId, valid);
-    return valid;
+    const seasons = (Array.isArray(tvDetails?.seasons) ? tvDetails.seasons : []).filter(
+      (s) => Number(s?.season_number) >= 1 && Number(s?.episode_count) > 0
+    );
+
+    if (seasonHint >= 2) {
+      const exactSeason = seasons.find((s) => Number(s.season_number) === seasonHint);
+      if (exactSeason) {
+        const airYear = /^\d{4}/.test(String(exactSeason.air_date || ''))
+          ? Number(String(exactSeason.air_date).slice(0, 4))
+          : 0;
+        if (!yearNum || !airYear || Math.abs(airYear - yearNum) <= 1) {
+          const res: ResolvedAnimeTmdbTarget = {
+            tmdbId: candidateTmdbId,
+            tmdbSeason: seasonHint,
+            tmdbEpisodeOffset: 0,
+            tmdbMediaType: 'tv',
+          };
+          animeTmdbCache.set(cacheKey, res);
+          return res;
+        }
+      }
+    }
+
+    // Check Season 1 for cour/sequel splits (TMDB often appends Season 2/3 into Season 1)
+    if (seasonHint >= 2 || yearNum >= 2020) {
+      const latestSeasonNum = seasons.length
+        ? Math.max(1, ...seasons.map((s) => Number(s.season_number) || 1))
+        : 1;
+      const seasonToInspect = seasonHint >= 2 && seasons.length === 1 ? Number(seasons[0].season_number) || 1 : latestSeasonNum;
+      const seasonData = await fetchJSON<{ episodes?: any[] }>(
+        `https://api.themoviedb.org/3/tv/${encodeURIComponent(candidateTmdbId)}/season/${seasonToInspect}?api_key=${TMDB_API_KEY}`,
+        signal
+      ).catch(() => null);
+      const eps = Array.isArray(seasonData?.episodes) ? seasonData.episodes : [];
+      if (eps.length > 0) {
+        // Group episodes into cours separated by >75-day air gaps
+        const courStarts: Array<{ epNum: number; airYear: number }> = [];
+        let prevTime = 0;
+        for (const ep of eps) {
+          const epNum = Number(ep?.episode_number);
+          const air = String(ep?.air_date || '');
+          const airTs = air ? Date.parse(air) : NaN;
+          const airYr = /^\d{4}/.test(air) ? Number(air.slice(0, 4)) : 0;
+          if (!courStarts.length) {
+            if (Number.isFinite(epNum) && epNum >= 1) courStarts.push({ epNum, airYear: airYr });
+          } else if (Number.isFinite(airTs) && prevTime > 0 && airTs - prevTime > 75 * 86400 * 1000) {
+            if (Number.isFinite(epNum) && epNum >= 1) courStarts.push({ epNum, airYear: airYr });
+          }
+          if (Number.isFinite(airTs)) prevTime = airTs;
+        }
+
+        if (courStarts.length > 1) {
+          const byYear = yearNum
+            ? courStarts.find((c) => c.airYear === yearNum) ||
+              courStarts.find((c) => c.airYear > 0 && Math.abs(c.airYear - yearNum) <= 1)
+            : null;
+          const bySeasonHint =
+            !byYear && seasonHint >= 2 && courStarts[seasonHint - 1]
+              ? courStarts[seasonHint - 1]
+              : null;
+          const picked = byYear || bySeasonHint;
+          if (picked && picked.epNum > 1) {
+            const res: ResolvedAnimeTmdbTarget = {
+              tmdbId: candidateTmdbId,
+              tmdbSeason: seasonToInspect,
+              tmdbEpisodeOffset: picked.epNum - 1,
+              tmdbMediaType: 'tv',
+            };
+            animeTmdbCache.set(cacheKey, res);
+            return res;
+          }
+        }
+      }
+    }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    return '';
   }
+
+  const fallbackRes: ResolvedAnimeTmdbTarget = {
+    tmdbId: candidateTmdbId,
+    tmdbSeason: 1,
+    tmdbEpisodeOffset: 0,
+    tmdbMediaType: 'tv',
+  };
+  animeTmdbCache.set(cacheKey, fallbackRes);
+  return fallbackRes;
 }
 
 function scoreOpenSubtitlesItem(item: any): number {

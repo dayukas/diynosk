@@ -32,6 +32,7 @@ import {
   fetchWitAnimeSources,
   resolveAniListForTitle,
   trustedArtworkUrl,
+  type WitAnimeMirrorOption,
 } from '../services/catalogApi';
 import { getPlayerSourceInfo } from '../services/playerProviders';
 import {
@@ -45,6 +46,7 @@ import {
   parseSubtitlesText,
   pickBestWorkingArabicTrack,
   resolveAnimeMalId,
+  resolveAnimeTmdbTarget,
   type ExternalSubtitleTrack,
   type SubtitleCue,
   type SubtitleMatchStats,
@@ -95,7 +97,7 @@ const SOURCES: PlayerSourceId[] = [
 
 function isSourceVisibleForKind(src: PlayerSourceId, kind: CurrentPlayerTitle['kind']): boolean {
   const filmSeriesOnly =
-    src === 'vidfast' || src === 'vidzee' || src === 'vidsrc' || src === 'vidrock' || src === 'vidprime';
+    src === 'vidfast' || src === 'vidzee' || src === 'vidrock' || src === 'vidprime';
   const animeOnly =
     src === 'vidcloud' || src === 'animepahe' || src === 'witanime' || src === 'animeembed' || src === 'megavid';
   if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
@@ -161,8 +163,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [streamHelpOpen, setStreamHelpOpen] = useState(false);
   const [episodeDrawerOpen, setEpisodeDrawerOpen] = useState(false);
   const [witanimeEmbedUrl, setWitanimeEmbedUrl] = useState('');
-  const [witanimeWatchUrl, setWitanimeWatchUrl] = useState('');
   const [witanimeError, setWitanimeError] = useState('');
+  const [witanimeMediaType, setWitanimeMediaType] = useState<'iframe' | 'video'>('iframe');
+  const [witanimeReferrerPolicy, setWitanimeReferrerPolicy] = useState<
+    'no-referrer' | 'origin' | 'strict-origin-when-cross-origin'
+  >('no-referrer');
+  const [witanimeMirrors, setWitanimeMirrors] = useState<WitAnimeMirrorOption[]>([]);
+  const [witanimeActiveMirror, setWitanimeActiveMirror] = useState('');
+  const [witanimeActiveMirrorId, setWitanimeActiveMirrorId] = useState('');
+  const [witanimeSwitchingId, setWitanimeSwitchingId] = useState('');
+  const witMirrorSwitchRef = useRef<AbortController | null>(null);
+  const witResolvedSlugRef = useRef('');
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -188,6 +199,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const subFileInputRef = useRef<HTMLInputElement>(null);
   const arLocalCuesRef = useRef<Record<string, SubtitleCue[]>>({});
   const arSelectedTrackIdRef = useRef('');
@@ -209,9 +221,24 @@ export const WatchView: React.FC<WatchViewProps> = ({
   });
   const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerActiveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const onUpdateTitleStateRef = useRef(onUpdateTitleState);
+  onUpdateTitleStateRef.current = onUpdateTitleState;
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const disabledServerSetRef = useRef(disabledServerSet);
+  disabledServerSetRef.current = disabledServerSet;
+  const witanimeEmbedUrlRef = useRef(witanimeEmbedUrl);
+  witanimeEmbedUrlRef.current = witanimeEmbedUrl;
+  const witResolvedRef = useRef<{ sig: string; slug: string }>({ sig: '', slug: '' });
+  const initialSeekAppliedRef = useRef('');
 
   const isAnimeMovie = currentTitle.kind === 'Anime' && currentTitle.format === 'MOVIE';
   const isFilmMode = currentTitle.kind === 'Film' || isAnimeMovie;
+
+  const altTitlesKey = useMemo(
+    () => (currentTitle.altTitles || []).map((t) => String(t || '').trim()).filter(Boolean).join('\u0001'),
+    [currentTitle.altTitles]
+  );
 
   const playbackSessionKey = [
     activeSource,
@@ -240,17 +267,25 @@ export const WatchView: React.FC<WatchViewProps> = ({
     () => ({ ...currentTitle, watchedSeconds: lockedResumeSeconds }),
     [
       currentTitle.title,
+      altTitlesKey,
       currentTitle.kind,
       currentTitle.source,
       currentTitle.apiId,
       currentTitle.anilistId,
       currentTitle.malId,
+      currentTitle.tmdbId,
+      currentTitle.tmdbSeason,
+      currentTitle.tmdbEpisodeOffset,
+      currentTitle.tmdbMediaType,
+      currentTitle.witanimeSlug,
       currentTitle.format,
       currentTitle.season,
       currentTitle.episode,
       lockedResumeSeconds,
     ]
   );
+  const lockedTitleForUrlRef = useRef(lockedTitleForUrl);
+  lockedTitleForUrlRef.current = lockedTitleForUrl;
 
   // Automatically resolve missing AniList / MAL IDs so WitAnime catalog cards work across all anime players
   useEffect(() => {
@@ -260,7 +295,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     resolveAniListForTitle(currentTitle.title, controller.signal)
       .then((matched) => {
         if (!cancelled && matched?.anilistId) {
-          onUpdateTitleState((prev) =>
+          onUpdateTitleStateRef.current((prev) =>
             prev.anilistId
               ? prev
               : {
@@ -277,9 +312,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.kind, currentTitle.anilistId, currentTitle.title, onUpdateTitleState]);
+  }, [currentTitle.kind, currentTitle.anilistId, currentTitle.title]);
 
-  // Automatically resolve missing MyAnimeList ID so VidLink Anime works out-of-the-box
+  // Automatically resolve missing MyAnimeList ID
   useEffect(() => {
     if (currentTitle.kind !== 'Anime' || currentTitle.malId || !currentTitle.anilistId) return;
     const controller = new AbortController();
@@ -287,7 +322,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     resolveAnimeMalId(currentTitle.anilistId, controller.signal)
       .then((mal) => {
         if (!cancelled && mal) {
-          onUpdateTitleState((prev) => (prev.malId ? prev : { ...prev, malId: mal }));
+          onUpdateTitleStateRef.current((prev) => (prev.malId ? prev : { ...prev, malId: mal }));
         }
       })
       .catch(() => {});
@@ -295,46 +330,158 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.kind, currentTitle.malId, currentTitle.anilistId, onUpdateTitleState]);
+  }, [currentTitle.kind, currentTitle.malId, currentTitle.anilistId]);
 
-  // Resolve WitAnime stream / episode watch URL when user selects WitAnime server
+  // Automatically resolve TMDB ID + Season/Episode offset for Anime so VidLink, VidSrc.su & VidSrc work reliably
+  useEffect(() => {
+    if (currentTitle.kind !== 'Anime' || currentTitle.tmdbId || !currentTitle.title) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    resolveAnimeTmdbTarget(lockedTitleForUrlRef.current, controller.signal)
+      .then((target) => {
+        if (!cancelled && target?.tmdbId) {
+          onUpdateTitleStateRef.current((prev) =>
+            prev.tmdbId === target.tmdbId &&
+            prev.tmdbSeason === target.tmdbSeason &&
+            prev.tmdbEpisodeOffset === target.tmdbEpisodeOffset &&
+            prev.tmdbMediaType === target.tmdbMediaType
+              ? prev
+              : {
+                  ...prev,
+                  tmdbId: target.tmdbId,
+                  tmdbSeason: target.tmdbSeason,
+                  tmdbEpisodeOffset: target.tmdbEpisodeOffset,
+                  tmdbMediaType: target.tmdbMediaType,
+                }
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentTitle.kind, currentTitle.tmdbId, currentTitle.anilistId, currentTitle.title, altTitlesKey, currentTitle.format, currentTitle.year]);
+
+  // Resolve WitAnime servers directly inside DIYNOSK when WitAnime is active (never reset on mirror switches)
   useEffect(() => {
     if (currentTitle.kind !== 'Anime' || activeSource !== 'witanime') {
+      witMirrorSwitchRef.current?.abort();
+      witResolvedRef.current = { sig: '', slug: '' };
+      witResolvedSlugRef.current = '';
       setWitanimeEmbedUrl('');
-      setWitanimeWatchUrl('');
       setWitanimeError('');
+      setWitanimeMirrors([]);
+      setWitanimeActiveMirror('');
+      setWitanimeActiveMirrorId('');
+      setWitanimeSwitchingId('');
       return;
     }
+
+    const incomingSlug = currentTitle.witanimeSlug || '';
+    const requestSig = [
+      currentTitle.kind,
+      currentTitle.title,
+      altTitlesKey,
+      currentTitle.format,
+      currentTitle.episode,
+      activeSource,
+      audioTrack,
+    ].join('::');
+
+    // Never tear down or re-fetch the active stream on progress ticks or slug backfill
+    if (
+      witResolvedRef.current.sig === requestSig &&
+      (!incomingSlug || witResolvedRef.current.slug === incomingSlug) &&
+      witanimeEmbedUrlRef.current
+    ) {
+      return;
+    }
+
+    witMirrorSwitchRef.current?.abort();
     const controller = new AbortController();
     let cancelled = false;
     setWitanimeEmbedUrl('');
-    setWitanimeError('Checking WitAnime Arabic stream sources…');
+    setWitanimeError('Loading WitAnime Arabic servers…');
+    setWitanimeSwitchingId('');
+
+    const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+      .map((t) => String(t || '').trim())
+      .filter(Boolean);
 
     fetchWitAnimeSources(
       {
-        slug: currentTitle.witanimeSlug,
+        slug: incomingSlug,
         title: currentTitle.title,
+        titles: titleCandidates,
+        format: currentTitle.format,
         episode: currentTitle.episode,
+        track: audioTrack,
       },
       controller.signal
     )
       .then((res) => {
         if (cancelled) return;
-        setWitanimeWatchUrl(res.watchUrl || '');
+        const resolvedSlug = res.slug || incomingSlug;
+        witResolvedSlugRef.current = resolvedSlug;
         if (res.available && res.sources?.length) {
-          setWitanimeEmbedUrl(res.sources[0].url);
-          setWitanimeError('');
+          witResolvedRef.current = { sig: requestSig, slug: resolvedSlug };
         } else {
-          setWitanimeEmbedUrl('');
-          setWitanimeError(
-            res.reason || 'WitAnime stream protection requires direct browser playback or another anime server.'
+          witResolvedRef.current = { sig: '', slug: '' };
+        }
+
+        if (res.slug && !incomingSlug) {
+          onUpdateTitleStateRef.current((prev) =>
+            prev.witanimeSlug ? prev : { ...prev, witanimeSlug: res.slug }
           );
         }
+
+        const list = Array.isArray(res.mirrors) ? res.mirrors : [];
+        setWitanimeMirrors(list);
+
+        if (res.available && res.sources?.length) {
+          const primary = res.sources[0];
+          const primaryId =
+            primary.id ||
+            list.find((m) => m.url === primary.url)?.id ||
+            list[0]?.id ||
+            '';
+          setWitanimeEmbedUrl(primary.url);
+          setWitanimeMediaType(primary.mediaType === 'video' ? 'video' : 'iframe');
+          setWitanimeReferrerPolicy(primary.referrerPolicy || 'no-referrer');
+          setWitanimeActiveMirror(primary.label || '');
+          setWitanimeActiveMirrorId(primaryId);
+          setWitanimeError('');
+          return;
+        }
+
+        // Seamless in-app fallback if WitAnime has no entry or stream
+        const lockedTitle = lockedTitleForUrlRef.current;
+        const disabledSet = disabledServerSetRef.current;
+        const fallbackOrder: PlayerSourceId[] = ['vidrift', 'vidsrcsu', 'vidlink', 'vidy', 'vidnest', 'vidcloud'];
+        const fallbackId = fallbackOrder.find((id) => {
+          if (disabledSet.has(id) || !isSourceVisibleForKind(id, currentTitle.kind)) return false;
+          return Boolean(getPlayerSourceInfo(id, lockedTitle, audioTrack).url);
+        });
+        if (fallbackId) {
+          const fallbackLabel = getPlayerSourceInfo(fallbackId, lockedTitle, audioTrack).label;
+          setActiveSource(fallbackId);
+          setEmbedded(true);
+          onUpdateTitleStateRef.current((prev) =>
+            prev.sourceProvider === fallbackId ? prev : { ...prev, sourceProvider: fallbackId }
+          );
+          onShowToastRef.current(`Not available on WitAnime · Playing in-app via ${fallbackLabel}`);
+          return;
+        }
+
+        setWitanimeEmbedUrl('');
+        setWitanimeError(res.reason || 'WitAnime stream is unavailable for this episode.');
       })
       .catch(() => {
         if (!cancelled) {
+          witResolvedRef.current = { sig: '', slug: '' };
           setWitanimeEmbedUrl('');
-          setWitanimeError('Could not reach WitAnime source resolver.');
+          setWitanimeError('Could not reach WitAnime stream resolver.');
         }
       });
 
@@ -342,7 +489,109 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.kind, currentTitle.witanimeSlug, currentTitle.title, currentTitle.episode, activeSource]);
+  }, [
+    currentTitle.kind,
+    currentTitle.witanimeSlug,
+    currentTitle.title,
+    altTitlesKey,
+    currentTitle.format,
+    currentTitle.episode,
+    activeSource,
+    audioTrack,
+  ]);
+
+  const handleSelectWitAnimeMirror = useCallback(
+    (mirror: WitAnimeMirrorOption) => {
+      if (!mirror || !mirror.id) return;
+      if (mirror.id === witanimeActiveMirrorId && witanimeEmbedUrlRef.current) {
+        setEmbedded(true);
+        return;
+      }
+
+      // Fast path: already resolved in batch — instant 0ms server switch with zero network call
+      if (mirror.url) {
+        witMirrorSwitchRef.current?.abort();
+        setWitanimeSwitchingId('');
+        setWitanimeEmbedUrl(mirror.url);
+        setWitanimeMediaType(mirror.mediaType === 'video' ? 'video' : 'iframe');
+        setWitanimeReferrerPolicy(mirror.referrerPolicy || 'no-referrer');
+        setWitanimeActiveMirrorId(mirror.id);
+        setWitanimeActiveMirror(mirror.label);
+        setWitanimeError('');
+        setEmbedded(true);
+        onShowToastRef.current(`WitAnime · ${mirror.label}`);
+        return;
+      }
+
+      // Lazy resolve additional mirror without clearing the currently playing stream
+      witMirrorSwitchRef.current?.abort();
+      const controller = new AbortController();
+      witMirrorSwitchRef.current = controller;
+      setWitanimeSwitchingId(mirror.id);
+      const slug = witResolvedSlugRef.current || currentTitle.witanimeSlug || '';
+      const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+        .map((t) => String(t || '').trim())
+        .filter(Boolean);
+
+      fetchWitAnimeSources(
+        {
+          slug,
+          title: currentTitle.title,
+          titles: titleCandidates,
+          format: currentTitle.format,
+          episode: currentTitle.episode,
+          prefer: mirror.id,
+          track: audioTrack,
+        },
+        controller.signal
+      )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setWitanimeSwitchingId('');
+          const nextMirrors = Array.isArray(res.mirrors) ? res.mirrors : [];
+          if (nextMirrors.length) {
+            setWitanimeMirrors((prev) =>
+              nextMirrors.map((nm) => {
+                const old = prev.find((p) => p.id === nm.id);
+                return nm.url ? nm : old?.url ? { ...nm, url: old.url, mediaType: old.mediaType, referrerPolicy: old.referrerPolicy } : nm;
+              })
+            );
+          }
+
+          const picked =
+            res.sources?.find((s) => s.id === mirror.id) ||
+            res.sources?.[0];
+          if (res.available && picked?.url) {
+            setWitanimeEmbedUrl(picked.url);
+            setWitanimeMediaType(picked.mediaType === 'video' ? 'video' : 'iframe');
+            setWitanimeReferrerPolicy(picked.referrerPolicy || 'no-referrer');
+            setWitanimeActiveMirrorId(picked.id || mirror.id);
+            setWitanimeActiveMirror(picked.label || mirror.label);
+            setWitanimeError('');
+            setEmbedded(true);
+            onShowToastRef.current(`WitAnime · ${picked.label || mirror.label}`);
+          } else {
+            onShowToastRef.current(
+              res.reason || `${mirror.label} could not load — keeping current server`
+            );
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setWitanimeSwitchingId('');
+            onShowToastRef.current(`${mirror.label} timed out — keeping current server`);
+          }
+        });
+    },
+    [
+      witanimeActiveMirrorId,
+      currentTitle.witanimeSlug,
+      currentTitle.title,
+      currentTitle.format,
+      currentTitle.episode,
+      audioTrack,
+    ]
+  );
 
   // Attach synced Arabic WebVTT URL natively to VidLink before playback begins
   const vidlinkArabicSubUrl = useMemo(() => {
@@ -364,16 +613,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
       arabicSubUrl: vidlinkSubLockRef.current.url || undefined,
       witanimeEmbedUrl: witanimeEmbedUrl || undefined,
       witanimeError: witanimeError || undefined,
+      witanimeMediaType,
+      witanimeReferrerPolicy,
     }),
-    [vidlinkSubLockRef.current.url, witanimeEmbedUrl, witanimeError]
+    [vidlinkSubLockRef.current.url, witanimeEmbedUrl, witanimeError, witanimeMediaType, witanimeReferrerPolicy]
   );
 
   // Resolve compatible source whenever title/episode changes without reloading on progress ticks
   const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack, sourceOpts);
   const activeDisabled = disabledServerSet.has(activeSource);
   const keepExplicitWitAnime = !activeDisabled && activeSource === 'witanime' && currentTitle.kind === 'Anime';
+  const keepPendingTmdbAnime =
+    !activeDisabled &&
+    currentTitle.kind === 'Anime' &&
+    !currentTitle.tmdbId &&
+    (activeSource === 'vidlink' || activeSource === 'vidsrcsu' || activeSource === 'vidsrc');
   const effectiveSource: PlayerSourceId | null =
-    !activeDisabled && (sourceInfo.url || keepExplicitWitAnime)
+    !activeDisabled && (sourceInfo.url || keepExplicitWitAnime || keepPendingTmdbAnime)
       ? activeSource
       : enabledSources.find(
           (s) =>
@@ -422,9 +678,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setActiveSource(effectiveSource);
     }
     if (effectiveSource && currentTitle.sourceProvider !== effectiveSource) {
-      onUpdateTitleState((prev) => ({ ...prev, sourceProvider: effectiveSource }));
+      onUpdateTitleStateRef.current((prev) =>
+        prev.sourceProvider === effectiveSource ? prev : { ...prev, sourceProvider: effectiveSource }
+      );
     }
-  }, [effectiveSource, activeSource, currentTitle.sourceProvider, onUpdateTitleState]);
+  }, [effectiveSource, activeSource, currentTitle.sourceProvider]);
 
   const activeStreamKey = `${effectiveInfo.url}:${streamReloadKey}`;
 
@@ -1895,33 +2153,113 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </>
             )}
             {embedded && effectiveInfo.url ? (
-              <iframe
-                ref={frameRef}
-                key={`${effectiveInfo.url}:${streamReloadKey}`}
-                src={effectiveInfo.url}
-                title={`${currentTitle.title} via ${effectiveInfo.label}`}
-                allow={
-                  effectiveSource === 'vidy' ||
-                  effectiveSource === 'vidrock' ||
-                  effectiveSource === 'vidlink' ||
-                  effectiveSource === 'vidnest' ||
-                  effectiveSource === 'vidprime'
-                    ? 'encrypted-media; autoplay *; fullscreen *; picture-in-picture *'
-                    : 'autoplay; encrypted-media; picture-in-picture; fullscreen'
-                }
-                allowFullScreen
-                referrerPolicy="strict-origin-when-cross-origin"
-                onLoad={() => {
-                  setFrameLoaded(true);
-                  if (effectiveSource === 'vidrift' && lockedResumeSeconds > 0) {
-                    frameRef.current?.contentWindow?.postMessage(
-                      { type: 'vidrift:resume', currentTime: lockedResumeSeconds },
-                      'https://embed.vidrift.net'
+              effectiveInfo.mediaType === 'video' ? (
+                <video
+                  ref={videoRef}
+                  key={`${effectiveInfo.url}:${streamReloadKey}`}
+                  src={effectiveInfo.url}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onLoadedMetadata={(e) => {
+                    const vid = e.currentTarget;
+                    setFrameLoaded(true);
+                    setPlaybackConfirmed(true);
+                    if (
+                      initialSeekAppliedRef.current !== activeStreamKey &&
+                      lockedResumeSeconds > 3 &&
+                      Number.isFinite(vid.duration) &&
+                      lockedResumeSeconds < vid.duration - 5
+                    ) {
+                      initialSeekAppliedRef.current = activeStreamKey;
+                      try {
+                        vid.currentTime = lockedResumeSeconds;
+                      } catch {
+                        // ignore seek failure on unbuffered stream
+                      }
+                    } else {
+                      initialSeekAppliedRef.current = activeStreamKey;
+                    }
+                    syncSubClock(vid.currentTime, !vid.paused, true, false);
+                  }}
+                  onPlay={(e) => {
+                    setFrameLoaded(true);
+                    setPlaybackConfirmed(true);
+                    syncSubClock(e.currentTarget.currentTime, true, true, false);
+                    onProgressTick(
+                      {
+                        season: currentTitle.season,
+                        episode: currentTitle.episode,
+                        currentTime: e.currentTarget.currentTime,
+                        duration: e.currentTarget.duration,
+                      },
+                      false
                     );
+                  }}
+                  onPause={(e) => {
+                    syncSubClock(e.currentTarget.currentTime, false, true, false);
+                    onProgressTick(
+                      {
+                        season: currentTitle.season,
+                        episode: currentTitle.episode,
+                        currentTime: e.currentTarget.currentTime,
+                        duration: e.currentTarget.duration,
+                      },
+                      true
+                    );
+                  }}
+                  onTimeUpdate={(e) => {
+                    const vid = e.currentTarget;
+                    setPlaybackConfirmed(true);
+                    syncSubClock(vid.currentTime, !vid.paused, true, true);
+                    onProgressTick(
+                      {
+                        season: currentTitle.season,
+                        episode: currentTitle.episode,
+                        currentTime: vid.currentTime,
+                        duration: vid.duration,
+                      },
+                      false
+                    );
+                  }}
+                  onEnded={() => {
+                    syncSubClock(videoRef.current?.duration || 0, false, true, false);
+                    triggerEnded();
+                  }}
+                  onError={() => {
+                    setShowStallHint(true);
+                  }}
+                  className="absolute inset-0 z-10 h-full w-full bg-black object-contain"
+                />
+              ) : (
+                <iframe
+                  ref={frameRef}
+                  key={`${effectiveInfo.url}:${streamReloadKey}`}
+                  src={effectiveInfo.url}
+                  title={`${currentTitle.title} via ${effectiveInfo.label}`}
+                  allow={
+                    effectiveSource === 'vidy' ||
+                    effectiveSource === 'vidrock' ||
+                    effectiveSource === 'vidlink' ||
+                    effectiveSource === 'vidnest' ||
+                    effectiveSource === 'vidprime'
+                      ? 'encrypted-media; autoplay *; fullscreen *; picture-in-picture *'
+                      : 'autoplay; encrypted-media; picture-in-picture; fullscreen'
                   }
-                }}
-                className="absolute inset-0 z-10 h-full w-full border-0 bg-black"
-              />
+                  allowFullScreen
+                  referrerPolicy={effectiveInfo.referrerPolicy || 'strict-origin-when-cross-origin'}
+                  onLoad={() => {
+                    setFrameLoaded(true);
+                    if (effectiveSource === 'vidrift' && lockedResumeSeconds > 0) {
+                      frameRef.current?.contentWindow?.postMessage(
+                        { type: 'vidrift:resume', currentTime: lockedResumeSeconds },
+                        'https://embed.vidrift.net'
+                      );
+                    }
+                  }}
+                  className="absolute inset-0 z-10 h-full w-full border-0 bg-black"
+                />
+              )
             ) : (
               <div className="relative z-10 flex flex-col items-center gap-3 text-center px-4">
                 <button
@@ -2057,16 +2395,6 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {effectiveSource === 'witanime' && witanimeWatchUrl && (
-                    <a
-                      href={witanimeWatchUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg border border-white/20 bg-white/[0.08] hover:bg-white/[0.15] px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white transition-colors whitespace-nowrap"
-                    >
-                      <span>Open on WitAnime</span>
-                    </a>
-                  )}
                   {nextAvailableServer && (
                     <button
                       type="button"
@@ -2287,6 +2615,45 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {effectiveSource === 'witanime' && witanimeMirrors.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#14141b] px-3 py-2">
+                <span className="text-[11px] font-semibold text-[#a8a2a5] mr-1">
+                  WitAnime Servers{witanimeActiveMirror ? ` · ${witanimeActiveMirror}` : ''}:
+                </span>
+                <div className="inline-flex flex-wrap items-center gap-1">
+                  {witanimeMirrors.map((mirror) => {
+                    const isActiveMirror = witanimeActiveMirrorId === mirror.id;
+                    const isLoadingMirror = witanimeSwitchingId === mirror.id;
+                    const isReady = Boolean(mirror.url);
+                    return (
+                      <button
+                        key={mirror.id}
+                        type="button"
+                        aria-pressed={isActiveMirror}
+                        disabled={Boolean(witanimeSwitchingId) && !isReady}
+                        onClick={() => handleSelectWitAnimeMirror(mirror)}
+                        title={isReady ? `Instant switch to ${mirror.label}` : `Load ${mirror.label} server`}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer disabled:opacity-60 ${
+                          isActiveMirror
+                            ? 'bg-[#e11d48] text-white shadow-[0_3px_10px_rgba(225,29,72,0.35)]'
+                            : 'border border-white/10 bg-[#1a1a23] text-[#c8c2c5] hover:border-white/25 hover:text-white'
+                        }`}
+                      >
+                        <span>{isLoadingMirror ? `${mirror.label}…` : mirror.label}</span>
+                        <span
+                          className={`text-[10px] font-bold uppercase ${
+                            isActiveMirror ? 'text-white/85' : 'text-[#9e989a]'
+                          }`}
+                        >
+                          {mirror.quality}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Compact Live Arabic Subtitle Quick Bar (shown whenever Arabic Sub is ON or Settings clicked) */}
             {(arSubEnabled || arSubPanelOpen) && (
