@@ -19,6 +19,58 @@ export interface PlayerSourceOptions {
   witanimeReferrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
 }
 
+export const PLAYER_SOURCE_ORDER: readonly PlayerSourceId[] = [
+  'witanime',
+  'vidy',
+  'vidrift',
+  'vidlink',
+  'vidsrcsu',
+  'vidfast',
+  'vidnest',
+  'vidcloud',
+  'animepahe',
+  'vidrock',
+  'vidsrc',
+  'vidzee',
+  'vidprime',
+];
+
+export function isSourceVisibleForKind(
+  src: PlayerSourceId,
+  kind: CurrentPlayerTitle['kind']
+): boolean {
+  const filmSeriesOnly =
+    src === 'vidfast' || src === 'vidzee' || src === 'vidrock' || src === 'vidprime';
+  const animeOnly =
+    src === 'vidcloud' ||
+    src === 'animepahe' ||
+    src === 'witanime' ||
+    src === 'animeembed' ||
+    src === 'megavid';
+  if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
+  if (animeOnly && kind !== 'Anime') return false;
+  return true;
+}
+
+export function getOrderedSourcesForKind(
+  kind: CurrentPlayerTitle['kind'],
+  disabledServers: readonly PlayerSourceId[] = []
+): PlayerSourceId[] {
+  const disabled = new Set(disabledServers);
+  return PLAYER_SOURCE_ORDER.filter(
+    (src) => !disabled.has(src) && isSourceVisibleForKind(src, kind)
+  );
+}
+
+export function getFallbackSourceOrderForKind(
+  kind: CurrentPlayerTitle['kind'],
+  excludeSource?: PlayerSourceId
+): PlayerSourceId[] {
+  return PLAYER_SOURCE_ORDER.filter(
+    (src) => src !== excludeSource && isSourceVisibleForKind(src, kind)
+  );
+}
+
 export function getPlayerSourceInfo(
   provider: PlayerSourceId,
   currentTitle: CurrentPlayerTitle,

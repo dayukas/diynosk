@@ -34,7 +34,12 @@ import {
   trustedArtworkUrl,
   type WitAnimeMirrorOption,
 } from '../services/catalogApi';
-import { getPlayerSourceInfo } from '../services/playerProviders';
+import {
+  getFallbackSourceOrderForKind,
+  getPlayerSourceInfo,
+  isSourceVisibleForKind,
+  PLAYER_SOURCE_ORDER,
+} from '../services/playerProviders';
 import {
   decodeSubtitleBytes,
   evaluateSubtitleMatch,
@@ -79,31 +84,7 @@ interface WatchViewProps {
   onShowToast: (msg: string) => void;
 }
 
-const SOURCES: PlayerSourceId[] = [
-  'vidrift',
-  'vidlink',
-  'vidfast',
-  'vidsrcsu',
-  'vidzee',
-  'vidy',
-  'vidnest',
-  'vidcloud',
-  'animepahe',
-  'witanime',
-  'vidsrc',
-  'vidrock',
-  'vidprime',
-];
-
-function isSourceVisibleForKind(src: PlayerSourceId, kind: CurrentPlayerTitle['kind']): boolean {
-  const filmSeriesOnly =
-    src === 'vidfast' || src === 'vidzee' || src === 'vidrock' || src === 'vidprime';
-  const animeOnly =
-    src === 'vidcloud' || src === 'animepahe' || src === 'witanime' || src === 'animeembed' || src === 'megavid';
-  if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
-  if (animeOnly && kind !== 'Anime') return false;
-  return true;
-}
+const SOURCES: PlayerSourceId[] = [...PLAYER_SOURCE_ORDER];
 
 export const WatchView: React.FC<WatchViewProps> = ({
   currentTitle,
@@ -124,7 +105,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   );
 
   const pickPreferredInitialSource = useCallback((): PlayerSourceId => {
-    const fallbackDefault: PlayerSourceId = currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy';
+    const fallbackDefault: PlayerSourceId = currentTitle.kind === 'Anime' ? 'witanime' : 'vidy';
     const candidate = currentTitle.sourceProvider || fallbackDefault;
     if (!disabledServerSet.has(candidate) && isSourceVisibleForKind(candidate, currentTitle.kind)) {
       return candidate;
@@ -172,6 +153,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [witanimeActiveMirror, setWitanimeActiveMirror] = useState('');
   const [witanimeActiveMirrorId, setWitanimeActiveMirrorId] = useState('');
   const [witanimeSwitchingId, setWitanimeSwitchingId] = useState('');
+  const [witanimeQualityFilter, setWitanimeQualityFilter] = useState('ALL');
+  const [witanimeUnavailableIds, setWitanimeUnavailableIds] = useState<string[]>([]);
   const witMirrorSwitchRef = useRef<AbortController | null>(null);
   const witResolvedSlugRef = useRef('');
 
@@ -383,6 +366,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setWitanimeActiveMirror('');
       setWitanimeActiveMirrorId('');
       setWitanimeSwitchingId('');
+      setWitanimeQualityFilter('ALL');
+      setWitanimeUnavailableIds([]);
       return;
     }
 
@@ -413,6 +398,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setWitanimeEmbedUrl('');
     setWitanimeError('Loading WitAnime Arabic servers…');
     setWitanimeSwitchingId('');
+    setWitanimeQualityFilter('ALL');
+    setWitanimeUnavailableIds([]);
 
     const seasonCandidate =
       currentTitle.source === 'TMDB' &&
@@ -445,12 +432,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
       .then(async (firstRes) => {
         if (cancelled) return;
         let res = firstRes;
-        // Retry once automatically if WitAnime temporarily rate-limited the first request
+        // Retry once automatically only on stale CSRF (419) or transient 5xx responses (never double-hit 429)
         if (
           !res.available &&
-          (res.blockedByAntiBot || res.statusCode === 429 || (res.statusCode && res.statusCode >= 500))
+          (res.statusCode === 419 || (res.statusCode && res.statusCode >= 500))
         ) {
-          await new Promise((ok) => setTimeout(ok, 1300));
+          await new Promise((ok) => setTimeout(ok, 1000));
           if (cancelled || controller.signal.aborted) return;
           res = await requestWitSources().catch(() => firstRes);
           if (cancelled) return;
@@ -483,7 +470,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
           setWitanimeEmbedUrl(primary.url);
           setWitanimeMediaType(primary.mediaType === 'video' ? 'video' : 'iframe');
           setWitanimeReferrerPolicy(primary.referrerPolicy || 'no-referrer');
-          setWitanimeActiveMirror(primary.label || '');
+          setWitanimeActiveMirror(
+            `${primary.label || ''}${primary.quality ? ` · ${primary.quality}` : ''}`
+          );
           setWitanimeActiveMirrorId(primaryId);
           setWitanimeError('');
           return;
@@ -498,9 +487,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
         // Seamless in-app fallback if WitAnime has no entry or is temporarily rate-limited
         const lockedTitle = lockedTitleForUrlRef.current;
         const disabledSet = disabledServerSetRef.current;
-        const fallbackOrder: PlayerSourceId[] = ['vidrift', 'vidsrcsu', 'vidlink', 'vidy', 'vidnest', 'vidcloud'];
+        const fallbackOrder = getFallbackSourceOrderForKind(currentTitle.kind, 'witanime');
         const fallbackId = fallbackOrder.find((id) => {
-          if (disabledSet.has(id) || !isSourceVisibleForKind(id, currentTitle.kind)) return false;
+          if (disabledSet.has(id)) return false;
           return Boolean(getPlayerSourceInfo(id, lockedTitle, audioTrack).url);
         });
         if (fallbackId) {
@@ -557,14 +546,15 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (mirror.url) {
         witMirrorSwitchRef.current?.abort();
         setWitanimeSwitchingId('');
+        setWitanimeUnavailableIds((prev) => prev.filter((id) => id !== mirror.id));
         setWitanimeEmbedUrl(mirror.url);
         setWitanimeMediaType(mirror.mediaType === 'video' ? 'video' : 'iframe');
         setWitanimeReferrerPolicy(mirror.referrerPolicy || 'no-referrer');
         setWitanimeActiveMirrorId(mirror.id);
-        setWitanimeActiveMirror(mirror.label);
+        setWitanimeActiveMirror(`${mirror.label}${mirror.quality ? ` · ${mirror.quality}` : ''}`);
         setWitanimeError('');
         setEmbedded(true);
-        onShowToastRef.current(`WitAnime · ${mirror.label}`);
+        onShowToastRef.current(`WitAnime · ${mirror.label} (${mirror.quality})`);
         return;
       }
 
@@ -578,58 +568,90 @@ export const WatchView: React.FC<WatchViewProps> = ({
         .map((t) => String(t || '').trim())
         .filter(Boolean);
 
-      fetchWitAnimeSources(
-        {
-          slug,
-          title: currentTitle.title,
-          titles: titleCandidates,
-          format: currentTitle.format,
-          episode: currentTitle.episode,
-          prefer: mirror.id,
-          track: audioTrack,
-        },
-        controller.signal
-      )
-        .then((res) => {
+      const requestMirror = () =>
+        fetchWitAnimeSources(
+          {
+            slug,
+            title: currentTitle.title,
+            titles: titleCandidates,
+            format: currentTitle.format,
+            episode: currentTitle.episode,
+            prefer: mirror.id,
+            track: audioTrack,
+          },
+          controller.signal
+        );
+
+      requestMirror()
+        .then(async (firstRes) => {
           if (controller.signal.aborted) return;
-          setWitanimeSwitchingId('');
-          const nextMirrors = Array.isArray(res.mirrors) ? res.mirrors : [];
-          if (nextMirrors.length) {
-            setWitanimeMirrors((prev) =>
-              nextMirrors.map((nm) => {
-                const old = prev.find((p) => p.id === nm.id);
-                return nm.url ? nm : old?.url ? { ...nm, url: old.url, mediaType: old.mediaType, referrerPolicy: old.referrerPolicy } : nm;
-              })
-            );
+          let res = firstRes;
+          if (
+            !res.available &&
+            (res.statusCode === 419 || (res.statusCode && res.statusCode >= 500))
+          ) {
+            await new Promise((ok) => setTimeout(ok, 1000));
+            if (controller.signal.aborted) return;
+            res = await requestMirror().catch(() => firstRes);
+            if (controller.signal.aborted) return;
           }
 
-          const picked =
-            res.sources?.find((s) => s.id === mirror.id) ||
-            res.sources?.[0];
-          if (res.available && picked?.url) {
+          setWitanimeSwitchingId('');
+          const nextMirrors = Array.isArray(res.mirrors) ? res.mirrors : [];
+          const picked = res.sources?.find((s) => s.id === mirror.id) || (res.available ? res.sources?.[0] : undefined);
+
+          if (nextMirrors.length || picked?.url) {
+            setWitanimeMirrors((prev) => {
+              const base = nextMirrors.length ? nextMirrors : prev;
+              return base.map((nm) => {
+                if (picked?.url && nm.id === (picked.id || mirror.id)) {
+                  return {
+                    ...nm,
+                    url: picked.url,
+                    mediaType: picked.mediaType || 'iframe',
+                    referrerPolicy: picked.referrerPolicy || 'no-referrer',
+                  };
+                }
+                const old = prev.find((p) => p.id === nm.id);
+                return nm.url
+                  ? nm
+                  : old?.url
+                    ? { ...nm, url: old.url, mediaType: old.mediaType, referrerPolicy: old.referrerPolicy }
+                    : nm;
+              });
+            });
+          }
+
+          if (res.available && picked?.url && (picked.id === mirror.id || !picked.id)) {
+            setWitanimeUnavailableIds((prev) => prev.filter((id) => id !== mirror.id));
             setWitanimeEmbedUrl(picked.url);
             setWitanimeMediaType(picked.mediaType === 'video' ? 'video' : 'iframe');
             setWitanimeReferrerPolicy(picked.referrerPolicy || 'no-referrer');
             setWitanimeActiveMirrorId(picked.id || mirror.id);
-            setWitanimeActiveMirror(picked.label || mirror.label);
+            setWitanimeActiveMirror(`${picked.label || mirror.label}${picked.quality || mirror.quality ? ` · ${picked.quality || mirror.quality}` : ''}`);
             setWitanimeError('');
             setEmbedded(true);
-            onShowToastRef.current(`WitAnime · ${picked.label || mirror.label}`);
+            onShowToastRef.current(`WitAnime · ${picked.label || mirror.label} (${picked.quality || mirror.quality})`);
           } else {
+            const isTempBusy = Boolean(res.blockedByAntiBot || res.statusCode === 429);
+            if (!isTempBusy) {
+              setWitanimeUnavailableIds((prev) => (prev.includes(mirror.id) ? prev : [...prev, mirror.id]));
+            }
             onShowToastRef.current(
-              res.reason || `${mirror.label} could not load — keeping current server`
+              res.reason || `${mirror.label} could not load — keeping ${witanimeActiveMirror || 'current server'}`
             );
           }
         })
         .catch(() => {
           if (!controller.signal.aborted) {
             setWitanimeSwitchingId('');
-            onShowToastRef.current(`${mirror.label} timed out — keeping current server`);
+            onShowToastRef.current(`${mirror.label} timed out — keeping ${witanimeActiveMirror || 'current server'}`);
           }
         });
     },
     [
       witanimeActiveMirrorId,
+      witanimeActiveMirror,
       currentTitle.witanimeSlug,
       currentTitle.title,
       currentTitle.format,
@@ -2272,6 +2294,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     triggerEnded();
                   }}
                   onError={() => {
+                    if (effectiveSource === 'witanime') {
+                      const failedId = witanimeActiveMirrorId;
+                      if (failedId) {
+                        setWitanimeUnavailableIds((prev) => (prev.includes(failedId) ? prev : [...prev, failedId]));
+                      }
+                      const fallbackMirror = witanimeMirrors.find(
+                        (m) => m.id !== failedId && !witanimeUnavailableIds.includes(m.id)
+                      );
+                      if (fallbackMirror) {
+                        onShowToastRef.current(`${witanimeActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
+                        handleSelectWitAnimeMirror(fallbackMirror);
+                        return;
+                      }
+                    }
                     setShowStallHint(true);
                   }}
                   className="absolute inset-0 z-10 h-full w-full bg-black object-contain"
@@ -2664,44 +2700,103 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             </div>
 
-            {effectiveSource === 'witanime' && witanimeMirrors.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#14141b] px-3 py-2">
-                <span className="text-[11px] font-semibold text-[#a8a2a5] mr-1">
-                  WitAnime Servers{witanimeActiveMirror ? ` · ${witanimeActiveMirror}` : ''}:
-                </span>
-                <div className="inline-flex flex-wrap items-center gap-1">
-                  {witanimeMirrors.map((mirror) => {
-                    const isActiveMirror = witanimeActiveMirrorId === mirror.id;
-                    const isLoadingMirror = witanimeSwitchingId === mirror.id;
-                    const isReady = Boolean(mirror.url);
-                    return (
-                      <button
-                        key={mirror.id}
-                        type="button"
-                        aria-pressed={isActiveMirror}
-                        disabled={Boolean(witanimeSwitchingId) && !isReady}
-                        onClick={() => handleSelectWitAnimeMirror(mirror)}
-                        title={isReady ? `Instant switch to ${mirror.label}` : `Load ${mirror.label} server`}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer disabled:opacity-60 ${
-                          isActiveMirror
-                            ? 'bg-[#e11d48] text-white shadow-[0_3px_10px_rgba(225,29,72,0.35)]'
-                            : 'border border-white/10 bg-[#1a1a23] text-[#c8c2c5] hover:border-white/25 hover:text-white'
-                        }`}
-                      >
-                        <span>{isLoadingMirror ? `${mirror.label}…` : mirror.label}</span>
-                        <span
-                          className={`text-[10px] font-bold uppercase ${
-                            isActiveMirror ? 'text-white/85' : 'text-[#9e989a]'
+            {effectiveSource === 'witanime' && witanimeMirrors.length > 0 && (() => {
+              const qualRank: Record<string, number> = { '4K': 0, FHD: 1, HD: 2, SD: 3 };
+              const qualities = Array.from(
+                new Set(witanimeMirrors.map((m) => String(m.quality || 'HD').toUpperCase()))
+              ).sort((a, b) => (qualRank[a] ?? 9) - (qualRank[b] ?? 9));
+              const activeQualFilter =
+                witanimeQualityFilter !== 'ALL' && qualities.includes(witanimeQualityFilter)
+                  ? witanimeQualityFilter
+                  : 'ALL';
+              const visibleMirrors =
+                activeQualFilter === 'ALL'
+                  ? witanimeMirrors
+                  : witanimeMirrors.filter(
+                      (m) => String(m.quality || 'HD').toUpperCase() === activeQualFilter
+                    );
+
+              return (
+                <div
+                  role="region"
+                  aria-label="WitAnime multi-server selector"
+                  className="flex flex-col gap-2 rounded-xl border border-white/[0.08] bg-[#14141b] px-3 py-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#b9b3b6]">
+                      WitAnime Servers{witanimeActiveMirror ? ` · ${witanimeActiveMirror}` : ''}
+                    </span>
+                    {qualities.length > 1 && (
+                      <div role="group" aria-label="WitAnime quality tiers" className="inline-flex items-center gap-1">
+                        {(['ALL', ...qualities] as string[]).map((q) => {
+                          const qActive = activeQualFilter === q;
+                          return (
+                            <button
+                              key={q}
+                              type="button"
+                              aria-pressed={qActive}
+                              onClick={() => setWitanimeQualityFilter(q)}
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
+                                qActive
+                                  ? 'bg-[#e11d48] text-white'
+                                  : 'bg-white/[0.06] text-[#a8a2a5] hover:bg-white/[0.12] hover:text-white'
+                              }`}
+                            >
+                              {q === 'ALL' ? 'All' : q}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  <div className="inline-flex flex-wrap items-center gap-1.5">
+                    {visibleMirrors.map((mirror) => {
+                      const isActiveMirror = witanimeActiveMirrorId === mirror.id;
+                      const isLoadingMirror = witanimeSwitchingId === mirror.id;
+                      const isReady = Boolean(mirror.url);
+                      const isUnavailable = witanimeUnavailableIds.includes(mirror.id);
+                      return (
+                        <button
+                          key={mirror.id}
+                          type="button"
+                          aria-pressed={isActiveMirror}
+                          disabled={Boolean(witanimeSwitchingId) && !isReady}
+                          onClick={() => handleSelectWitAnimeMirror(mirror)}
+                          title={
+                            isUnavailable
+                              ? `${mirror.label} (${mirror.quality}) failed earlier — click to retry`
+                              : isReady
+                                ? `Instant switch to ${mirror.label} (${mirror.quality})`
+                                : `Load ${mirror.label} (${mirror.quality}) server`
+                          }
+                          className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer disabled:opacity-60 ${
+                            isActiveMirror
+                              ? 'bg-[#e11d48] text-white shadow-[0_3px_10px_rgba(225,29,72,0.35)]'
+                              : isUnavailable
+                                ? 'border border-white/[0.06] bg-[#16161d] text-[#7f797c] hover:border-white/20 hover:text-[#c8c2c5]'
+                                : 'border border-white/10 bg-[#1a1a23] text-[#c8c2c5] hover:border-white/25 hover:text-white'
                           }`}
                         >
-                          {mirror.quality}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          {isReady && !isActiveMirror && !isUnavailable && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                          )}
+                          <span className={isUnavailable && !isActiveMirror ? 'line-through' : undefined}>
+                            {isLoadingMirror ? `${mirror.label}…` : mirror.label}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold uppercase ${
+                              isActiveMirror ? 'text-white/85' : 'text-[#9e989a]'
+                            }`}
+                          >
+                            {mirror.quality}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Compact Live Arabic Subtitle Quick Bar (shown whenever Arabic Sub is ON or Settings clicked) */}
             {(arSubEnabled || arSubPanelOpen) && (

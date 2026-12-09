@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSearchQueries, pickBestWitAnimeCandidate, type WitAnimeCatalogEntry } from './witanimeProxy';
+import {
+  buildSearchQueries,
+  buildWitAnimeMirrorPlan,
+  pickBestWitAnimeCandidate,
+  type WitAnimeCatalogEntry,
+} from './witanimeProxy';
 
 function entry(
   slug: string,
@@ -70,4 +75,29 @@ test('buildSearchQueries avoids short colon-prefix garbage like Re and adds seas
   const s2Queries = buildSearchQueries(['Attack on Titan Season 2']);
   assert.equal(s2Queries[0], 'Attack on Titan Season 2');
   assert.ok(s2Queries.includes('Attack on Titan'), 'Should include season-stripped fallback query');
+});
+
+test('buildWitAnimeMirrorPlan preserves multi-quality servers and skips 4shared downloads', () => {
+  const plan = buildWitAnimeMirrorPlan({
+    fhd: [
+      { token: 'a'.repeat(32), label: 'Google Drive', version: 'sub', lang: 'jp' },
+      { token: 'b'.repeat(32), label: 'Mega', version: 'sub', lang: 'jp' },
+    ],
+    hd: [
+      { token: 'c'.repeat(32), label: 'Google Drive', version: 'sub', lang: 'jp' },
+      { token: 'd'.repeat(32), label: '4shared', version: 'sub', lang: 'jp' },
+      { token: 'e'.repeat(32), label: 'OK.ru', version: 'sub', lang: 'jp' },
+    ],
+    sd: [
+      { token: 'f'.repeat(32), label: 'Mail.ru', version: 'sub', lang: 'jp' },
+    ],
+  }, 'sub');
+
+  assert.equal(plan.length, 5);
+  assert.equal(plan[0].id, 'google');
+  assert.equal(plan[0].quality, 'FHD');
+  assert.ok(plan.some((m) => m.id === 'google_hd' && m.quality === 'HD'));
+  assert.ok(plan.some((m) => m.id === 'ok' && m.quality === 'HD'));
+  assert.ok(plan.some((m) => m.id === 'mail' && m.quality === 'SD'));
+  assert.ok(!plan.some((m) => m.hostKey === '4shared'));
 });

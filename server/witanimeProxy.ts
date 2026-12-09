@@ -96,21 +96,31 @@ const detailCache = new Map<string, { expiresAt: number; detail: WitAnimeDetail 
 const sourcesCache = new Map<string, { expiresAt: number; result: WitAnimeStreamResult }>();
 const slugCache = new Map<string, { expiresAt: number; slug: string }>();
 const inFlightSources = new Map<string, Promise<WitAnimeStreamResult>>();
+const inFlightSlugLookups = new Map<
+  string,
+  Promise<{ slug: string; rateLimited?: boolean; statusCode?: number }>
+>();
+interface CachedEpisodeManifest {
+  expiresAt: number;
+  watchUrl: string;
+  csrfToken: string;
+  cookies: string;
+  players: unknown;
+  subtitleTracks: WitAnimeResolvedSubtitle[];
+}
+interface ManifestFetchOutcome {
+  manifest?: CachedEpisodeManifest;
+  rateLimited?: boolean;
+  statusCode?: number;
+  reason?: string;
+}
+const inFlightManifests = new Map<string, Promise<ManifestFetchOutcome>>();
 const resolvedMirrorsByEpisode = new Map<
   string,
   { expiresAt: number; mirrors: Map<string, WitAnimeResolvedSource> }
 >();
-const episodeManifestCache = new Map<
-  string,
-  {
-    expiresAt: number;
-    watchUrl: string;
-    csrfToken: string;
-    cookies: string;
-    players: unknown;
-    subtitleTracks: WitAnimeResolvedSubtitle[];
-  }
->();
+const episodeManifestCache = new Map<string, CachedEpisodeManifest>();
+let watchCooldownUntil = 0;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -852,14 +862,24 @@ async function unwrapYonaPlayEmbed(yonaEmbedUrl: string): Promise<WitAnimeResolv
         if (isDotplayHost(parsed.hostname)) {
           const directMp4 = await unwrapDotplayDirectUrl(resolvedUrl, u.origin).catch(() => '');
           if (directMp4) {
-            return {
-              id: 'yonaplay',
-              label: `YonaPlay · ${stripTags(srv.name || 'MP4')}`,
-              url: directMp4,
-              quality: qk.toUpperCase(),
-              mediaType: 'video',
-              referrerPolicy: 'no-referrer',
-            };
+            // Verify archive.org / direct MP4 isn't 403/404 before handing it to <video>
+            const probeOk = await fetchWithTimeout(
+              directMp4,
+              { method: 'HEAD', headers: { ...COMMON_SEC_HEADERS } },
+              3000
+            )
+              .then((r) => r.status >= 200 && r.status < 400)
+              .catch(() => false);
+            if (probeOk) {
+              return {
+                id: 'yonaplay',
+                label: `YonaPlay · ${stripTags(srv.name || 'MP4')}`,
+                url: directMp4,
+                quality: qk.toUpperCase(),
+                mediaType: 'video',
+                referrerPolicy: 'no-referrer',
+              };
+            }
           }
           return null;
         }
@@ -888,7 +908,20 @@ async function unwrapYonaPlayEmbed(yonaEmbedUrl: string): Promise<WitAnimeResolv
     const bSlow = b.url.includes('archive.org/') ? 1 : 0;
     return aSlow - bSlow;
   });
-  return valid.slice(0, 1);
+  if (valid.length > 0) {
+    return valid.slice(0, 1);
+  }
+  // If internal mirrors failed (e.g. archive.org 403), embed YonaPlay player directly as iframe
+  return [
+    {
+      id: 'yonaplay',
+      label: 'YonaPlay',
+      url: yonaEmbedUrl,
+      quality: 'HD',
+      mediaType: 'iframe',
+      referrerPolicy: 'origin',
+    },
+  ];
 }
 
 function extractSeasonNumber(raw: string): number {
@@ -1156,88 +1189,111 @@ async function resolveWitAnimeSlugFromTitles(
   if (cachedSlug && cachedSlug.expiresAt > Date.now()) {
     return { slug: cachedSlug.slug };
   }
-
-  const candidateMap = new Map<string, { entry: WitAnimeCatalogEntry; queryIndex: number; rank: number }>();
-  const addItems = (items: WitAnimeCatalogEntry[], queryIndex: number) => {
-    items.forEach((entry, rank) => {
-      if (!candidateMap.has(entry.slug)) {
-        candidateMap.set(entry.slug, { entry, queryIndex, rank });
-      }
-    });
-  };
-  const topScored = (allTitles: string[]) =>
-    [...candidateMap.values()]
-      .map((c) => ({ c, score: scoreCandidateTitle(c.entry, allTitles, desiredFormat) }))
-      .sort((a, b) => b.score - a.score)[0];
-
-  let sawRateLimit = false;
-  let lastErrorStatus: number | undefined;
-  let effectiveTitles = [...titles];
-
-  // Query sequentially and short-circuit immediately when a strong match is found to avoid rate limits
-  for (let qi = 0; qi < Math.min(3, queries.length); qi++) {
-    try {
-      if (qi > 0) await sleep(180);
-      const cat = await fetchWitAnimeCatalog(queries[qi], 1);
-      if (cat.rateLimited) {
-        sawRateLimit = true;
-        lastErrorStatus = cat.statusCode;
-        break;
-      }
-      addItems(cat.items, qi);
-      const top = topScored(effectiveTitles);
-      if (top && top.score >= 180) break;
-      if (qi === 0 && cat.items.length > 0) {
-        const directPick = pickBestWitAnimeCandidate([...candidateMap.values()], effectiveTitles, desiredFormat);
-        if (directPick && (!top || top.score >= 120)) break;
-      }
-    } catch {
-      // continue trying next title query
-    }
+  const singleTitleKey = `${queries[0].toLowerCase()}::${String(desiredFormat || '').toUpperCase()}`;
+  const cachedSingle = slugCache.get(singleTitleKey);
+  if (cachedSingle && cachedSingle.expiresAt > Date.now()) {
+    return { slug: cachedSingle.slug };
   }
 
-  let resolvedSlug = pickBestWitAnimeCandidate([...candidateMap.values()], effectiveTitles, desiredFormat);
+  const existingLookup = inFlightSlugLookups.get(slugCacheKey) || inFlightSlugLookups.get(singleTitleKey);
+  if (existingLookup) {
+    return existingLookup;
+  }
 
-  // If English-only queries found no candidate on WitAnime, look up Romaji title via AniList once
-  if (!resolvedSlug && !sawRateLimit && queries[0]) {
-    const aniTitles = await fetchAniListAltTitlesForQuery(queries[0]);
-    const extraQueries = buildSearchQueries(aniTitles).filter(
-      (q) => !queries.some((existing) => existing.toLowerCase() === q.toLowerCase())
-    );
-    if (extraQueries.length > 0) {
-      effectiveTitles = [...effectiveTitles, ...aniTitles];
-      for (let ei = 0; ei < Math.min(2, extraQueries.length); ei++) {
-        try {
-          await sleep(180);
-          const cat = await fetchWitAnimeCatalog(extraQueries[ei], 1);
-          if (cat.rateLimited) {
-            sawRateLimit = true;
-            lastErrorStatus = cat.statusCode;
-            break;
+  const lookupPromise = (async (): Promise<{ slug: string; rateLimited?: boolean; statusCode?: number }> => {
+    const candidateMap = new Map<string, { entry: WitAnimeCatalogEntry; queryIndex: number; rank: number }>();
+    const addItems = (items: WitAnimeCatalogEntry[], queryIndex: number) => {
+      items.forEach((entry, rank) => {
+        if (!candidateMap.has(entry.slug)) {
+          candidateMap.set(entry.slug, { entry, queryIndex, rank });
+        }
+      });
+    };
+    const topScored = (allTitles: string[]) =>
+      [...candidateMap.values()]
+        .map((c) => ({ c, score: scoreCandidateTitle(c.entry, allTitles, desiredFormat) }))
+        .sort((a, b) => b.score - a.score)[0];
+
+    let sawRateLimit = false;
+    let lastErrorStatus: number | undefined;
+    let effectiveTitles = [...titles];
+
+    // Query sequentially and short-circuit immediately when a strong match is found to avoid rate limits
+    for (let qi = 0; qi < Math.min(3, queries.length); qi++) {
+      try {
+        if (qi > 0) await sleep(180);
+        const cat = await fetchWitAnimeCatalog(queries[qi], 1);
+        if (cat.rateLimited) {
+          sawRateLimit = true;
+          lastErrorStatus = cat.statusCode;
+          break;
+        }
+        addItems(cat.items, qi);
+        const top = topScored(effectiveTitles);
+        if (top && top.score >= 180) break;
+        if (qi === 0 && cat.items.length > 0) {
+          const directPick = pickBestWitAnimeCandidate([...candidateMap.values()], effectiveTitles, desiredFormat);
+          if (directPick && (!top || top.score >= 120)) break;
+        }
+      } catch {
+        // continue trying next title query
+      }
+    }
+
+    let resolvedSlug = pickBestWitAnimeCandidate([...candidateMap.values()], effectiveTitles, desiredFormat);
+
+    // If English-only queries found no candidate on WitAnime, look up Romaji title via AniList once
+    if (!resolvedSlug && !sawRateLimit && queries[0]) {
+      const aniTitles = await fetchAniListAltTitlesForQuery(queries[0]);
+      const extraQueries = buildSearchQueries(aniTitles).filter(
+        (q) => !queries.some((existing) => existing.toLowerCase() === q.toLowerCase())
+      );
+      if (extraQueries.length > 0) {
+        effectiveTitles = [...effectiveTitles, ...aniTitles];
+        for (let ei = 0; ei < Math.min(2, extraQueries.length); ei++) {
+          try {
+            await sleep(180);
+            const cat = await fetchWitAnimeCatalog(extraQueries[ei], 1);
+            if (cat.rateLimited) {
+              sawRateLimit = true;
+              lastErrorStatus = cat.statusCode;
+              break;
+            }
+            addItems(cat.items, queries.length + ei);
+            const pick = pickBestWitAnimeCandidate([...candidateMap.values()], effectiveTitles, desiredFormat);
+            if (pick) {
+              resolvedSlug = pick;
+              break;
+            }
+          } catch {
+            // ignore
           }
-          addItems(cat.items, queries.length + ei);
-          const pick = pickBestWitAnimeCandidate([...candidateMap.values()], effectiveTitles, desiredFormat);
-          if (pick) {
-            resolvedSlug = pick;
-            break;
-          }
-        } catch {
-          // ignore
         }
       }
     }
-  }
 
-  if (resolvedSlug) {
-    slugCache.set(slugCacheKey, { expiresAt: Date.now() + 6 * 60 * 60 * 1000, slug: resolvedSlug });
-    pruneCache(slugCache, 300);
-    return { slug: resolvedSlug };
-  }
+    if (resolvedSlug) {
+      const exp = Date.now() + 6 * 60 * 60 * 1000;
+      slugCache.set(slugCacheKey, { expiresAt: exp, slug: resolvedSlug });
+      slugCache.set(singleTitleKey, { expiresAt: exp, slug: resolvedSlug });
+      pruneCache(slugCache, 300);
+      return { slug: resolvedSlug };
+    }
 
-  return {
-    slug: '',
-    ...(sawRateLimit ? { rateLimited: true, statusCode: lastErrorStatus } : {}),
-  };
+    return {
+      slug: '',
+      ...(sawRateLimit ? { rateLimited: true, statusCode: lastErrorStatus } : {}),
+    };
+  })();
+
+  inFlightSlugLookups.set(slugCacheKey, lookupPromise);
+  inFlightSlugLookups.set(singleTitleKey, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    inFlightSlugLookups.delete(slugCacheKey);
+    inFlightSlugLookups.delete(singleTitleKey);
+  }
 }
 
 const HOST_PRIORITY: Record<string, number> = {
@@ -1248,10 +1304,15 @@ const HOST_PRIORITY: Record<string, number> = {
   vk: 88,
   dailymotion: 86,
   videa: 82,
+  mp4upload: 80,
   yonaplay: 78,
-  yourupload: 72,
-  hgcloud: 60,
-  '4shared': 50,
+  uqload: 74,
+  streamwish: 70,
+  filemoon: 68,
+  vidmoly: 64,
+  hgcloud: 58,
+  yourupload: 40,
+  '4shared': 30,
 };
 
 function qualityScore(q: string): number {
@@ -1309,8 +1370,8 @@ function normalizePlayersList(
   return list.sort((a, b) => {
     const trackA = a.version === preferredTrack ? 200 : 0;
     const trackB = b.version === preferredTrack ? 200 : 0;
-    const hostA = HOST_PRIORITY[a.label.toLowerCase()] ?? 35;
-    const hostB = HOST_PRIORITY[b.label.toLowerCase()] ?? 35;
+    const hostA = HOST_PRIORITY[canonicalMirrorKey(a.label)] ?? 35;
+    const hostB = HOST_PRIORITY[canonicalMirrorKey(b.label)] ?? 35;
     const qualA = qualityScore(a.quality);
     const qualB = qualityScore(b.quality);
     return trackB + hostB + qualB - (trackA + hostA + qualA);
@@ -1325,6 +1386,11 @@ function canonicalMirrorKey(rawLabel: string): string {
   if (lower.includes('yona')) return 'yonaplay';
   if (lower.includes('mail')) return 'mail';
   if (lower.includes('videa')) return 'videa';
+  if (lower.includes('mp4upload')) return 'mp4upload';
+  if (lower.includes('uqload')) return 'uqload';
+  if (lower.includes('streamwish') || lower.includes('wish')) return 'streamwish';
+  if (lower.includes('filemoon')) return 'filemoon';
+  if (lower.includes('vidmoly')) return 'vidmoly';
   if (lower.includes('hgcloud') || lower.includes('hg')) return 'hgcloud';
   if (lower.includes('dailymotion')) return 'dailymotion';
   if (lower.includes('yourupload')) return 'yourupload';
@@ -1342,12 +1408,41 @@ function formatMirrorLabel(rawLabel: string): string {
   if (key === 'hgcloud') return 'HGCloud';
   if (key === 'videa') return 'Videa';
   if (key === 'mail') return 'Mail.ru';
+  if (key === 'mp4upload') return 'Mp4upload';
+  if (key === 'uqload') return 'Uqload';
+  if (key === 'streamwish') return 'StreamWish';
+  if (key === 'filemoon') return 'Filemoon';
+  if (key === 'vidmoly') return 'Vidmoly';
   if (key === 'yourupload') return 'YourUpload';
   if (key === 'dailymotion') return 'Dailymotion';
   if (key === 'ok') return 'OK.ru';
   if (key === 'vk') return 'VK';
   if (key === '4shared') return '4shared';
   return rawLabel || 'WitAnime';
+}
+
+export function buildWitAnimeMirrorPlan(
+  rawPlayers: unknown,
+  preferredTrack: 'sub' | 'dub' = 'sub'
+): Array<RawWitPlayerItem & { id: string; hostKey: string }> {
+  const ordered = normalizePlayersList(rawPlayers, preferredTrack);
+  const out: Array<RawWitPlayerItem & { id: string; hostKey: string }> = [];
+  const seenHostQuality = new Set<string>();
+  const seenBaseHosts = new Set<string>();
+
+  for (const p of ordered) {
+    const hostKey = canonicalMirrorKey(p.label);
+    if (hostKey === '4shared') continue;
+    const qualKey = String(p.quality || 'HD').toLowerCase().replace(/[^a-z0-9]/g, '') || 'hd';
+    const hqKey = `${hostKey}::${qualKey}`;
+    if (seenHostQuality.has(hqKey)) continue;
+    seenHostQuality.add(hqKey);
+
+    const id = seenBaseHosts.has(hostKey) ? `${hostKey}_${qualKey}` : hostKey;
+    seenBaseHosts.add(hostKey);
+    out.push({ ...p, id, hostKey });
+  }
+  return out;
 }
 
 export async function resolveWitAnimeSources(opts: {
@@ -1419,41 +1514,39 @@ export async function resolveWitAnimeSources(opts: {
     return existingFlight;
   }
 
-  const runResolve = (async (): Promise<WitAnimeStreamResult> => {
-    const watchPath = `/watch/${encodeURIComponent(slug)}/${episode}`;
-    const watchUrl = `${WITANIME_BASE_URL}${watchPath}`;
-    const manifestKey = `${slug}::${episode}`;
-    const cachedManifest = episodeManifestCache.get(manifestKey);
-    const hasValidManifest = Boolean(cachedManifest && cachedManifest.expiresAt > Date.now());
-    const session = await createWitAnimeSession(hasValidManifest ? cachedManifest!.cookies : undefined);
+  const getOrFetchEpisodeManifest = async (
+    manifestKey: string,
+    watchPath: string,
+    watchUrl: string
+  ): Promise<ManifestFetchOutcome> => {
+    const existingCached = episodeManifestCache.get(manifestKey);
+    if (existingCached && existingCached.expiresAt > Date.now()) {
+      return { manifest: existingCached };
+    }
+    const existingFlight = inFlightManifests.get(manifestKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
 
-    try {
-      let csrfToken = hasValidManifest ? cachedManifest!.csrfToken : '';
-      let rawPlayers: unknown = hasValidManifest ? cachedManifest!.players : undefined;
-      let subtitleTracks: WitAnimeResolvedSubtitle[] = hasValidManifest
-        ? cachedManifest!.subtitleTracks
-        : [];
-      let activeWatchUrl = hasValidManifest ? cachedManifest!.watchUrl : watchUrl;
-
-      if (!hasValidManifest) {
-        let watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
-        if (watchRes.status === 429) {
-          await sleep(1100);
-          watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
-        }
+    const fetchPromise = (async (): Promise<ManifestFetchOutcome> => {
+      if (watchCooldownUntil > Date.now()) {
+        return {
+          rateLimited: true,
+          statusCode: 429,
+          reason: 'WitAnime server is temporarily busy. Please try again in a moment.',
+        };
+      }
+      const session = await createWitAnimeSession();
+      try {
+        const watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
         if (watchRes.status < 200 || watchRes.status >= 300) {
+          if (watchRes.status === 429) {
+            watchCooldownUntil = Date.now() + 8000;
+          }
           const blocked =
             watchRes.status === 403 || watchRes.status === 419 || watchRes.status === 429;
           return {
-            available: false,
-            slug,
-            episode,
-            watchUrl: activeWatchUrl,
-            sources: [],
-            mirrors: [],
-            downloads: [],
-            subtitleTracks: [],
-            blockedByAntiBot: blocked,
+            rateLimited: blocked,
             statusCode: watchRes.status,
             reason:
               watchRes.status === 404
@@ -1466,7 +1559,7 @@ export async function resolveWitAnimeSources(opts: {
 
         const html = watchRes.body;
         const csrfMatch = html.match(/<meta[^>]+name="csrf-token"[^>]+content="([^"]+)"/i);
-        csrfToken = csrfMatch?.[1] || '';
+        const csrfToken = csrfMatch?.[1] || '';
 
         const sourcesPathMatch = html.match(/sourcesUrl:\s*['"]([^'"]+)['"]/i);
         const rawSourcesPath = sourcesPathMatch?.[1] ? sourcesPathMatch[1].replace(/\\\//g, '/') : '';
@@ -1476,7 +1569,7 @@ export async function resolveWitAnimeSources(opts: {
           ...COMMON_SEC_HEADERS,
           Accept: 'application/json',
           Origin: WITANIME_BASE_URL,
-          Referer: activeWatchUrl,
+          Referer: watchUrl,
           'Sec-Fetch-Dest': 'empty',
           'Sec-Fetch-Mode': 'cors',
           'Sec-Fetch-Site': 'same-origin',
@@ -1485,54 +1578,30 @@ export async function resolveWitAnimeSources(opts: {
 
         let sourcesRes = await session.request('POST', sourcesPath, manifestApiHeaders, 7000);
         if (sourcesRes.status === 429) {
-          await sleep(1100);
+          await sleep(1400);
           sourcesRes = await session.request('POST', sourcesPath, manifestApiHeaders, 7000);
         }
         if (sourcesRes.status < 200 || sourcesRes.status >= 300) {
           const blocked =
             sourcesRes.status === 403 || sourcesRes.status === 419 || sourcesRes.status === 429;
-          const failResult: WitAnimeStreamResult = {
-            available: false,
-            slug,
-            episode,
-            watchUrl: activeWatchUrl,
-            sources: [],
-            mirrors: [],
-            downloads: [],
-            subtitleTracks: [],
-            blockedByAntiBot: blocked,
+          return {
+            rateLimited: blocked,
             statusCode: sourcesRes.status,
             reason:
               sourcesRes.status === 429
                 ? 'WitAnime server is temporarily busy. Please try again in a moment.'
                 : `WitAnime sources endpoint returned HTTP ${sourcesRes.status}.`,
           };
-          // Never negatively cache 429/403 rate limits so user retries take effect immediately
-          if (!blocked) {
-            sourcesCache.set(cacheKey, { expiresAt: Date.now() + 8 * 1000, result: failResult });
-            pruneCache(sourcesCache, 160);
-          }
-          return failResult;
         }
 
         let data: { players?: unknown; downloads?: unknown; subtitles?: any[] } = {};
         try {
           data = JSON.parse(sourcesRes.body);
         } catch {
-          return {
-            available: false,
-            slug,
-            episode,
-            watchUrl: activeWatchUrl,
-            sources: [],
-            mirrors: [],
-            downloads: [],
-            subtitleTracks: [],
-            reason: 'WitAnime returned an unreadable source manifest.',
-          };
+          return { reason: 'WitAnime returned an unreadable source manifest.' };
         }
 
-        subtitleTracks = [];
+        const subtitleTracks: WitAnimeResolvedSubtitle[] = [];
         if (Array.isArray(data?.subtitles)) {
           for (const sub of data.subtitles) {
             const subUrl = String(sub?.url || sub?.src || '').trim();
@@ -1544,18 +1613,71 @@ export async function resolveWitAnimeSources(opts: {
             });
           }
         }
-        rawPlayers = data?.players;
 
-        episodeManifestCache.set(manifestKey, {
+        const manifest: CachedEpisodeManifest = {
           expiresAt: Date.now() + 10 * 60 * 1000,
-          watchUrl: activeWatchUrl,
+          watchUrl,
           csrfToken,
           cookies: session.getCookies(),
-          players: rawPlayers,
+          players: data?.players,
           subtitleTracks,
-        });
+        };
+        episodeManifestCache.set(manifestKey, manifest);
         pruneCache(episodeManifestCache, 140);
+        return { manifest };
+      } catch (err: any) {
+        return {
+          rateLimited: true,
+          reason: err?.message || 'Failed to reach WitAnime.',
+        };
+      } finally {
+        session.close();
       }
+    })();
+
+    inFlightManifests.set(manifestKey, fetchPromise);
+    try {
+      return await fetchPromise;
+    } finally {
+      inFlightManifests.delete(manifestKey);
+    }
+  };
+
+  const runResolve = (async (): Promise<WitAnimeStreamResult> => {
+    const watchPath = `/watch/${encodeURIComponent(slug)}/${episode}`;
+    const watchUrl = `${WITANIME_BASE_URL}${watchPath}`;
+    const manifestKey = `${slug}::${episode}`;
+    const cachedBefore = episodeManifestCache.get(manifestKey);
+    const hasValidManifest = Boolean(cachedBefore && cachedBefore.expiresAt > Date.now());
+    const outcome = await getOrFetchEpisodeManifest(manifestKey, watchPath, watchUrl);
+    if (!outcome.manifest) {
+      const failResult: WitAnimeStreamResult = {
+        available: false,
+        slug,
+        episode,
+        watchUrl,
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        blockedByAntiBot: outcome.rateLimited,
+        statusCode: outcome.statusCode,
+        reason: outcome.reason || 'WitAnime sources unavailable.',
+      };
+      if (!outcome.rateLimited && outcome.statusCode === 404) {
+        sourcesCache.set(cacheKey, { expiresAt: Date.now() + 8 * 1000, result: failResult });
+        pruneCache(sourcesCache, 160);
+      }
+      return failResult;
+    }
+
+    const activeManifest = outcome.manifest;
+    const session = await createWitAnimeSession(activeManifest.cookies);
+    try {
+      const csrfToken = activeManifest.csrfToken;
+      const rawPlayers = activeManifest.players;
+      const subtitleTracks = activeManifest.subtitleTracks;
+      const activeWatchUrl = activeManifest.watchUrl;
 
       if (opts.subtitlesOnly) {
         const subResult: WitAnimeStreamResult = {
@@ -1584,17 +1706,7 @@ export async function resolveWitAnimeSources(opts: {
       };
       if (csrfToken) apiHeaders['X-CSRF-TOKEN'] = csrfToken;
 
-      const orderedPlayers = normalizePlayersList(rawPlayers, preferredTrack);
-      // Keep one clean highest-priority entry per embeddable server host (exclude download-only 4shared)
-      const uniquePlayers: Array<RawWitPlayerItem & { id: string }> = [];
-      const seenHostKeys = new Set<string>();
-      for (const p of orderedPlayers) {
-        const hostKey = canonicalMirrorKey(p.label);
-        if (hostKey === '4shared') continue;
-        if (seenHostKeys.has(hostKey)) continue;
-        seenHostKeys.add(hostKey);
-        uniquePlayers.push({ ...p, id: hostKey });
-      }
+      const uniquePlayers = buildWitAnimeMirrorPlan(rawPlayers, preferredTrack);
 
       const epMirrorCacheKey = `${slug}::${episode}::${preferredTrack}`;
       let epMirrorEntry = resolvedMirrorsByEpisode.get(epMirrorCacheKey);
@@ -1605,15 +1717,14 @@ export async function resolveWitAnimeSources(opts: {
       }
 
       // Prioritize specifically requested mirror if caller picked one
-      const preferHostKey = preferServer ? canonicalMirrorKey(preferServer) : '';
-      const candidates = [...uniquePlayers];
-      if (preferHostKey) {
-        candidates.sort((a, b) => {
-          const aMatch = a.id === preferHostKey ? 1 : 0;
-          const bMatch = b.id === preferHostKey ? 1 : 0;
-          return bMatch - aMatch;
-        });
-      }
+      const preferHostKey = preferServer ? canonicalMirrorKey(preferServer.split('_')[0] || preferServer) : '';
+      const exactPreferred = preferServer
+        ? uniquePlayers.find((p) => p.id === preferServer) ||
+          uniquePlayers.find((p) => p.hostKey === preferHostKey)
+        : undefined;
+      const candidates = exactPreferred
+        ? [exactPreferred]
+        : [...uniquePlayers];
 
       const sources: WitAnimeResolvedSource[] = [];
       // Resolve the top 1 working mirror immediately (minimizes upstream requests & avoids 429);
@@ -1640,7 +1751,7 @@ export async function resolveWitAnimeSources(opts: {
           5500
         );
         if (streamMetaRes.status === 429) {
-          await sleep(1000);
+          await sleep(1400);
           streamMetaRes = await session.request(
             'POST',
             `/watch/stream-source/${encodeURIComponent(candidate.token)}`,
@@ -1653,8 +1764,9 @@ export async function resolveWitAnimeSources(opts: {
           break;
         }
         if (streamMetaRes.status === 419 && hasValidManifest) {
-          // Stale cached CSRF/session; drop manifest so next call refreshes cleanly
+          // Stale cached CSRF/session; drop manifest so retry refreshes cleanly
           episodeManifestCache.delete(manifestKey);
+          hitRateLimit = true;
           break;
         }
         if (streamMetaRes.status < 200 || streamMetaRes.status >= 300) continue;
@@ -1685,7 +1797,7 @@ export async function resolveWitAnimeSources(opts: {
           6000
         );
         if (gateRes.status === 429) {
-          await sleep(1000);
+          await sleep(1400);
           gateRes = await session.request(
             'GET',
             `/watch/stream-gate/${encodeURIComponent(candidate.token)}`,
@@ -1694,6 +1806,11 @@ export async function resolveWitAnimeSources(opts: {
           );
         }
         if (gateRes.status === 429) {
+          hitRateLimit = true;
+          break;
+        }
+        if (gateRes.status === 419 && hasValidManifest) {
+          episodeManifestCache.delete(manifestKey);
           hitRateLimit = true;
           break;
         }
@@ -1721,7 +1838,11 @@ export async function resolveWitAnimeSources(opts: {
         if (isYonaPlayHost(parsedTarget.hostname)) {
           const yonaResolved = await unwrapYonaPlayEmbed(targetUrl).catch(() => []);
           if (yonaResolved.length > 0) {
-            const item = { ...yonaResolved[0], id: candidate.id };
+            const item: WitAnimeResolvedSource = {
+              ...yonaResolved[0],
+              id: candidate.id,
+              quality: yonaResolved[0].quality || candidate.quality,
+            };
             epMirrorEntry.mirrors.set(candidate.id, item);
             sources.push(item);
             resolvedCount++;
@@ -1786,7 +1907,9 @@ export async function resolveWitAnimeSources(opts: {
             ? undefined
             : hitRateLimit
               ? 'WitAnime server is temporarily busy. Please try again in a moment.'
-              : 'WitAnime did not return a playable embed stream for this episode.',
+              : exactPreferred
+                ? `${formatMirrorLabel(exactPreferred.label)} (${exactPreferred.quality}) is unavailable for this episode.`
+                : 'WitAnime did not return a playable embed stream for this episode.',
       };
       if (sources.length > 0) {
         sourcesCache.set(cacheKey, { expiresAt: Date.now() + 15 * 60 * 1000, result });
