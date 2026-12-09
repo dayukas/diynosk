@@ -38,6 +38,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
   const [backdropError, setBackdropError] = useState(false);
   const [narrowBackdrop, setNarrowBackdrop] = useState(false);
   const [resolvedAnimeBackdrops, setResolvedAnimeBackdrops] = useState<Record<string, string>>({});
+  const resolvedAnimeBackdropsRef = useRef<Record<string, string>>({});
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const safeIndex = items.length ? index % items.length : 0;
@@ -45,7 +46,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
   const nextItem = items.length > 1 ? items[(safeIndex + 1) % items.length] : null;
 
   useEffect(() => {
-    setIndex(0);
+    if (items.length === 0) setIndex(0);
   }, [items.length]);
 
   useEffect(() => {
@@ -80,14 +81,18 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
       const key = String(animeItem.anilistId || animeItem.id || animeItem.title);
       const cached = getCachedAnimeWidescreenBackdrop(animeItem);
       if (cached) {
-        setResolvedAnimeBackdrops((prev) => (prev[key] === cached ? prev : { ...prev, [key]: cached }));
+        if (resolvedAnimeBackdropsRef.current[key] !== cached) {
+          resolvedAnimeBackdropsRef.current[key] = cached;
+          setResolvedAnimeBackdrops((prev) => ({ ...prev, [key]: cached }));
+        }
         const img = new Image();
         img.src = cached;
         continue;
       }
-      if (resolvedAnimeBackdrops[key] !== undefined) continue;
+      if (resolvedAnimeBackdropsRef.current[key] !== undefined) continue;
       void resolveAnimeWidescreenBackdrop(animeItem, controller.signal).then((url) => {
         if (cancelled) return;
+        resolvedAnimeBackdropsRef.current[key] = url;
         setResolvedAnimeBackdrops((prev) => ({ ...prev, [key]: url }));
         if (url) {
           const img = new Image();

@@ -49,6 +49,10 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
   const showImage = Boolean(posterUrl) && !imgFailed;
 
   useEffect(() => {
+    setImgFailed(false);
+  }, [posterUrl]);
+
+  useEffect(() => {
     return () => {
       if (hoverTimerRef.current) {
         window.clearTimeout(hoverTimerRef.current);
@@ -458,6 +462,10 @@ export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
   const [imgFailed, setImgFailed] = useState(false);
   const artwork = trustedArtworkUrl(entry.backdrop) || trustedArtworkUrl(entry.poster);
   const showImage = Boolean(artwork) && !imgFailed;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [artwork]);
 
   const watched = Math.max(0, Number(entry.watchedSeconds) || 0);
   const duration = Math.max(0, Number(entry.durationSeconds) || 0);

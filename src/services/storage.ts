@@ -216,26 +216,75 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
     const listsObj = parsed.lists && typeof parsed.lists === 'object' ? parsed.lists : {};
-    const sanitizeList = (arr: unknown): string[] =>
-      Array.isArray(arr)
-        ? arr
-            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0 && !DEMO_TITLES.has(x))
-        : [];
+    const sanitizeList = (arr: unknown): string[] => {
+      if (!Array.isArray(arr)) return [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const rawItem of arr) {
+        if (typeof rawItem !== 'string') continue;
+        const clean = rawItem.trim().slice(0, 300);
+        if (!clean || DEMO_TITLES.has(clean) || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+        if (out.length >= 500) break;
+      }
+      return out;
+    };
 
     const continueProgress: Record<string, ContinueProgressEntry> = {};
     if (parsed.continueProgress && typeof parsed.continueProgress === 'object' && !Array.isArray(parsed.continueProgress)) {
-      for (const [k, v] of Object.entries(parsed.continueProgress)) {
-        if (k && v && typeof v === 'object' && !Array.isArray(v)) {
-          continueProgress[k] = v as ContinueProgressEntry;
-        }
+      const entries = Object.entries(parsed.continueProgress)
+        .filter(([k, v]) => k && !DEMO_TITLES.has(k) && v && typeof v === 'object' && !Array.isArray(v))
+        .sort((a, b) => Number((b[1] as ContinueProgressEntry)?.updatedAt || 0) - Number((a[1] as ContinueProgressEntry)?.updatedAt || 0))
+        .slice(0, 200);
+      for (const [k, v] of entries) {
+        const key = String(k).trim().slice(0, 300);
+        const rec = v as Partial<ContinueProgressEntry>;
+        const kind = rec.kind === 'Film' || rec.kind === 'Series' || rec.kind === 'Anime' ? rec.kind : 'Film';
+        if (!key) continue;
+        continueProgress[key] = {
+          title: String(rec.title || key).trim().slice(0, 300),
+          kind,
+          source: rec.source === 'TMDB' || rec.source === 'AniList' || rec.source === 'Jikan' ? rec.source : '',
+          id: String(rec.id || '').slice(0, 64),
+          apiId: String(rec.apiId || '').slice(0, 64),
+          anilistId: String(rec.anilistId || '').slice(0, 64),
+          malId: String(rec.malId || '').slice(0, 64),
+          format: String(rec.format || '').slice(0, 32),
+          year: String(rec.year || '').slice(0, 16),
+          rating: String(rec.rating || '').slice(0, 16),
+          overview: String(rec.overview || '').slice(0, 1000),
+          poster: String(rec.poster || '').slice(0, 500),
+          backdrop: rec.backdrop ? String(rec.backdrop).slice(0, 500) : undefined,
+          episodes: Math.max(0, Number(rec.episodes) || 0),
+          genres: Array.isArray(rec.genres)
+            ? rec.genres.filter((g): g is string => typeof g === 'string').slice(0, 10)
+            : [],
+          season: Math.max(1, Number(rec.season) || 1),
+          episode: Math.max(1, Number(rec.episode) || 1),
+          provider: typeof rec.provider === 'string' ? (rec.provider.slice(0, 32) as ContinueProgressEntry['provider']) : '',
+          watchedSeconds: Math.max(0, Number(rec.watchedSeconds) || 0),
+          durationSeconds: Math.max(0, Number(rec.durationSeconds) || 0),
+          updatedAt: Number(rec.updatedAt) || Date.now(),
+        };
       }
     }
 
     const watchedEpisodes: EpisodeWatchMap = {};
     if (parsed.watchedEpisodes && typeof parsed.watchedEpisodes === 'object' && !Array.isArray(parsed.watchedEpisodes)) {
       for (const [k, v] of Object.entries(parsed.watchedEpisodes)) {
-        if (k && v && typeof v === 'object' && !Array.isArray(v)) {
-          watchedEpisodes[k] = v as Record<string, number>;
+        const key = String(k || '').trim().slice(0, 180);
+        if (!key || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+        const cleanMap: Record<string, number> = {};
+        for (const [epKey, ts] of Object.entries(v)) {
+          if (/^\d+:\d+$/.test(epKey) && Number.isFinite(Number(ts))) {
+            cleanMap[epKey] = Number(ts);
+          }
+          if (Object.keys(cleanMap).length >= 2500) break;
+        }
+        if (Object.keys(cleanMap).length > 0) {
+          watchedEpisodes[key] = cleanMap;
+          if (Object.keys(watchedEpisodes).length >= 300) break;
         }
       }
     }
@@ -243,9 +292,12 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
     const titleCache: Record<string, MediaItem> = {};
     if (parsed.titleCache && typeof parsed.titleCache === 'object' && !Array.isArray(parsed.titleCache)) {
       for (const [k, v] of Object.entries(parsed.titleCache)) {
-        if (k && v && typeof v === 'object' && !Array.isArray(v) && typeof (v as MediaItem).title === 'string') {
-          titleCache[k] = v as MediaItem;
-        }
+        const key = String(k || '').trim().slice(0, 300);
+        if (!key || DEMO_TITLES.has(key) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+        const rec = v as Partial<MediaItem>;
+        if (typeof rec.title !== 'string' || !rec.title.trim()) continue;
+        titleCache[key] = rec as MediaItem;
+        if (Object.keys(titleCache).length >= 500) break;
       }
     }
 

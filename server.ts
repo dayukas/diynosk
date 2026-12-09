@@ -4,11 +4,6 @@ import http from 'http';
 import path from 'path';
 import dotenv from 'dotenv';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
-import {
-  handleWitAnimeAnimeRequest,
-  handleWitAnimeCatalogRequest,
-  handleWitAnimeSourcesRequest,
-} from './server/witanimeProxy.ts';
 
 dotenv.config();
 
@@ -25,9 +20,32 @@ async function sendWebResponse(res: express.Response, webRes: Response) {
   res.send(buf);
 }
 
-app.get('/api/subtitles', async (req, res) => {
+function parseLocalRequestUrl(req: express.Request): URL | null {
+  const raw = req.originalUrl || req.url || '/';
+  if (!raw.startsWith('/') || raw.startsWith('//')) return null;
   try {
-    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
+    return new URL(raw, `http://127.0.0.1:${PORT}`);
+  } catch {
+    return null;
+  }
+}
+
+app.use((req, res, next) => {
+  const raw = req.originalUrl || req.url || '/';
+  if (raw.startsWith('//api/') || raw === '//api') {
+    res.status(400).json({ error: 'Malformed API request URL.' });
+    return;
+  }
+  next();
+});
+
+app.get('/api/subtitles', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
     const webRes = await handleSubtitleSearchRequest(url, {
       SUBDL_API_KEY: process.env.SUBDL_API_KEY,
       WYZIE_API_KEY: process.env.WYZIE_API_KEY,
@@ -38,15 +56,13 @@ app.get('/api/subtitles', async (req, res) => {
   }
 });
 
-app.options('/api/subtitles/file', (_req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.status(204).end();
-});
-
 app.get('/api/subtitles/file', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
   try {
-    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
     const webRes = await handleSubtitleFileRequest(url, {
       SUBDL_API_KEY: process.env.SUBDL_API_KEY,
       WYZIE_API_KEY: process.env.WYZIE_API_KEY,
@@ -57,34 +73,8 @@ app.get('/api/subtitles/file', async (req, res) => {
   }
 });
 
-app.get('/api/witanime/catalog', async (req, res) => {
-  try {
-    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
-    const webRes = await handleWitAnimeCatalogRequest(url);
-    await sendWebResponse(res, webRes);
-  } catch {
-    res.status(500).json({ error: 'Failed to fetch WitAnime catalog.' });
-  }
-});
-
-app.get('/api/witanime/anime', async (req, res) => {
-  try {
-    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
-    const webRes = await handleWitAnimeAnimeRequest(url);
-    await sendWebResponse(res, webRes);
-  } catch {
-    res.status(500).json({ error: 'Failed to fetch WitAnime anime details.' });
-  }
-});
-
-app.get('/api/witanime/sources', async (req, res) => {
-  try {
-    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
-    const webRes = await handleWitAnimeSourcesRequest(url);
-    await sendWebResponse(res, webRes);
-  } catch {
-    res.status(500).json({ error: 'Failed to resolve WitAnime sources.' });
-  }
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 async function startServer() {
