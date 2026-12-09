@@ -715,8 +715,20 @@ export async function fetchArabicSubtitleBundle(
     }
 
     const results = await Promise.allSettled(
-      queries.map((q) =>
-        queryProxyArabicTracks(false, target.imdbId, q.s, q.e, signal, primaryOpts)
+      queries.map((q, idx) =>
+        queryProxyArabicTracks(
+          false,
+          target.imdbId,
+          q.s,
+          q.e,
+          signal,
+          idx === 0
+            ? primaryOpts
+            : {
+                tmdbId: primaryOpts.tmdbId,
+                absEpisode: primaryOpts.absEpisode,
+              }
+        )
       )
     );
     const lists: ExternalSubtitleTrack[][] = [];
@@ -762,9 +774,6 @@ export async function fetchArabicSubtitleBundle(
         {
           tmdbId: tmdbAlt.tmdbId,
           absEpisode: ep,
-          title: strippedTitle || title.title,
-          witanimeSlug: title.witanimeSlug,
-          typeOverride: 'anime',
         }
       );
     }

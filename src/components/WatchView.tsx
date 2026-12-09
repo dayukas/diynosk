@@ -295,16 +295,24 @@ export const WatchView: React.FC<WatchViewProps> = ({
     resolveAniListForTitle(currentTitle.title, controller.signal)
       .then((matched) => {
         if (!cancelled && matched?.anilistId) {
-          onUpdateTitleStateRef.current((prev) =>
-            prev.anilistId
+          onUpdateTitleStateRef.current((prev) => {
+            const mergedAlts = Array.from(
+              new Set([
+                ...(prev.altTitles || []),
+                ...(matched.altTitles || []),
+                matched.title,
+              ].filter(Boolean))
+            );
+            return prev.anilistId && (prev.altTitles?.length || 0) >= mergedAlts.length
               ? prev
               : {
                   ...prev,
-                  anilistId: String(matched.anilistId),
+                  anilistId: prev.anilistId || String(matched.anilistId),
                   malId: prev.malId || String(matched.malId || ''),
                   episodes: prev.episodes || Number(matched.episodes) || 0,
-                }
-          );
+                  altTitles: mergedAlts,
+                };
+          });
         }
       })
       .catch(() => {});
@@ -384,6 +392,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       currentTitle.title,
       altTitlesKey,
       currentTitle.format,
+      currentTitle.season,
       currentTitle.episode,
       activeSource,
       audioTrack,
@@ -405,23 +414,48 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setWitanimeError('Loading WitAnime Arabic servers…');
     setWitanimeSwitchingId('');
 
-    const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
-      .map((t) => String(t || '').trim())
-      .filter(Boolean);
+    const seasonCandidate =
+      currentTitle.source === 'TMDB' &&
+      Number(currentTitle.season) >= 2 &&
+      !/\bseason\b/i.test(currentTitle.title)
+        ? `${currentTitle.title} Season ${currentTitle.season}`
+        : '';
+    const titleCandidates = Array.from(
+      new Set(
+        [seasonCandidate, currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+          .map((t) => String(t || '').trim())
+          .filter(Boolean)
+      )
+    );
 
-    fetchWitAnimeSources(
-      {
-        slug: incomingSlug,
-        title: currentTitle.title,
-        titles: titleCandidates,
-        format: currentTitle.format,
-        episode: currentTitle.episode,
-        track: audioTrack,
-      },
-      controller.signal
-    )
-      .then((res) => {
+    const requestWitSources = () =>
+      fetchWitAnimeSources(
+        {
+          slug: incomingSlug,
+          title: currentTitle.title,
+          titles: titleCandidates,
+          format: currentTitle.format,
+          episode: currentTitle.episode,
+          track: audioTrack,
+        },
+        controller.signal
+      );
+
+    requestWitSources()
+      .then(async (firstRes) => {
         if (cancelled) return;
+        let res = firstRes;
+        // Retry once automatically if WitAnime temporarily rate-limited the first request
+        if (
+          !res.available &&
+          (res.blockedByAntiBot || res.statusCode === 429 || (res.statusCode && res.statusCode >= 500))
+        ) {
+          await new Promise((ok) => setTimeout(ok, 1300));
+          if (cancelled || controller.signal.aborted) return;
+          res = await requestWitSources().catch(() => firstRes);
+          if (cancelled) return;
+        }
+
         const resolvedSlug = res.slug || incomingSlug;
         witResolvedSlugRef.current = resolvedSlug;
         if (res.available && res.sources?.length) {
@@ -455,7 +489,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
           return;
         }
 
-        // Seamless in-app fallback if WitAnime has no entry or stream
+        const isTemporaryBusy = Boolean(
+          res.blockedByAntiBot ||
+            res.statusCode === 429 ||
+            (res.statusCode && res.statusCode >= 500)
+        );
+
+        // Seamless in-app fallback if WitAnime has no entry or is temporarily rate-limited
         const lockedTitle = lockedTitleForUrlRef.current;
         const disabledSet = disabledServerSetRef.current;
         const fallbackOrder: PlayerSourceId[] = ['vidrift', 'vidsrcsu', 'vidlink', 'vidy', 'vidnest', 'vidcloud'];
@@ -470,7 +510,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
           onUpdateTitleStateRef.current((prev) =>
             prev.sourceProvider === fallbackId ? prev : { ...prev, sourceProvider: fallbackId }
           );
-          onShowToastRef.current(`Not available on WitAnime · Playing in-app via ${fallbackLabel}`);
+          onShowToastRef.current(
+            isTemporaryBusy
+              ? `WitAnime is temporarily busy · Playing via ${fallbackLabel}`
+              : `Not available on WitAnime · Playing in-app via ${fallbackLabel}`
+          );
           return;
         }
 
@@ -495,6 +539,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     currentTitle.title,
     altTitlesKey,
     currentTitle.format,
+    currentTitle.season,
     currentTitle.episode,
     activeSource,
     audioTrack,
@@ -2373,7 +2418,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </div>
 
           {/* Stream Troubleshooting & One-Tap Server Fallback Helper */}
-          {(showStallHint || streamHelpOpen || !effectiveInfo.url) && (
+          {(showStallHint ||
+            streamHelpOpen ||
+            (!effectiveInfo.url &&
+              !(effectiveSource === 'witanime' && /loading|checking/i.test(witanimeError)))) && (
             <div
               role="status"
               className="mt-3 rounded-xl border border-amber-500/30 bg-[#17130d] px-4 py-3 text-xs xl:text-sm text-amber-100 space-y-2.5"
