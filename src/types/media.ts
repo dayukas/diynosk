@@ -1,15 +1,20 @@
 export type MediaKind = 'Film' | 'Series' | 'Anime';
-export type MediaSource = 'TMDB' | 'AniList' | 'Jikan' | '';
+export type MediaSource = 'TMDB' | 'AniList' | 'Jikan' | 'WitAnime' | '';
 export type PlayerSourceId =
   | 'vidrift'
+  | 'vidlink'
+  | 'vidfast'
+  | 'vidzee'
+  | 'vidsrcsu'
   | 'vidcloud'
+  | 'animepahe'
+  | 'witanime'
   | 'animeembed'
   | 'megavid'
   | 'vidy'
   | 'vidnest'
   | 'vidprime'
   | 'vidrock'
-  | 'vidlink'
   | 'vidsrc';
 export type LibraryTab = 'watching' | 'later' | 'favorites' | 'history';
 export type SortMode = 'trending' | 'rating' | 'newest' | 'az' | 'relevance';
@@ -42,6 +47,8 @@ export interface MediaItem {
   apiId?: string;
   anilistId?: string | number;
   malId?: string | number;
+  witanimeSlug?: string;
+  witanimeUrl?: string;
   title: string;
   altTitles?: string[];
   kind: MediaKind;
@@ -79,6 +86,8 @@ export interface ContinueProgressEntry {
   apiId: string;
   anilistId: string;
   malId: string;
+  witanimeSlug?: string;
+  witanimeUrl?: string;
   format: string;
   year: string;
   rating: string;
@@ -153,6 +162,8 @@ export interface CurrentPlayerTitle {
   apiId: string;
   anilistId: string;
   malId: string;
+  witanimeSlug?: string;
+  witanimeUrl?: string;
   format: string;
   season: number;
   episode: number;

@@ -1,3 +1,5 @@
+import { queryWitAnimeSubtitleTracks } from './witanimeProxy.ts';
+
 export interface ProxySubtitleEnv {
   SUBDL_API_KEY?: string;
   WYZIE_API_KEY?: string;
@@ -9,7 +11,7 @@ export interface ProxySubtitleTrack {
   releaseName: string;
   url: string;
   lang: 'ar';
-  source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie';
+  source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie' | 'WitAnime';
   qualityScore: number;
   isAi?: boolean;
 }
@@ -29,6 +31,8 @@ const ALLOWED_SUBTITLE_HOSTS = new Set([
   'subs.wyzie.ru',
   'sub.wyzie.io',
   'subs.wyzie.io',
+  'witanime.site',
+  'cdn.witanime.site',
 ]);
 
 function isAllowedSubtitleUrl(rawUrl: string): boolean {
@@ -42,7 +46,8 @@ function isAllowedSubtitleUrl(rawUrl: string): boolean {
       host.endsWith('.opensubtitles.org') ||
       host.endsWith('.subdl.com') ||
       host.endsWith('.wyzie.ru') ||
-      host.endsWith('.wyzie.io')
+      host.endsWith('.wyzie.io') ||
+      host.endsWith('.witanime.site')
     ) {
       return true;
     }
@@ -210,36 +215,62 @@ async function queryStremioOpenSubtitles(
   episode: number,
   absEpisode: number
 ): Promise<InternalSubtitleTrack[]> {
-  const path = isMovie
-    ? `movie/${encodeURIComponent(imdbId)}`
-    : `series/${encodeURIComponent(imdbId)}:${season}:${episode}`;
-  const res = await fetchWithTimeout(`https://opensubtitles-v3.strem.io/subtitles/${path}.json`);
-  if (!res.ok) return [];
-  const data = (await res.json()) as { subtitles?: any[] };
-  const rows = Array.isArray(data?.subtitles) ? data.subtitles : [];
+  const paths = isMovie
+    ? [`movie/${encodeURIComponent(imdbId)}`]
+    : Array.from(
+        new Set([
+          `series/${encodeURIComponent(imdbId)}:${season}:${episode}`,
+          ...(absEpisode > 0 && absEpisode !== episode
+            ? [`series/${encodeURIComponent(imdbId)}:1:${absEpisode}`]
+            : []),
+        ])
+      );
 
   const out: InternalSubtitleTrack[] = [];
-  for (const item of rows) {
-    const lang = String(item?.lang || '').toLowerCase();
-    const rawUrl = String(item?.url || '');
-    if ((lang !== 'ara' && lang !== 'ar') || !isAllowedSubtitleUrl(rawUrl)) continue;
-    const cleanUrl = scrubUrlSecrets(rawUrl);
-    const release = String(item?.movieReleaseName || item?.subtitleFileName || 'Arabic Subtitle').trim();
-    const tag = [item?.releaseFormat, item?.releaseGroup].filter(Boolean).join(' · ');
-    const score = scoreRelease(release, String(item?.releaseFormat || ''), String(item?.SubEncoding || '')) + 16;
-    out.push({
-      id: `osv3:${String(item?.id || cleanUrl)}`,
-      label: tag ? `OpenSub · ${tag}` : 'OpenSubtitles',
-      releaseName: shortReleaseLabel(release),
-      url: wrapProxyFileUrl(cleanUrl, season, episode, absEpisode),
-      rawUrl: cleanUrl,
-      lang: 'ar',
-      source: 'OpenSubtitles',
-      qualityScore: score,
-      isAi: false,
-    });
+  for (const path of paths) {
+    try {
+      const res = await fetchWithTimeout(`https://opensubtitles-v3.strem.io/subtitles/${path}.json`, {}, 5500);
+      if (!res.ok) continue;
+      const data = (await res.json()) as { subtitles?: any[] };
+      const rows = Array.isArray(data?.subtitles) ? data.subtitles : [];
+
+      for (const item of rows) {
+        const lang = String(item?.lang || '').toLowerCase();
+        const rawUrl = String(item?.url || '');
+        if ((lang !== 'ara' && lang !== 'ar') || !isAllowedSubtitleUrl(rawUrl)) continue;
+        const cleanUrl = scrubUrlSecrets(rawUrl);
+        const release = String(item?.movieReleaseName || item?.subtitleFileName || 'Arabic Subtitle').trim();
+        const tag = [item?.releaseFormat, item?.releaseGroup].filter(Boolean).join(' · ');
+        const score = scoreRelease(release, String(item?.releaseFormat || ''), String(item?.SubEncoding || '')) + 16;
+        out.push({
+          id: `osv3:${String(item?.id || cleanUrl)}`,
+          label: tag ? `OpenSub · ${tag}` : 'OpenSubtitles',
+          releaseName: shortReleaseLabel(release),
+          url: wrapProxyFileUrl(cleanUrl, season, episode, absEpisode),
+          rawUrl: cleanUrl,
+          lang: 'ar',
+          source: 'OpenSubtitles',
+          qualityScore: score,
+          isAi: false,
+        });
+      }
+    } catch {
+      // ignore individual path failure
+    }
   }
   return out;
+}
+
+function titleWordsMatch(releaseText: string, titleQuery: string): boolean {
+  const words = titleQuery
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'season', 'part', 'movie'].includes(w));
+  if (words.length === 0) return true;
+  const lower = releaseText.toLowerCase();
+  const hits = words.filter((w) => lower.includes(w));
+  return hits.length >= Math.min(2, words.length);
 }
 
 async function queryOpenSubtitlesRest(
@@ -247,34 +278,115 @@ async function queryOpenSubtitlesRest(
   imdbId: string,
   season: number,
   episode: number,
-  absEpisode: number
+  absEpisode: number,
+  titleQuery = ''
 ): Promise<InternalSubtitleTrack[]> {
   const numericImdb = imdbId.replace(/^tt/i, '').replace(/^0+/, '') || imdbId.replace(/^tt/i, '');
   if (!/^\d+$/.test(numericImdb)) return [];
 
-  const endpoint = isMovie
-    ? `https://rest.opensubtitles.org/search/imdbid-${encodeURIComponent(numericImdb)}/sublanguageid-ara`
-    : `https://rest.opensubtitles.org/search/episode-${episode}/imdbid-${encodeURIComponent(numericImdb)}/season-${season}/sublanguageid-ara`;
+  const endpoints: Array<{ url: string; fulltext: boolean }> = isMovie
+    ? [
+        {
+          url: `https://rest.opensubtitles.org/search/imdbid-${encodeURIComponent(numericImdb)}/sublanguageid-ara`,
+          fulltext: false,
+        },
+      ]
+    : [
+        {
+          url: `https://rest.opensubtitles.org/search/episode-${episode}/imdbid-${encodeURIComponent(numericImdb)}/season-${season}/sublanguageid-ara`,
+          fulltext: false,
+        },
+        ...(absEpisode > 0
+          ? [
+              {
+                url: `https://rest.opensubtitles.org/search/episode-${absEpisode}/imdbid-${encodeURIComponent(numericImdb)}/sublanguageid-ara`,
+                fulltext: false,
+              },
+            ]
+          : []),
+      ];
 
-  const res = await fetchWithTimeout(endpoint, {
-    headers: {
-      'User-Agent': 'TemporaryUserAgent',
-      'X-User-Agent': 'TemporaryUserAgent',
-    },
+  const fetchEndpoint = async (endpoint: string): Promise<any[]> => {
+    try {
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          headers: {
+            'User-Agent': 'TemporaryUserAgent',
+            'X-User-Agent': 'TemporaryUserAgent',
+          },
+        },
+        5500
+      );
+      if (!res.ok) return [];
+      const rows = (await res.json()) as any[];
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  };
+
+  let allRows: Array<{ item: any; fulltext: boolean }> = [];
+  const primaryResults = await Promise.all(endpoints.map((ep) => fetchEndpoint(ep.url)));
+  primaryResults.forEach((rows, idx) => {
+    for (const item of rows) allRows.push({ item, fulltext: endpoints[idx].fulltext });
   });
-  if (!res.ok) return [];
-  const rows = (await res.json()) as any[];
-  if (!Array.isArray(rows)) return [];
+
+  // Fallback for anime/series indexed without season tags or by absolute episode text
+  if (!isMovie && allRows.length === 0) {
+    const cleanTitle = titleQuery
+      .replace(/[:\-–]\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|final\s+season)$/i, '')
+      .trim();
+    const targetEp = absEpisode > 0 ? absEpisode : episode;
+    const fallbacks: Array<{ url: string; fulltext: boolean }> = [
+      {
+        url: `https://rest.opensubtitles.org/search/imdbid-${encodeURIComponent(numericImdb)}/sublanguageid-ara`,
+        fulltext: false,
+      },
+    ];
+    if (cleanTitle && targetEp > 0) {
+      fallbacks.push({
+        url: `https://rest.opensubtitles.org/search/query-${encodeURIComponent(`${cleanTitle} ${targetEp}`)}/sublanguageid-ara`,
+        fulltext: true,
+      });
+    }
+    const fallbackResults = await Promise.all(fallbacks.map((ep) => fetchEndpoint(ep.url)));
+    fallbackResults.forEach((rows, idx) => {
+      for (const item of rows) allRows.push({ item, fulltext: fallbacks[idx].fulltext });
+    });
+  }
 
   const out: InternalSubtitleTrack[] = [];
-  for (const item of rows) {
+  for (const { item, fulltext } of allRows) {
     const rawUrl = String(item?.SubDownloadLink || '');
     const fmt = String(item?.SubFormat || '').toLowerCase();
     if (!rawUrl || !isAllowedSubtitleUrl(rawUrl)) continue;
     if (fmt && !['srt', 'vtt', 'ass', 'ssa', 'sub'].includes(fmt)) continue;
     const cleanUrl = scrubUrlSecrets(rawUrl);
     const release = String(item?.MovieReleaseName || item?.SubFileName || 'Arabic Subtitle').trim();
-    const score = scoreRelease(release, fmt, String(item?.SubEncoding || '')) + 16;
+    const combinedMeta = `${release} ${item?.SubFileName || ''}`;
+
+    let epBoost = 0;
+    if (!isMovie) {
+      if (fulltext && titleQuery && !titleWordsMatch(`${combinedMeta} ${item?.MovieName || ''}`, titleQuery)) {
+        continue;
+      }
+      const check = matchesRequestedEpisode(
+        combinedMeta,
+        Number(item?.SeriesSeason) || 0,
+        Number(item?.SeriesEpisode) || 0,
+        0,
+        0,
+        false,
+        season,
+        episode,
+        absEpisode
+      );
+      if (!check.match) continue;
+      epBoost = check.boost;
+    }
+
+    const score = scoreRelease(release, fmt, String(item?.SubEncoding || '')) + 16 + epBoost;
     const fmtTag = fmt ? fmt.toUpperCase() : 'SRT';
     out.push({
       id: `osrest:${String(item?.IDSubtitleFile || cleanUrl)}`,
@@ -288,7 +400,7 @@ async function queryOpenSubtitlesRest(
       isAi: false,
     });
   }
-  return out.slice(0, 12);
+  return out.slice(0, 14);
 }
 
 async function querySubDL(
@@ -605,17 +717,22 @@ async function extractMatchingSubtitleFromZip(
 export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEnv): Promise<Response> {
   const imdbId = String(url.searchParams.get('imdbId') || '').trim();
   const tmdbId = String(url.searchParams.get('tmdbId') || '').trim();
+  const titleQuery = String(url.searchParams.get('title') || '').trim();
+  const witanimeSlug = String(url.searchParams.get('witanimeSlug') || '').trim();
   const typeParam = String(url.searchParams.get('type') || 'movie').toLowerCase();
   const isMovie = typeParam === 'movie';
+  const isAnime = typeParam === 'anime' || Boolean(witanimeSlug);
   const season = Math.max(1, Number(url.searchParams.get('season')) || 1);
   const episode = Math.max(1, Number(url.searchParams.get('episode')) || 1);
   const absEpisode = Math.max(0, Number(url.searchParams.get('absEpisode')) || 0);
+  const hasValidImdb = /^tt\d+$/.test(imdbId);
+  const shouldQueryWitAnime = Boolean(witanimeSlug || (isAnime && titleQuery));
 
-  if (!/^tt\d+$/.test(imdbId)) {
-    return Response.json({ error: 'Valid imdbId (e.g. tt0816692) is required.' }, { status: 400 });
+  if (!hasValidImdb && !shouldQueryWitAnime) {
+    return Response.json({ error: 'Valid imdbId (e.g. tt0816692) or anime title/slug is required.' }, { status: 400 });
   }
 
-  const cacheKey = `${isMovie ? 'm' : 's'}:${imdbId}:${tmdbId}:${season}:${episode}:${absEpisode}:${Boolean(env.SUBDL_API_KEY)}:${Boolean(env.WYZIE_API_KEY)}`;
+  const cacheKey = `${typeParam}:${imdbId}:${tmdbId}:${witanimeSlug}:${season}:${episode}:${absEpisode}:${titleQuery.toLowerCase()}:${Boolean(env.SUBDL_API_KEY)}:${Boolean(env.WYZIE_API_KEY)}`;
   const cached = searchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return Response.json(cached.payload, {
@@ -623,16 +740,43 @@ export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEn
     });
   }
 
-  const sourcesQueried = ['OpenSubtitles', 'OpenSubtitles REST'];
-  if (env.SUBDL_API_KEY) sourcesQueried.push('SubDL');
-  if (env.WYZIE_API_KEY) sourcesQueried.push('Wyzie');
+  const sourcesQueried: string[] = [];
+  if (hasValidImdb) {
+    sourcesQueried.push('OpenSubtitles', 'OpenSubtitles REST');
+    if (env.SUBDL_API_KEY) sourcesQueried.push('SubDL');
+    if (env.WYZIE_API_KEY) sourcesQueried.push('Wyzie');
+  }
+  if (shouldQueryWitAnime) {
+    sourcesQueried.push('WitAnime');
+  }
 
-  const settled = await Promise.allSettled([
-    queryStremioOpenSubtitles(isMovie, imdbId, season, episode, absEpisode),
-    queryOpenSubtitlesRest(isMovie, imdbId, season, episode, absEpisode),
-    querySubDL(env.SUBDL_API_KEY, isMovie, imdbId, tmdbId, season, episode, absEpisode),
-    queryWyzie(env.WYZIE_API_KEY, isMovie, imdbId, season, episode, absEpisode),
-  ]);
+  const jobs: Promise<InternalSubtitleTrack[]>[] = [];
+  if (hasValidImdb) {
+    jobs.push(
+      queryStremioOpenSubtitles(isMovie, imdbId, season, episode, absEpisode),
+      queryOpenSubtitlesRest(isMovie, imdbId, season, episode, absEpisode, titleQuery),
+      querySubDL(env.SUBDL_API_KEY, isMovie, imdbId, tmdbId, season, episode, absEpisode),
+      queryWyzie(env.WYZIE_API_KEY, isMovie, imdbId, season, episode, absEpisode)
+    );
+  }
+  if (shouldQueryWitAnime) {
+    jobs.push(
+      queryWitAnimeSubtitleTracks({
+        title: titleQuery,
+        slug: witanimeSlug,
+        episode: absEpisode || episode,
+      }).then((rows) =>
+        rows
+          .filter((r) => isAllowedSubtitleUrl(r.rawUrl))
+          .map((r) => ({
+            ...r,
+            url: wrapProxyFileUrl(r.rawUrl, season, episode, absEpisode),
+          }))
+      )
+    );
+  }
+
+  const settled = await Promise.allSettled(jobs);
 
   const combined: InternalSubtitleTrack[] = [];
   for (const res of settled) {
@@ -690,14 +834,142 @@ export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEn
   });
 }
 
+function decodeSubtitleBytesServer(bytes: Uint8Array): string {
+  if (bytes.length >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+      return new TextDecoder('utf-16le', { fatal: false }).decode(bytes.subarray(2));
+    }
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+      return new TextDecoder('utf-16be', { fatal: false }).decode(bytes.subarray(2));
+    }
+  }
+  const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  const arabicMatches = utf8.match(/[\u0600-\u06FF]/g)?.length ?? 0;
+  const replacementMatches = utf8.match(/\uFFFD/g)?.length ?? 0;
+  if (replacementMatches > 2 || arabicMatches === 0) {
+    try {
+      const cp1256 = new TextDecoder('windows-1256', { fatal: false }).decode(bytes);
+      const cpArabic = cp1256.match(/[\u0600-\u06FF]/g)?.length ?? 0;
+      if (cpArabic > arabicMatches) return cp1256;
+    } catch {
+      // ignore unsupported encoding
+    }
+  }
+  return utf8;
+}
+
+function formatVttTimestamp(sec: number): string {
+  const clamped = Math.max(0, sec);
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = Math.floor(clamped % 60);
+  const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+}
+
+function parseAssTimeServer(raw: string): number {
+  const m = raw.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/);
+  if (!m) return NaN;
+  const frac = m[4] ? Number(`0.${m[4].padEnd(3, '0').slice(0, 3)}`) : 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + frac;
+}
+
+function convertSubtitleBytesToWebVtt(bytes: Uint8Array): Uint8Array {
+  const text = decodeSubtitleBytesServer(bytes)
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  if (/^WEBVTT\b/i.test(text.trimStart())) {
+    return new TextEncoder().encode(text);
+  }
+
+  // ASS / SSA conversion
+  if (/\[Script Info\]/i.test(text) || /^Dialogue:/im.test(text)) {
+    const lines = text.split('\n');
+    let textIdx = 9;
+    let startIdx = 1;
+    let endIdx = 2;
+    const cues: string[] = [];
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.toLowerCase().startsWith('format:')) {
+        const cols = line
+          .slice(7)
+          .split(',')
+          .map((c) => c.trim().toLowerCase());
+        const si = cols.indexOf('start');
+        const ei = cols.indexOf('end');
+        const ti = cols.indexOf('text');
+        if (si !== -1 && ei !== -1 && ti !== -1) {
+          startIdx = si;
+          endIdx = ei;
+          textIdx = ti;
+        }
+        continue;
+      }
+      if (!line.toLowerCase().startsWith('dialogue:')) continue;
+      const body = line.slice(9).trim();
+      const parts: string[] = [];
+      let cursor = 0;
+      for (let i = 0; i < textIdx; i++) {
+        const comma = body.indexOf(',', cursor);
+        if (comma === -1) break;
+        parts.push(body.slice(cursor, comma));
+        cursor = comma + 1;
+      }
+      parts.push(body.slice(cursor));
+      if (parts.length <= textIdx) continue;
+      const startSec = parseAssTimeServer(parts[startIdx] || '');
+      const endSec = parseAssTimeServer(parts[endIdx] || '');
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
+      const cleaned = (parts[textIdx] || '')
+        .replace(/\{[^}]*\}/g, '')
+        .replace(/\\N/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\\h/g, ' ')
+        .trim();
+      if (!cleaned) continue;
+      cues.push(`${formatVttTimestamp(startSec)} --> ${formatVttTimestamp(endSec)}\n${cleaned}`);
+    }
+
+    return new TextEncoder().encode(`WEBVTT\n\n${cues.join('\n\n')}\n`);
+  }
+
+  // SRT -> WEBVTT conversion
+  const blocks = text.split(/\n{2,}/);
+  const vttBlocks: string[] = [];
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trimEnd());
+    const timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx === -1) continue;
+    const timing = lines[timeIdx].replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2').replace(/(\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+    const content = lines
+      .slice(timeIdx + 1)
+      .join('\n')
+      .replace(/\{\\an?\d+\}/gi, '')
+      .trim();
+    if (!content) continue;
+    vttBlocks.push(`${timing}\n${content}`);
+  }
+  return new TextEncoder().encode(`WEBVTT\n\n${vttBlocks.join('\n\n')}\n`);
+}
+
+const SUBTITLE_FILE_CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+};
+
 export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv): Promise<Response> {
   const targetUrl = String(url.searchParams.get('url') || '').trim();
   const season = Math.max(0, Number(url.searchParams.get('season')) || 0);
   const episode = Math.max(0, Number(url.searchParams.get('episode')) || 0);
   const absEpisode = Math.max(0, Number(url.searchParams.get('absEpisode')) || 0);
+  const wantVtt = url.searchParams.get('format') === 'vtt';
 
   if (!targetUrl || !isAllowedSubtitleUrl(targetUrl)) {
-    return Response.json({ error: 'Blocked or invalid subtitle URL.' }, { status: 403 });
+    return Response.json({ error: 'Blocked or invalid subtitle URL.' }, { status: 403, headers: SUBTITLE_FILE_CORS_HEADERS });
   }
 
   let fetchUrl = targetUrl;
@@ -711,12 +983,13 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
     // keep targetUrl
   }
 
-  const cacheKey = `${targetUrl}|s=${season}|e=${episode}|a=${absEpisode}`;
+  const cacheKey = `${targetUrl}|s=${season}|e=${episode}|a=${absEpisode}|vtt=${wantVtt ? 1 : 0}`;
   const cached = fileCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return new Response(new Uint8Array(cached.bytes), {
       status: 200,
       headers: {
+        ...SUBTITLE_FILE_CORS_HEADERS,
         'Content-Type': cached.contentType,
         'Cache-Control': 'public, max-age=1800',
       },
@@ -735,16 +1008,19 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
       8000
     );
   } catch {
-    return Response.json({ error: 'Upstream subtitle request timed out.' }, { status: 504 });
+    return Response.json({ error: 'Upstream subtitle request timed out.' }, { status: 504, headers: SUBTITLE_FILE_CORS_HEADERS });
   }
 
   if (!upstream.ok) {
-    return Response.json({ error: `Upstream returned ${upstream.status}` }, { status: upstream.status === 404 ? 404 : 502 });
+    return Response.json(
+      { error: `Upstream returned ${upstream.status}` },
+      { status: upstream.status === 404 ? 404 : 502, headers: SUBTITLE_FILE_CORS_HEADERS }
+    );
   }
 
   const rawBuf = new Uint8Array(await upstream.arrayBuffer());
   if (rawBuf.byteLength > 6 * 1024 * 1024) {
-    return Response.json({ error: 'Subtitle file exceeds size limit.' }, { status: 413 });
+    return Response.json({ error: 'Subtitle file exceeds size limit.' }, { status: 413, headers: SUBTITLE_FILE_CORS_HEADERS });
   }
 
   let outBytes: Uint8Array = rawBuf;
@@ -755,7 +1031,7 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
       const gunzip = new Blob([new Uint8Array(rawBuf)]).stream().pipeThrough(new DecompressionStream('gzip'));
       outBytes = new Uint8Array(await new Response(gunzip).arrayBuffer());
     } catch {
-      return Response.json({ error: 'Failed to decompress gzip subtitle.' }, { status: 502 });
+      return Response.json({ error: 'Failed to decompress gzip subtitle.' }, { status: 502, headers: SUBTITLE_FILE_CORS_HEADERS });
     }
   } else if (
     (rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04) ||
@@ -763,7 +1039,7 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
   ) {
     const extracted = await extractMatchingSubtitleFromZip(rawBuf, season, episode, absEpisode);
     if (!extracted) {
-      return Response.json({ error: 'No subtitle file found inside archive.' }, { status: 422 });
+      return Response.json({ error: 'No subtitle file found inside archive.' }, { status: 422, headers: SUBTITLE_FILE_CORS_HEADERS });
     }
     outBytes = new Uint8Array(extracted);
   }
@@ -789,7 +1065,11 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
     }
   }
 
-  const contentType = 'text/plain; charset=utf-8';
+  if (wantVtt) {
+    outBytes = convertSubtitleBytesToWebVtt(outBytes);
+  }
+
+  const contentType = wantVtt ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8';
   fileCache.set(cacheKey, {
     expiresAt: Date.now() + 30 * 60 * 1000,
     bytes: outBytes,
@@ -800,6 +1080,7 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
   return new Response(new Uint8Array(outBytes), {
     status: 200,
     headers: {
+      ...SUBTITLE_FILE_CORS_HEADERS,
       'Content-Type': contentType,
       'Cache-Control': 'public, max-age=1800',
     },

@@ -25,7 +25,14 @@ import {
   X,
 } from 'lucide-react';
 import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId, TMDBEpisode, TMDBSeason } from '../types/media';
-import { fetchAnimeReleasedCount, fetchTMDBSeasonEpisodes, fetchTMDBSeasons, trustedArtworkUrl } from '../services/catalogApi';
+import {
+  fetchAnimeReleasedCount,
+  fetchTMDBSeasonEpisodes,
+  fetchTMDBSeasons,
+  fetchWitAnimeSources,
+  resolveAniListForTitle,
+  trustedArtworkUrl,
+} from '../services/catalogApi';
 import { getPlayerSourceInfo } from '../services/playerProviders';
 import {
   decodeSubtitleBytes,
@@ -37,6 +44,7 @@ import {
   getCachedSubtitleCues,
   parseSubtitlesText,
   pickBestWorkingArabicTrack,
+  resolveAnimeMalId,
   type ExternalSubtitleTrack,
   type SubtitleCue,
   type SubtitleMatchStats,
@@ -70,17 +78,30 @@ interface WatchViewProps {
 }
 
 const SOURCES: PlayerSourceId[] = [
-  'vidy',
   'vidrift',
-  'vidcloud',
-  'animeembed',
-  'megavid',
-  'vidnest',
-  'vidprime',
-  'vidrock',
   'vidlink',
+  'vidfast',
+  'vidsrcsu',
+  'vidzee',
+  'vidy',
+  'vidnest',
+  'vidcloud',
+  'animepahe',
+  'witanime',
   'vidsrc',
+  'vidrock',
+  'vidprime',
 ];
+
+function isSourceVisibleForKind(src: PlayerSourceId, kind: CurrentPlayerTitle['kind']): boolean {
+  const filmSeriesOnly =
+    src === 'vidfast' || src === 'vidzee' || src === 'vidsrc' || src === 'vidrock' || src === 'vidprime';
+  const animeOnly =
+    src === 'vidcloud' || src === 'animepahe' || src === 'witanime' || src === 'animeembed' || src === 'megavid';
+  if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
+  if (animeOnly && kind !== 'Anime') return false;
+  return true;
+}
 
 export const WatchView: React.FC<WatchViewProps> = ({
   currentTitle,
@@ -94,9 +115,25 @@ export const WatchView: React.FC<WatchViewProps> = ({
   onToggleEpisodeWatched,
   onShowToast,
 }) => {
-  const [activeSource, setActiveSource] = useState<PlayerSourceId>(
-    currentTitle.sourceProvider || (currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy')
+  const disabledServerSet = useMemo(() => new Set<PlayerSourceId>(disabledServers), [disabledServers]);
+  const enabledSources = useMemo(
+    () => SOURCES.filter((src) => !disabledServerSet.has(src)),
+    [disabledServerSet]
   );
+
+  const pickPreferredInitialSource = useCallback((): PlayerSourceId => {
+    const fallbackDefault: PlayerSourceId = currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy';
+    const candidate = currentTitle.sourceProvider || fallbackDefault;
+    if (!disabledServerSet.has(candidate) && isSourceVisibleForKind(candidate, currentTitle.kind)) {
+      return candidate;
+    }
+    const firstEnabled = SOURCES.find(
+      (s) => !disabledServerSet.has(s) && isSourceVisibleForKind(s, currentTitle.kind)
+    );
+    return firstEnabled || candidate;
+  }, [currentTitle.sourceProvider, currentTitle.kind, disabledServerSet]);
+
+  const [activeSource, setActiveSource] = useState<PlayerSourceId>(pickPreferredInitialSource);
   const [embedded, setEmbedded] = useState(true);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
   const [theaterMode, setTheaterMode] = useState(false);
@@ -123,6 +160,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [showStallHint, setShowStallHint] = useState(false);
   const [streamHelpOpen, setStreamHelpOpen] = useState(false);
   const [episodeDrawerOpen, setEpisodeDrawerOpen] = useState(false);
+  const [witanimeEmbedUrl, setWitanimeEmbedUrl] = useState('');
+  const [witanimeWatchUrl, setWitanimeWatchUrl] = useState('');
+  const [witanimeError, setWitanimeError] = useState('');
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -212,48 +252,170 @@ export const WatchView: React.FC<WatchViewProps> = ({
     ]
   );
 
+  // Automatically resolve missing AniList / MAL IDs so WitAnime catalog cards work across all anime players
+  useEffect(() => {
+    if (currentTitle.kind !== 'Anime' || currentTitle.anilistId || !currentTitle.title) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    resolveAniListForTitle(currentTitle.title, controller.signal)
+      .then((matched) => {
+        if (!cancelled && matched?.anilistId) {
+          onUpdateTitleState((prev) =>
+            prev.anilistId
+              ? prev
+              : {
+                  ...prev,
+                  anilistId: String(matched.anilistId),
+                  malId: prev.malId || String(matched.malId || ''),
+                  episodes: prev.episodes || Number(matched.episodes) || 0,
+                }
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentTitle.kind, currentTitle.anilistId, currentTitle.title, onUpdateTitleState]);
+
+  // Automatically resolve missing MyAnimeList ID so VidLink Anime works out-of-the-box
+  useEffect(() => {
+    if (currentTitle.kind !== 'Anime' || currentTitle.malId || !currentTitle.anilistId) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    resolveAnimeMalId(currentTitle.anilistId, controller.signal)
+      .then((mal) => {
+        if (!cancelled && mal) {
+          onUpdateTitleState((prev) => (prev.malId ? prev : { ...prev, malId: mal }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentTitle.kind, currentTitle.malId, currentTitle.anilistId, onUpdateTitleState]);
+
+  // Resolve WitAnime stream / episode watch URL when user selects WitAnime server
+  useEffect(() => {
+    if (currentTitle.kind !== 'Anime' || activeSource !== 'witanime') {
+      setWitanimeEmbedUrl('');
+      setWitanimeWatchUrl('');
+      setWitanimeError('');
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setWitanimeEmbedUrl('');
+    setWitanimeError('Checking WitAnime Arabic stream sources…');
+
+    fetchWitAnimeSources(
+      {
+        slug: currentTitle.witanimeSlug,
+        title: currentTitle.title,
+        episode: currentTitle.episode,
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setWitanimeWatchUrl(res.watchUrl || '');
+        if (res.available && res.sources?.length) {
+          setWitanimeEmbedUrl(res.sources[0].url);
+          setWitanimeError('');
+        } else {
+          setWitanimeEmbedUrl('');
+          setWitanimeError(
+            res.reason || 'WitAnime stream protection requires direct browser playback or another anime server.'
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWitanimeEmbedUrl('');
+          setWitanimeError('Could not reach WitAnime source resolver.');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentTitle.kind, currentTitle.witanimeSlug, currentTitle.title, currentTitle.episode, activeSource]);
+
+  // Attach synced Arabic WebVTT URL natively to VidLink before playback begins
+  const vidlinkArabicSubUrl = useMemo(() => {
+    if (!arSubEnabled || typeof window === 'undefined') return '';
+    const candidate = arTracks.find((t) => t.id === arSelectedTrackId) || arTracks[0];
+    if (!candidate || !candidate.url.startsWith('/api/subtitles/file')) return '';
+    const sep = candidate.url.includes('?') ? '&' : '?';
+    return `${window.location.origin}${candidate.url}${sep}format=vtt`;
+  }, [arSubEnabled, arTracks, arSelectedTrackId]);
+
+  const vidlinkSubLockRef = useRef<{ key: string; url: string }>({ key: '', url: '' });
+  if (vidlinkSubLockRef.current.key !== playbackSessionKey) {
+    vidlinkSubLockRef.current = { key: playbackSessionKey, url: vidlinkArabicSubUrl };
+  } else if (!playbackConfirmed && vidlinkArabicSubUrl && !vidlinkSubLockRef.current.url) {
+    vidlinkSubLockRef.current = { key: playbackSessionKey, url: vidlinkArabicSubUrl };
+  }
+  const sourceOpts = useMemo(
+    () => ({
+      arabicSubUrl: vidlinkSubLockRef.current.url || undefined,
+      witanimeEmbedUrl: witanimeEmbedUrl || undefined,
+      witanimeError: witanimeError || undefined,
+    }),
+    [vidlinkSubLockRef.current.url, witanimeEmbedUrl, witanimeError]
+  );
+
   // Resolve compatible source whenever title/episode changes without reloading on progress ticks
-  const disabledSet = useMemo(() => new Set(disabledServers), [disabledServers]);
-  const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack);
-  const activeAllowed = !disabledSet.has(activeSource);
+  const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack, sourceOpts);
+  const activeDisabled = disabledServerSet.has(activeSource);
+  const keepExplicitWitAnime = !activeDisabled && activeSource === 'witanime' && currentTitle.kind === 'Anime';
   const effectiveSource: PlayerSourceId | null =
-    sourceInfo.url && activeAllowed
+    !activeDisabled && (sourceInfo.url || keepExplicitWitAnime)
       ? activeSource
-      : SOURCES.find((s) => !disabledSet.has(s) && getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack).url) ||
-        null;
+      : enabledSources.find(
+          (s) =>
+            isSourceVisibleForKind(s, currentTitle.kind) &&
+            (Boolean(getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack, sourceOpts).url) ||
+              (s === 'witanime' && currentTitle.kind === 'Anime'))
+        ) || null;
   const effectiveInfo = effectiveSource
-    ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack)
-    : {
-        ...sourceInfo,
-        url: '',
-        reason: activeAllowed
-          ? sourceInfo.reason || 'No compatible servers are currently enabled.'
-          : 'This streaming server is currently disabled.',
-      };
+    ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack, sourceOpts)
+    : enabledSources.some((s) => isSourceVisibleForKind(s, currentTitle.kind))
+      ? sourceInfo
+      : {
+          label: 'Players',
+          url: '',
+          reason: 'Playback servers for this category are temporarily paused.',
+        };
 
   const nextAvailableServer = useMemo(() => {
-    const valid = SOURCES.filter((src) => {
-      if (disabledSet.has(src)) return false;
-      const filmSeriesOnly = src === 'vidsrc' || src === 'vidlink' || src === 'vidrock' || src === 'vidprime';
-      const animeOnly = src === 'vidcloud' || src === 'animeembed' || src === 'megavid';
-      const hidden =
-        (filmSeriesOnly && !['Film', 'Series'].includes(currentTitle.kind)) ||
-        (animeOnly && currentTitle.kind !== 'Anime');
-      if (hidden) return false;
-      return Boolean(getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack).url);
+    const valid = enabledSources.filter((src) => {
+      if (!isSourceVisibleForKind(src, currentTitle.kind)) return false;
+      return Boolean(getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts).url);
     });
-    if (valid.length <= 1 || !effectiveSource) return null;
+    if (!valid.length || !effectiveSource) return null;
     const idx = valid.indexOf(effectiveSource);
+    if (idx === -1) {
+      const first = valid[0];
+      return {
+        id: first,
+        label: getPlayerSourceInfo(first, lockedTitleForUrl, audioTrack, sourceOpts).label,
+      };
+    }
+    if (valid.length <= 1) return null;
     const nextId = valid[(idx + 1) % valid.length];
     return {
       id: nextId,
-      label: getPlayerSourceInfo(nextId, lockedTitleForUrl, audioTrack).label,
+      label: getPlayerSourceInfo(nextId, lockedTitleForUrl, audioTrack, sourceOpts).label,
     };
-  }, [currentTitle.kind, lockedTitleForUrl, audioTrack, effectiveSource, disabledSet]);
+  }, [enabledSources, currentTitle.kind, lockedTitleForUrl, audioTrack, sourceOpts, effectiveSource]);
 
   useEffect(() => {
-    setActiveSource(currentTitle.sourceProvider || (currentTitle.kind === 'Anime' ? 'vidrift' : 'vidy'));
-  }, [currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, currentTitle.malId]);
+    setActiveSource(pickPreferredInitialSource());
+  }, [currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, pickPreferredInitialSource]);
 
   useEffect(() => {
     if (effectiveSource && effectiveSource !== activeSource) {
@@ -262,7 +424,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     if (effectiveSource && currentTitle.sourceProvider !== effectiveSource) {
       onUpdateTitleState((prev) => ({ ...prev, sourceProvider: effectiveSource }));
     }
-  }, [effectiveSource, activeSource]);
+  }, [effectiveSource, activeSource, currentTitle.sourceProvider, onUpdateTitleState]);
 
   const activeStreamKey = `${effectiveInfo.url}:${streamReloadKey}`;
 
@@ -888,7 +1050,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
         return;
       }
 
-      if (event.origin === 'https://vidnest.fun' && effectiveSource === 'vidnest') {
+      if (
+        event.origin === 'https://vidnest.fun' &&
+        (effectiveSource === 'vidnest' || effectiveSource === 'animepahe')
+      ) {
         const payload = event.data;
         if (!payload || typeof payload !== 'object' || payload.type !== 'PLAYER_EVENT') return;
         const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
@@ -905,6 +1070,38 @@ export const WatchView: React.FC<WatchViewProps> = ({
               duration: data.duration,
             },
             eventName !== 'timeupdate' && eventName !== 'play'
+          );
+          if (eventName === 'ended') triggerEnded();
+        }
+        return;
+      }
+
+      if (
+        ((event.origin === 'https://vidfast.pro' || event.origin === 'https://vidfast.vc') && effectiveSource === 'vidfast') ||
+        (event.origin === 'https://player.vidzee.wtf' && effectiveSource === 'vidzee') ||
+        (event.origin === 'https://vidsrc.su' && effectiveSource === 'vidsrcsu')
+      ) {
+        const data =
+          msg.type === 'PLAYER_EVENT' && msg.data && typeof msg.data === 'object'
+            ? (msg.data as Record<string, any>)
+            : msg.data && typeof msg.data === 'object'
+              ? (msg.data as Record<string, any>)
+              : msg;
+        const eventName = String(data.event || msg.event || '').toLowerCase();
+        if (['play', 'playing', 'pause', 'paused', 'seeked', 'timeupdate', 'progress', 'ended'].includes(eventName)) {
+          if (!isMatchingTelemetryTarget(data.season, data.episode)) return;
+          const reportedTime = data.currentTime ?? data.time ?? msg.currentTime;
+          const isPlaying = eventName !== 'pause' && eventName !== 'paused' && eventName !== 'ended';
+          setPlaybackConfirmed(true);
+          syncSubClock(reportedTime, isPlaying, true, eventName === 'timeupdate' || eventName === 'progress');
+          onProgressTick(
+            {
+              season: data.season,
+              episode: data.episode,
+              currentTime: reportedTime,
+              duration: data.duration ?? msg.duration,
+            },
+            eventName !== 'timeupdate' && eventName !== 'progress' && eventName !== 'play' && eventName !== 'playing'
           );
           if (eventName === 'ended') triggerEnded();
         }
@@ -1034,7 +1231,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setEpError(false);
       try {
         if (currentTitle.kind === 'Anime') {
-          const count = await fetchAnimeReleasedCount(currentTitle.anilistId, controller.signal);
+          const count = await fetchAnimeReleasedCount(
+            currentTitle.anilistId,
+            controller.signal,
+            currentTitle.witanimeSlug
+          );
           if (cancelled) return;
           setAnimeEpisodeCount(count);
           if (count > 0) {
@@ -1077,7 +1278,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.title, currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, currentTitle.season, isFilmMode, retryNonce]);
+  }, [
+    currentTitle.title,
+    currentTitle.kind,
+    currentTitle.apiId,
+    currentTitle.anilistId,
+    currentTitle.witanimeSlug,
+    currentTitle.season,
+    isFilmMode,
+    retryNonce,
+  ]);
 
   const EP_CHUNK_SIZE = 50;
   const totalEps = currentTitle.kind === 'Anime' ? animeEpisodeCount : tmdbEpisodes.length;
@@ -1290,30 +1500,35 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const handleSelectAudioTrack = (track: AnimeAudioTrack) => {
     if (track === 'dub' && effectiveSource && !getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, 'dub').supportsDubToggle) {
-      const dubFallback = SOURCES.find(
-        (s) => !disabledSet.has(s) && getPlayerSourceInfo(s, lockedTitleForUrl, 'dub').supportsDubToggle
+      const dubFallback = enabledSources.find(
+        (s) =>
+          isSourceVisibleForKind(s, 'Anime') &&
+          getPlayerSourceInfo(s, lockedTitleForUrl, 'dub', sourceOpts).supportsDubToggle
       );
-      if (!dubFallback) {
-        onShowToast('Dub server is currently disabled in site settings');
-        return;
+      if (dubFallback) {
+        setAudioTrack('dub');
+        setActiveSource(dubFallback);
+        onUpdateTitleState((prev) => ({ ...prev, sourceProvider: dubFallback }));
+        const lbl = getPlayerSourceInfo(dubFallback, lockedTitleForUrl, 'dub', sourceOpts).label;
+        onShowToast(`Switched to ${lbl} (Dub)`);
+      } else {
+        onShowToast('Dub-capable anime servers are currently unavailable.');
       }
-      setAudioTrack('dub');
-      setActiveSource(dubFallback);
-      onUpdateTitleState((prev) => ({ ...prev, sourceProvider: dubFallback }));
-      onShowToast(`Switched to ${getPlayerSourceInfo(dubFallback, lockedTitleForUrl, 'dub').label} (Dub)`);
-    } else {
-      setAudioTrack(track);
-      onShowToast(track === 'dub' ? 'Switched audio to Dub' : 'Switched audio to Sub');
+      return;
     }
+    setAudioTrack(track);
+    onShowToast(track === 'dub' ? 'Switched audio to Dub' : 'Switched audio to Sub');
   };
+
+  const trimmedMaintenanceNotice = maintenanceNotice.trim();
 
   const statusText = !effectiveInfo.url
     ? `${effectiveInfo.reason} Switch server or reload if playback stalls.`
     : effectiveInfo.subtitleMode === 'arabic_auto'
-      ? `${effectiveInfo.label} · Arabic subtitles requested by default when available · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
+      ? `${effectiveInfo.label} · Arabic subtitles loaded or requested by default · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
       : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
-        ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift requests Arabic automatically) · Click the speaker icon inside Vidy if muted.`
-        : `${effectiveInfo.label} · Select Arabic in the player CC menu if available (${currentTitle.kind === 'Anime' ? 'VidRift' : 'VidRift, VidSrc & VidRock'} request Arabic by default) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
+        ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift, VidLink & VidSrc.su support Arabic subs) · Click the speaker icon inside Vidy if muted.`
+        : `${effectiveInfo.label} · Select Arabic in CC or use Arabic Sub overlay (${currentTitle.kind === 'Anime' ? 'VidRift, VidLink & VidSrc.su' : 'VidRift, VidLink, VidFast, VidSrc.su & VidRock'} auto-request Arabic) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
 
   const watchedCountInSeason = Object.keys(watchedSet).filter((k) =>
     currentTitle.kind === 'Anime'
@@ -1444,6 +1659,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </button>
         </div>
       </div>
+
+      {trimmedMaintenanceNotice && (
+        <div
+          role="status"
+          className="mb-4 flex items-center gap-2.5 rounded-xl border border-amber-400/35 bg-[#19150c] px-4 py-2.5 text-xs xl:text-sm text-amber-100"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+          <p className="min-w-0 leading-relaxed">{trimmedMaintenanceNotice}</p>
+        </div>
+      )}
 
       {/* Main Theater Workspace */}
       <div
@@ -1832,6 +2057,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {effectiveSource === 'witanime' && witanimeWatchUrl && (
+                    <a
+                      href={witanimeWatchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg border border-white/20 bg-white/[0.08] hover:bg-white/[0.15] px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white transition-colors whitespace-nowrap"
+                    >
+                      <span>Open on WitAnime</span>
+                    </a>
+                  )}
                   {nextAvailableServer && (
                     <button
                       type="button"
@@ -1914,42 +2149,55 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   aria-label="Streaming servers"
                   className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.07] bg-[#16161d] p-1"
                 >
-                  {SOURCES.map((src) => {
-                    if (disabledSet.has(src)) return null;
-                    const filmSeriesOnly = src === 'vidsrc' || src === 'vidlink' || src === 'vidrock' || src === 'vidprime';
-                    const animeOnly = src === 'vidcloud' || src === 'animeembed' || src === 'megavid';
-                    const hidden =
-                      (filmSeriesOnly && !['Film', 'Series'].includes(currentTitle.kind)) ||
-                      (animeOnly && currentTitle.kind !== 'Anime');
-                    if (hidden) return null;
-                    const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack);
-                    const selected = effectiveSource === src && Boolean(info.url);
-                    return (
-                      <button
-                        key={src}
-                        type="button"
-                        data-tv-initial={isFilmMode && selected ? 'true' : undefined}
-                        disabled={!info.url}
-                        aria-pressed={selected}
-                        onClick={() => {
-                          if (currentTitle.kind === 'Anime' && audioTrack === 'dub' && !info.supportsDubToggle) {
-                            setAudioTrack('sub');
-                            onShowToast(`${info.label} plays Sub · Switched audio to Sub`);
+                  {enabledSources.filter((src) => isSourceVisibleForKind(src, currentTitle.kind)).length === 0 ? (
+                    <span className="px-3 py-2 text-xs text-[#9e989a]">No servers enabled for {currentTitle.kind}</span>
+                  ) : (
+                    enabledSources.map((src) => {
+                      if (!isSourceVisibleForKind(src, currentTitle.kind)) return null;
+                      const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts);
+                      const selected = effectiveSource === src && (Boolean(info.url) || src === 'witanime');
+                      const isWitButton = src === 'witanime';
+                      return (
+                        <button
+                          key={src}
+                          type="button"
+                          data-tv-initial={isFilmMode && selected ? 'true' : undefined}
+                          disabled={!info.url && !isWitButton}
+                          aria-pressed={selected}
+                          title={
+                            info.subtitleMode === 'arabic_auto' || isWitButton
+                              ? `${info.label} · Arabic subtitles supported`
+                              : info.label
                           }
-                          setActiveSource(src);
-                          setEmbedded(true);
-                          onUpdateTitleState((prev) => ({ ...prev, sourceProvider: src }));
-                        }}
-                        className={`min-h-[44px] lg:min-h-[38px] xl:min-h-[40px] rounded-lg px-3 sm:px-3.5 xl:px-4 text-xs xl:text-sm font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
-                          selected
-                            ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.38)]'
-                            : 'text-[#b9b3b6] hover:bg-white/[0.06] hover:text-white'
-                        }`}
-                      >
-                        {info.label}
-                      </button>
-                    );
-                  })}
+                          onClick={() => {
+                            if (currentTitle.kind === 'Anime' && audioTrack === 'dub' && !info.supportsDubToggle) {
+                              setAudioTrack('sub');
+                              onShowToast(`${info.label} plays Sub · Switched audio to Sub`);
+                            }
+                            setActiveSource(src);
+                            setEmbedded(true);
+                            onUpdateTitleState((prev) => ({ ...prev, sourceProvider: src }));
+                          }}
+                          className={`inline-flex items-center gap-1.5 min-h-[44px] lg:min-h-[38px] xl:min-h-[40px] rounded-lg px-3 sm:px-3.5 xl:px-4 text-xs xl:text-sm font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+                            selected
+                              ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.38)]'
+                              : 'text-[#b9b3b6] hover:bg-white/[0.06] hover:text-white'
+                          }`}
+                        >
+                          <span>{info.label}</span>
+                          {(info.subtitleMode === 'arabic_auto' || isWitButton) && (
+                            <span
+                              className={`text-[10px] font-bold uppercase tracking-wide ${
+                                selected ? 'text-white/85' : 'text-[#fb7185]'
+                              }`}
+                            >
+                              AR
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
 
                 {effectiveInfo.url && (
@@ -2463,12 +2711,6 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </div>
                 )}
               </div>
-            )}
-
-            {maintenanceNotice && (
-              <p className="rounded-lg border border-amber-500/30 bg-[#18140d] px-3 py-2 text-xs text-amber-100">
-                {maintenanceNotice}
-              </p>
             )}
 
             <p className={`text-xs xl:text-sm leading-relaxed ${!effectiveInfo.url ? 'text-[#fda4af]' : 'text-[#958f93]'}`}>

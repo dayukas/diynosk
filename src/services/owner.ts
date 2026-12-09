@@ -19,14 +19,19 @@ export const ALL_PLAYER_SERVERS: ReadonlyArray<{
   label: string;
   scope: 'all' | 'film_series' | 'anime';
 }> = [
-  { id: 'vidy', label: 'Vidy', scope: 'all' },
   { id: 'vidrift', label: 'VidRift', scope: 'all' },
+  { id: 'vidlink', label: 'VidLink', scope: 'all' },
+  { id: 'vidsrcsu', label: 'VidSrc.su', scope: 'all' },
+  { id: 'vidy', label: 'Vidy', scope: 'all' },
   { id: 'vidnest', label: 'VidNest', scope: 'all' },
+  { id: 'vidfast', label: 'VidFast', scope: 'film_series' },
+  { id: 'vidzee', label: 'VidZee', scope: 'film_series' },
   { id: 'vidprime', label: 'VidPrime', scope: 'film_series' },
   { id: 'vidrock', label: 'VidRock', scope: 'film_series' },
-  { id: 'vidlink', label: 'VidLink', scope: 'film_series' },
   { id: 'vidsrc', label: 'VidSrc', scope: 'film_series' },
   { id: 'vidcloud', label: 'VidCloud', scope: 'anime' },
+  { id: 'animepahe', label: 'AnimePahe', scope: 'anime' },
+  { id: 'witanime', label: 'WitAnime', scope: 'anime' },
   { id: 'animeembed', label: 'AnimeEmbed', scope: 'anime' },
   { id: 'megavid', label: 'MegaVid', scope: 'anime' },
 ];

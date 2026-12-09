@@ -219,7 +219,7 @@ const TvHorizontalRail: React.FC<TvHorizontalRailProps> = React.memo(
         </div>
         <div
           data-tv-rail="true"
-          className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-2 px-1 -mx-1"
+          className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-3 px-2 -mx-2"
         >
           {items.map((item) => (
             <TvPosterCard
@@ -386,7 +386,7 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
             </div>
             <div
               data-tv-rail="true"
-              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-2 px-1 -mx-1"
+              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-3 px-2 -mx-2"
             >
               {visibleAlerts.map((alert) => (
                 <TvAlertCard
@@ -408,7 +408,7 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
             </div>
             <div
               data-tv-rail="true"
-              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-2 px-1 -mx-1"
+              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-3 px-2 -mx-2"
             >
               {visibleContinue.map((entry) => (
                 <TvContinueCard
@@ -726,11 +726,13 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     } else if (
       currentDetail.kind === 'Anime' &&
       currentDetail.format !== 'MOVIE' &&
-      /^\d+$/.test(String(currentDetail.anilistId || currentDetail.id || ''))
+      (/^\d+$/.test(String(currentDetail.anilistId || currentDetail.id || '')) ||
+        Boolean(currentDetail.witanimeSlug || currentDetail.source === 'WitAnime'))
     ) {
-      const aniId = String(currentDetail.anilistId || currentDetail.id);
+      const aniId = String(currentDetail.anilistId || (currentDetail.source === 'AniList' ? currentDetail.id : '') || '');
+      const slug = String(currentDetail.witanimeSlug || (currentDetail.source === 'WitAnime' ? currentDetail.id : '') || '');
       const fallbackCount = Math.max(0, Number(currentDetail.episodes) || 0);
-      void fetchAnimeReleasedCount(aniId, controller.signal)
+      void fetchAnimeReleasedCount(aniId, controller.signal, slug)
         .then((released) => {
           if (controller.signal.aborted) return;
           const count = Math.max(released, fallbackCount > 0 && released === 0 ? fallbackCount : 0);

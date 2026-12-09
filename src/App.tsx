@@ -518,7 +518,7 @@ export default function App() {
           if (cancelled) return;
           combined = [...base, ...explicit];
         }
-        if (homeOrigin !== 'All' && browseType !== 'Anime') {
+        if (homeOrigin !== 'All' && (browseType !== 'Anime' || homeOrigin === 'ar')) {
           try {
             const langItems = await fetchLanguageDiscover(homeOrigin, browseType, controller.signal);
             if (!cancelled && langItems.length) {
@@ -559,10 +559,10 @@ export default function App() {
     setSearchHasWarning(false);
     setSearchStatusMsg(
       searchType === 'Anime'
-        ? 'Searching AniList…'
+        ? 'Searching AniList & WitAnime…'
         : searchType === 'Film' || searchType === 'Series'
           ? 'Searching TMDB…'
-          : 'Searching TMDB and AniList…'
+          : 'Searching TMDB, AniList & WitAnime…'
     );
 
     const timer = window.setTimeout(async () => {
@@ -778,6 +778,8 @@ export default function App() {
           apiId: String(progress?.apiId || base?.apiId || ''),
           anilistId: String(progress?.anilistId || base?.anilistId || ''),
           malId: String(progress?.malId || base?.malId || ''),
+          witanimeSlug: String(progress?.witanimeSlug || base?.witanimeSlug || ''),
+          witanimeUrl: String(progress?.witanimeUrl || base?.witanimeUrl || ''),
           format: progress?.format || base?.format || '',
           year: progress?.year || base?.year || '',
           rating: progress?.rating || base?.rating || '',
@@ -1677,6 +1679,10 @@ export default function App() {
         apiId: mediaApiId,
         anilistId: mediaAnilistId,
         malId: String(item.malId || (item.source === 'Jikan' ? item.id : '') || ''),
+        witanimeSlug: String(
+          item.witanimeSlug || (item.source === 'WitAnime' ? item.id : '') || ''
+        ),
+        witanimeUrl: String(item.witanimeUrl || ''),
         format: item.format || '',
         season: Math.max(1, Number(season) || 1),
         episode: Math.max(1, Number(episode) || 1),
@@ -2926,7 +2932,7 @@ export default function App() {
                           setBrowseType(next);
                           setHomeTrendingBrowse(false);
                         }
-                        if (next === 'Anime') setHomeOrigin('All');
+                        if (next === 'Anime' && homeOrigin !== 'ar') setHomeOrigin('All');
                         if (next !== 'Anime') setHomeExplicit('All');
                         setCurrentPage(1);
                       }}
@@ -3872,6 +3878,8 @@ export default function App() {
                 <img
                   src="https://www.themoviedb.org/assets/2/v4/logos/v2/blue_square_2-d537fb228cf3ded904ef09b136fe3fec72548ebc1fea3fbbd1ad9e36364db38b.svg"
                   alt="TMDB"
+                  width="22"
+                  height="16"
                   className="h-4 w-auto"
                 />
                 <span>Uses the TMDB API (not endorsed by TMDB).</span>
@@ -3879,7 +3887,7 @@ export default function App() {
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-white/[0.05]">
               <p className="text-[11px] text-[#6d686a]">
-                Live catalogue powered by TMDB + AniList · Players: VidRift, VidCloud, AnimeEmbed, MegaVid, Vidy, VidNest, VidPrime, VidRock, VidLink, VidSrc
+                Live catalogue powered by TMDB, AniList & WitAnime · Players: VidRift, VidLink, VidFast, VidSrc.su, VidZee, Vidy, VidNest, VidCloud, AnimePahe, WitAnime, VidSrc, VidRock, VidPrime
               </p>
 
               <div className="group/sig inline-flex items-center gap-2.5 self-start sm:self-auto shrink-0 select-none">

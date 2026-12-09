@@ -56,6 +56,7 @@ interface HealthCheckState {
   tmdb: 'idle' | 'checking' | 'ok' | 'error';
   anilist: 'idle' | 'checking' | 'ok' | 'error';
   subtitles: 'idle' | 'checking' | 'ok' | 'error';
+  witanime: 'idle' | 'checking' | 'ok' | 'error';
   checkedAtMs: number;
 }
 
@@ -127,6 +128,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
     tmdb: 'idle',
     anilist: 'idle',
     subtitles: 'idle',
+    witanime: 'idle',
     checkedAtMs: 0,
   });
 
@@ -171,10 +173,16 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
   }, [visitorSearch, visitorDeviceFilter, visitorAccountFilter, activeTab]);
 
   const runHealthChecks = useCallback(async () => {
-    setHealth({ tmdb: 'checking', anilist: 'checking', subtitles: 'checking', checkedAtMs: Date.now() });
+    setHealth({
+      tmdb: 'checking',
+      anilist: 'checking',
+      subtitles: 'checking',
+      witanime: 'checking',
+      checkedAtMs: Date.now(),
+    });
 
     const checkTmdb = fetch(
-      'https://api.themoviedb.org/3/configuration?api_key=ab4b1689e260aa16c6360f634347a74d'
+      'https://api.themoviedb.org/3/configuration?api_key=ac1271906b48afb25efe70114396f54a'
     )
       .then((r) => (r.ok ? 'ok' : 'error'))
       .catch(() => 'error') as Promise<'ok' | 'error'>;
@@ -191,8 +199,17 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
       .then((r) => (r.status === 200 || r.status === 400 ? 'ok' : 'error'))
       .catch(() => 'error') as Promise<'ok' | 'error'>;
 
-    const [tmdb, anilist, subtitles] = await Promise.all([checkTmdb, checkAnilist, checkSubtitles]);
-    setHealth({ tmdb, anilist, subtitles, checkedAtMs: Date.now() });
+    const checkWitAnime = fetch('/api/witanime/catalog?page=1')
+      .then((r) => (r.ok ? 'ok' : 'error'))
+      .catch(() => 'error') as Promise<'ok' | 'error'>;
+
+    const [tmdb, anilist, subtitles, witanime] = await Promise.all([
+      checkTmdb,
+      checkAnilist,
+      checkSubtitles,
+      checkWitAnime,
+    ]);
+    setHealth({ tmdb, anilist, subtitles, witanime, checkedAtMs: Date.now() });
     onShowToast('Service health check complete');
   }, [onShowToast]);
 
@@ -801,6 +818,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                       { key: 'tmdb' as const, label: 'TMDB Catalogue API' },
                       { key: 'anilist' as const, label: 'AniList GraphQL API' },
                       { key: 'subtitles' as const, label: 'Arabic Subtitle Proxy (/api/subtitles)' },
+                      { key: 'witanime' as const, label: 'WitAnime Arabic Proxy (/api/witanime)' },
                     ].map((svc) => {
                       const status = health[svc.key];
                       return (

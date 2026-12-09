@@ -608,6 +608,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             className="group font-display inline-flex h-10 items-center gap-2 rounded-xl px-1 text-[15px] sm:text-base xl:text-[18px] font-bold tracking-[0.14em] text-white whitespace-nowrap shrink-0"
           >
             <svg
+              width="28"
+              height="28"
               viewBox="0 0 40 40"
               fill="none"
               aria-hidden="true"

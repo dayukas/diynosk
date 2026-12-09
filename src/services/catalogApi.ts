@@ -141,7 +141,7 @@ export function trustedArtworkUrl(value?: string): string {
   try {
     const url = new URL(String(value || ''));
     return url.protocol === 'https:' &&
-      ['image.tmdb.org', 's4.anilist.co', 'cdn.myanimelist.net'].includes(url.hostname)
+      ['image.tmdb.org', 's4.anilist.co', 'cdn.myanimelist.net', 'images.witanime.site'].includes(url.hostname)
       ? url.href
       : '';
   } catch {
@@ -241,6 +241,142 @@ function normalizeJikan(item: any): MediaItem | null {
     originLanguage: 'ja',
     episodes: item.episodes || 0,
   };
+}
+
+export interface WitAnimeSourceResolution {
+  available: boolean;
+  slug: string;
+  episode: number;
+  watchUrl: string;
+  sources: Array<{ label: string; url: string; quality?: string }>;
+  downloads: Array<{ label: string; url: string; quality?: string }>;
+  subtitleTracks: Array<{ label: string; url: string; lang: 'ar' }>;
+  blockedByAntiBot?: boolean;
+  statusCode?: number;
+  reason?: string;
+}
+
+export interface WitAnimeDetailPayload {
+  slug: string;
+  title: string;
+  altTitle: string;
+  overview: string;
+  poster: string;
+  backdrop: string;
+  genres: string[];
+  year: string;
+  numberOfEpisodes: number;
+  episodes: Array<{ number: number; url: string }>;
+  format: string;
+}
+
+export function normalizeWitAnime(entry: any): MediaItem | null {
+  const slug = String(entry?.slug || '').trim();
+  const title = String(entry?.title || '').trim();
+  if (!slug || !title) return null;
+  const latestEp = Number(entry?.latestEpisode) || 0;
+  return {
+    id: slug,
+    witanimeSlug: slug,
+    witanimeUrl: String(entry?.url || `https://witanime.site/anime/${encodeURIComponent(slug)}`),
+    format: String(entry?.format || 'TV').toUpperCase(),
+    isAdult: false,
+    title,
+    altTitles: [title],
+    kind: 'Anime',
+    source: 'WitAnime',
+    year: String(entry?.year || ''),
+    rating: String(entry?.rating || ''),
+    overview: String(entry?.overview || 'Arabic-subbed anime from WitAnime.'),
+    poster: trustedArtworkUrl(entry?.poster || ''),
+    backdrop: trustedArtworkUrl(entry?.backdrop || ''),
+    genres: Array.isArray(entry?.genres) && entry.genres.length ? entry.genres : ['Anime'],
+    originLanguage: 'ar',
+    episodes: Number(entry?.episodes) || latestEp || 0,
+    spotlightLabel: 'Arabic Sub',
+    statusCue: latestEp > 0 ? `Ep ${latestEp} (AR)` : 'Arabic Sub',
+  };
+}
+
+export async function fetchWitAnimeCatalog(
+  query = '',
+  page = 1,
+  signal?: AbortSignal
+): Promise<MediaItem[]> {
+  const cleanQuery = String(query || '').trim();
+  const safePage = Math.max(1, Number(page) || 1);
+  const cacheKey = `witanime:cat:${cleanQuery.toLowerCase()}:${safePage}`;
+  const cached = readSessionApiCache<MediaItem[]>(cacheKey);
+  if (cached) return cached;
+
+  const params = new URLSearchParams({ page: String(safePage) });
+  if (cleanQuery) params.set('q', cleanQuery);
+  const data = await apiJSON<{ items?: any[] }>(`/api/witanime/catalog?${params.toString()}`, {}, signal);
+  const items = (data?.items || []).map(normalizeWitAnime).filter(Boolean) as MediaItem[];
+  if (items.length && !signal?.aborted) {
+    writeSessionApiCache(cacheKey, items);
+  }
+  return items;
+}
+
+const witAnimeDetailCache = new Map<string, WitAnimeDetailPayload>();
+
+export async function fetchWitAnimeDetail(
+  slug: string,
+  signal?: AbortSignal
+): Promise<WitAnimeDetailPayload | null> {
+  const clean = String(slug || '').trim();
+  if (!clean) return null;
+  if (witAnimeDetailCache.has(clean)) return witAnimeDetailCache.get(clean)!;
+  const params = new URLSearchParams({ slug: clean });
+  const detail = await apiJSON<WitAnimeDetailPayload>(`/api/witanime/anime?${params.toString()}`, {}, signal);
+  if (detail && detail.slug) {
+    witAnimeDetailCache.set(clean, detail);
+  }
+  return detail || null;
+}
+
+export async function fetchWitAnimeSources(
+  opts: { slug?: string; title?: string; episode?: number },
+  signal?: AbortSignal
+): Promise<WitAnimeSourceResolution> {
+  const params = new URLSearchParams({ episode: String(Math.max(1, Number(opts.episode) || 1)) });
+  if (opts.slug) params.set('slug', opts.slug);
+  if (opts.title) params.set('title', opts.title);
+  return apiJSON<WitAnimeSourceResolution>(`/api/witanime/sources?${params.toString()}`, {}, signal);
+}
+
+const witAniListResolveCache = new Map<string, MediaItem | null>();
+
+export async function resolveAniListForTitle(
+  title: string,
+  signal?: AbortSignal
+): Promise<MediaItem | null> {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) return null;
+  const key = cleanTitle.toLowerCase();
+  if (witAniListResolveCache.has(key)) return witAniListResolveCache.get(key) ?? null;
+
+  try {
+    const gql =
+      'query ($search: String!) { Page(page: 1, perPage: 5) { media(search: $search, type: ANIME, isAdult: false, sort: SEARCH_MATCH) { id idMal title { english romaji native userPreferred } format bannerImage coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult nextAiringEpisode { episode airingAt } } } }';
+    const data = await apiJSON(
+      'https://graphql.anilist.co',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ query: gql, variables: { search: cleanTitle } }),
+      },
+      signal
+    );
+    const list = (data?.data?.Page?.media || []).map(normalizeAniList).filter(Boolean) as MediaItem[];
+    const picked = list.find((item) => !isAdultAnimeItem(item) && titleMatchesQuery(item, cleanTitle)) || list[0] || null;
+    witAniListResolveCache.set(key, picked);
+    return picked;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return null;
+  }
 }
 
 export function mergeApiFeedItems(existing: MediaItem[], incoming: MediaItem[]): MediaItem[] {
@@ -617,6 +753,9 @@ function titleMatchesQuery(item: MediaItem, query: string): boolean {
   const titles = Array.isArray(item?.altTitles) ? item.altTitles : [String(item?.title || '')];
   const cleanQuery = String(query || '').trim().toLowerCase();
   if (!cleanQuery) return true;
+  if (/[\u0600-\u06FF]/.test(cleanQuery)) {
+    return titles.some((t) => String(t || '').toLowerCase().includes(cleanQuery));
+  }
   const ignored = new Set(['the', 'a', 'an', 'of', 'and', 'or', 'in', 'on', 'to', 'for', 'with']);
   const terms = cleanQuery
     .normalize('NFKD')
@@ -739,19 +878,47 @@ export async function searchCatalog(
       }))
     : Promise.resolve({ items: [] as MediaItem[], source: '', aniError: '', jikanError: '' });
 
-  const [tmdb, anime] = await Promise.all([tmdbPromise, animePromise]);
+  const witanimePromise = wantsAnime
+    ? fetchWitAnimeCatalog(query, 1, signal).catch(() => [] as MediaItem[])
+    : Promise.resolve([] as MediaItem[]);
 
-  const rawItems = [...tmdb.items, ...anime.items];
+  const [tmdb, anime, witItems] = await Promise.all([tmdbPromise, animePromise, witanimePromise]);
+
+  const rawItems = [...tmdb.items, ...anime.items, ...witItems];
   const unique = new Map<string, MediaItem>();
   for (const item of rawItems) {
     const key = `${item.kind}:${item.title
       .normalize('NFKD')
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ')
       .trim()}`;
     const prev = unique.get(key);
-    if (!prev || item.source === 'AniList' || (item.source === 'Jikan' && prev.source !== 'AniList')) {
+    if (!prev) {
       unique.set(key, item);
+      continue;
+    }
+    if (item.source === 'WitAnime' && prev.source !== 'WitAnime') {
+      unique.set(key, {
+        ...prev,
+        witanimeSlug: item.witanimeSlug || prev.witanimeSlug,
+        witanimeUrl: item.witanimeUrl || prev.witanimeUrl,
+      });
+      continue;
+    }
+    if (prev.source === 'WitAnime' && (item.source === 'AniList' || item.source === 'Jikan')) {
+      unique.set(key, {
+        ...item,
+        witanimeSlug: prev.witanimeSlug,
+        witanimeUrl: prev.witanimeUrl,
+      });
+      continue;
+    }
+    if (item.source === 'AniList' || (item.source === 'Jikan' && prev.source !== 'AniList')) {
+      unique.set(key, {
+        ...item,
+        witanimeSlug: prev.witanimeSlug || item.witanimeSlug,
+        witanimeUrl: prev.witanimeUrl || item.witanimeUrl,
+      });
     }
   }
 
@@ -763,25 +930,39 @@ export async function searchCatalog(
   const finalItems = items.slice(0, 24).map((item, index) => ({ ...item, searchOrder: index }));
   const errors: string[] = [];
   if (tmdb.error) errors.push('TMDB search unavailable.');
-  if (anime.jikanError && (typeFilter === 'Anime' || finalItems.length === 0)) {
-    errors.push('AniList had no matches.');
-  } else if (anime.aniError && (typeFilter === 'Anime' || finalItems.length === 0)) {
+  if (finalItems.length === 0 && anime.jikanError && typeFilter === 'Anime') {
+    errors.push('AniList and WitAnime had no matches.');
+  } else if (finalItems.length === 0 && anime.aniError && typeFilter === 'Anime') {
     errors.push('Anime search unavailable.');
   }
 
   const providerSummary = finalItems.length
     ? [...new Set(finalItems.map((i) => i.source).filter(Boolean))].join(' + ')
     : typeFilter === 'Anime'
-      ? 'AniList'
+      ? 'AniList + WitAnime'
       : typeFilter === 'Film' || typeFilter === 'Series'
         ? 'TMDB'
-        : 'TMDB + AniList';
+        : 'TMDB + AniList + WitAnime';
 
   return { items: finalItems, warnings: errors.join(' '), providerSummary };
 }
 
-export async function fetchAnimeReleasedCount(anilistId: string, signal?: AbortSignal): Promise<number> {
-  if (!/^\d+$/.test(anilistId)) throw new Error('AniList ID is unavailable');
+export async function fetchAnimeReleasedCount(
+  anilistId: string,
+  signal?: AbortSignal,
+  witanimeSlug?: string
+): Promise<number> {
+  if (!/^\d+$/.test(anilistId)) {
+    if (witanimeSlug) {
+      const detail = await fetchWitAnimeDetail(witanimeSlug, signal);
+      if (detail) {
+        const count = Math.max(0, Number(detail.numberOfEpisodes) || detail.episodes.length || 0);
+        animeEpisodeCache.set(`wit:${witanimeSlug}`, count);
+        return count;
+      }
+    }
+    throw new Error('AniList ID is unavailable');
+  }
   if (animeEpisodeCache.has(anilistId)) return animeEpisodeCache.get(anilistId)!;
   const query =
     'query ($id:Int!, $page:Int!) { Media(id:$id,type:ANIME) { id episodes status nextAiringEpisode { episode airingAt } airingSchedule(notYetAired:false,page:$page,perPage:50) { pageInfo { lastPage } nodes { episode airingAt } } } }';
@@ -892,7 +1073,13 @@ const ANILIST_RELATION_PRIORITY: Record<string, number> = {
 };
 
 export async function fetchDetailExtras(item: MediaItem, signal?: AbortSignal): Promise<DetailExtras> {
-  const id = item.kind === 'Anime' ? String(item.anilistId || item.id || '') : String(item.apiId || item.id || '');
+  let id = item.kind === 'Anime' ? String(item.anilistId || item.id || '') : String(item.apiId || item.id || '');
+  if (item.kind === 'Anime' && !/^\d+$/.test(id) && (item.source === 'WitAnime' || item.witanimeSlug)) {
+    const resolved = await resolveAniListForTitle(item.title, signal);
+    if (resolved?.anilistId) {
+      id = String(resolved.anilistId);
+    }
+  }
   const key = `${item.kind}:${item.source}:${id}`;
   if (detailExtrasCache.has(key)) return detailExtrasCache.get(key)!;
 
@@ -1491,7 +1678,7 @@ export const STUDIO_ORIGIN_HUBS: OriginStudioHubConfig[] = [
   { id: 'a24', label: 'A24 Films', subtitle: 'Distinctive independent cinema' },
   { id: 'netflix', label: 'Netflix Originals', subtitle: 'Global streaming hits' },
   { id: 'turkish', label: 'Turkish Drama', subtitle: 'Top Turkish series & cinema' },
-  { id: 'arabic', label: 'Arabic Cinema', subtitle: 'Popular Arab series & films' },
+  { id: 'arabic', label: 'Arabic & WitAnime', subtitle: 'Arab series, films & Arabic-subbed anime' },
 ];
 
 const studioHubCache = new Map<string, MediaItem[]>();
@@ -1581,11 +1768,21 @@ export async function fetchDiscoverHub(hubId: OriginStudioHubId, signal?: AbortS
     ]);
     items = mergeApiFeedItems(tv.slice(0, 12), movies.slice(0, 6));
   } else if (hubId === 'arabic') {
-    const [movies, tv] = await Promise.all([
+    const [moviesRes, tvRes, witRes] = await Promise.allSettled([
       fetchTMDBDiscoverMedia('movie', { with_original_language: 'ar', 'vote_count.gte': '5' }, signal),
       fetchTMDBDiscoverMedia('tv', { with_original_language: 'ar', 'vote_count.gte': '5' }, signal),
+      fetchWitAnimeCatalog('', 1, signal),
     ]);
-    items = mergeApiFeedItems(movies.slice(0, 10), tv.slice(0, 8));
+    const movies = moviesRes.status === 'fulfilled' ? moviesRes.value : [];
+    const tv = tvRes.status === 'fulfilled' ? tvRes.value : [];
+    const wit = witRes.status === 'fulfilled' ? witRes.value : [];
+    const interleaved: MediaItem[] = [];
+    for (let i = 0; i < 8; i++) {
+      if (movies[i]) interleaved.push(movies[i]);
+      if (wit[i]) interleaved.push(wit[i]);
+      if (tv[i]) interleaved.push(tv[i]);
+    }
+    items = mergeApiFeedItems([], interleaved);
   }
 
   const finalItems = items.slice(0, 18);
@@ -1614,6 +1811,9 @@ export async function fetchLanguageDiscover(
   }
   if (kind === 'All' || kind === 'Series') {
     jobs.push(fetchTMDBDiscoverMedia('tv', { with_original_language: langCode, 'vote_count.gte': '5' }, signal));
+  }
+  if (langCode === 'ar' && (kind === 'All' || kind === 'Anime')) {
+    jobs.push(fetchWitAnimeCatalog('', 1, signal));
   }
   const results = await Promise.allSettled(jobs);
   let combined: MediaItem[] = [];

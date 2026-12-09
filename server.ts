@@ -4,6 +4,11 @@ import http from 'http';
 import path from 'path';
 import dotenv from 'dotenv';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
+import {
+  handleWitAnimeAnimeRequest,
+  handleWitAnimeCatalogRequest,
+  handleWitAnimeSourcesRequest,
+} from './server/witanimeProxy.ts';
 
 dotenv.config();
 
@@ -33,6 +38,12 @@ app.get('/api/subtitles', async (req, res) => {
   }
 });
 
+app.options('/api/subtitles/file', (_req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.status(204).end();
+});
+
 app.get('/api/subtitles/file', async (req, res) => {
   try {
     const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
@@ -43,6 +54,36 @@ app.get('/api/subtitles/file', async (req, res) => {
     await sendWebResponse(res, webRes);
   } catch {
     res.status(500).json({ error: 'Failed to fetch subtitle file.' });
+  }
+});
+
+app.get('/api/witanime/catalog', async (req, res) => {
+  try {
+    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
+    const webRes = await handleWitAnimeCatalogRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to fetch WitAnime catalog.' });
+  }
+});
+
+app.get('/api/witanime/anime', async (req, res) => {
+  try {
+    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
+    const webRes = await handleWitAnimeAnimeRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to fetch WitAnime anime details.' });
+  }
+});
+
+app.get('/api/witanime/sources', async (req, res) => {
+  try {
+    const url = new URL(req.originalUrl, `http://127.0.0.1:${PORT}`);
+    const webRes = await handleWitAnimeSourcesRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to resolve WitAnime sources.' });
   }
 });
 

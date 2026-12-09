@@ -1,15 +1,97 @@
+import cascadeLayers from '@csstools/postcss-cascade-layers';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import type { AcceptedPlugin, Plugin as PostcssPlugin } from 'postcss';
+import postcssPresetEnv from 'postcss-preset-env';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const smartTvWhereFlattenPlugin = (): PostcssPlugin => ({
+  postcssPlugin: 'smart-tv-where-flatten',
+  Rule(rule) {
+    if (!rule.selector.includes(':where(')) return;
+    rule.selector = rule.selector
+      .replace(/:where\(:not\(\[hidden="until-found"\]\)\)/g, ':not([hidden="until-found"])')
+      .replace(/:where\(/g, ':is(');
+  },
+});
+
+const smartTvColorFallbackPlugin = (): PostcssPlugin => ({
+  postcssPlugin: 'smart-tv-color-fallback',
+  Declaration(decl) {
+    const val = decl.value;
+    if (!val || (!val.includes('oklch(') && !val.includes('oklab(') && !val.includes('color-mix('))) {
+      return;
+    }
+    const parent = decl.parent;
+    if (!parent || parent.type !== 'rule') return;
+    // Skip declarations already gated inside @supports (color: color-mix(...))
+    const grandparent = parent.parent;
+    if (
+      grandparent &&
+      grandparent.type === 'atrule' &&
+      grandparent.name === 'supports' &&
+      grandparent.params.includes('color-mix(')
+    ) {
+      return;
+    }
+    // Skip if a preceding sibling declaration in the same rule already provides a non-modern fallback
+    const hasPrecedingFallback = parent.nodes.some(
+      (node) =>
+        node !== decl &&
+        node.type === 'decl' &&
+        node.prop === decl.prop &&
+        !node.value.includes('oklch(') &&
+        !node.value.includes('oklab(') &&
+        !node.value.includes('color-mix(')
+    );
+    if (hasPrecedingFallback) return;
+
+    const lowerProp = decl.prop.toLowerCase();
+    let fallback: string | null = null;
+    if (val.includes('var(--color-white)')) {
+      fallback = lowerProp === 'color' ? '#f3f1f1' : '#121214';
+    } else if (val.includes('var(--color-black)')) {
+      fallback = '#09090b';
+    } else if (val.includes('e11d48') || val.includes('fb7185') || val.includes('e0444b')) {
+      fallback = '#e0444b';
+    } else if (lowerProp === 'background-color') {
+      fallback = '#121214';
+    } else if (lowerProp === 'color') {
+      fallback = '#f3f1f1';
+    } else if (lowerProp === 'border-color' || lowerProp === 'outline-color') {
+      fallback = '#27272a';
+    }
+    if (fallback) {
+      decl.cloneBefore({ value: fallback });
+    }
+  },
+});
+
 export default defineConfig(() => {
+  const postcssPlugins: AcceptedPlugin[] = [
+    smartTvWhereFlattenPlugin(),
+    cascadeLayers() as AcceptedPlugin,
+    postcssPresetEnv({
+      stage: 2,
+      browsers: 'chrome >= 79',
+      autoprefixer: { overrideBrowserslist: ['chrome >= 79'] },
+      features: {
+        'cascade-layers': false,
+        'oklab-function': true,
+        'is-pseudo-class': true,
+        'logical-properties-and-values': true,
+      },
+    }) as AcceptedPlugin,
+    smartTvColorFallbackPlugin(),
+  ];
+
   return {
     plugins: [
       react(),
-      tailwindcss(),
+      tailwindcss({ optimize: false }),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg', 'icon-maskable.svg'],
@@ -136,7 +218,15 @@ export default defineConfig(() => {
         },
       },
     ],
+    css: {
+      postcss: {
+        plugins: postcssPlugins,
+      },
+    },
     build: {
+      target: 'chrome79',
+      cssMinify: 'esbuild' as const,
+      cssTarget: 'chrome79',
       rolldownOptions: {
         output: {
           manualChunks(id: string) {

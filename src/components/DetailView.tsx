@@ -123,7 +123,8 @@ export const DetailView: React.FC<DetailViewProps> = ({
   const isFilmLike = item.kind === 'Film' || (item.kind === 'Anime' && item.format === 'MOVIE');
   const numericApiId = /^\d+$/.test(String(item.apiId || item.id || ''));
   const numericAnimeId = /^\d+$/.test(String(item.anilistId || (item.source === 'AniList' ? item.id : '') || ''));
-  const canPlay = item.kind === 'Anime' ? numericAnimeId : item.source === 'TMDB' && numericApiId;
+  const hasWitAnime = item.source === 'WitAnime' || Boolean(item.witanimeSlug);
+  const canPlay = item.kind === 'Anime' ? numericAnimeId || hasWitAnime : item.source === 'TMDB' && numericApiId;
 
   const resumeSeason = Math.max(1, Number(progress?.season) || 1);
   const resumeEpisode = Math.max(1, Number(progress?.episode) || 1);
@@ -203,10 +204,11 @@ export const DetailView: React.FC<DetailViewProps> = ({
           }
           setEpStatus(seasonEps.length ? '' : 'No released episodes are listed for this season yet.');
         } else if (item.kind === 'Anime') {
+          const slug = item.witanimeSlug || (item.source === 'WitAnime' ? String(item.id || '') : '');
           setSeasons([]);
-          setEpStatus('Checking AniList release schedule…');
+          setEpStatus(slug && !item.anilistId ? 'Checking WitAnime episode list…' : 'Checking AniList release schedule…');
           const anilistId = String(item.anilistId || (item.source === 'AniList' ? item.id : '') || '');
-          const count = await fetchAnimeReleasedCount(anilistId, controller.signal);
+          const count = await fetchAnimeReleasedCount(anilistId, controller.signal, slug);
           if (cancelled) return;
           const animeList = Array.from({ length: count }, (_, idx) => idx + 1);
           setEpisodes(animeList);
@@ -244,7 +246,8 @@ export const DetailView: React.FC<DetailViewProps> = ({
     setExtrasError(false);
 
     const id = item.kind === 'Anime' ? String(item.anilistId || item.id || '') : String(item.apiId || item.id || '');
-    if (!/^\d+$/.test(id) || (item.kind !== 'Anime' && item.source !== 'TMDB')) {
+    const isWit = item.kind === 'Anime' && (item.source === 'WitAnime' || Boolean(item.witanimeSlug));
+    if (!isWit && (!/^\d+$/.test(id) || (item.kind !== 'Anime' && item.source !== 'TMDB'))) {
       setExtrasLoading(false);
       return;
     }

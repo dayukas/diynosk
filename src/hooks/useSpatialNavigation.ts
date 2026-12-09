@@ -82,7 +82,245 @@ function getFocusableCandidates(scopeRoot: HTMLElement, activeEl: HTMLElement | 
   return candidates;
 }
 
-type Direction = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
+export type InputMode = 'pointer' | 'keyboard';
+export type Direction = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
+
+export interface FocusSnapshot {
+  activeElement: HTMLElement | null;
+  activeCard: HTMLElement | null;
+  inputMode: InputMode;
+}
+
+export class FocusManager {
+  private activeElement: HTMLElement | null = null;
+  private activeCard: HTMLElement | null = null;
+  private inputMode: InputMode = 'pointer';
+  private lastArrowAt = 0;
+  private scrollRaf = 0;
+  private listeners = new Set<(snapshot: FocusSnapshot) => void>();
+
+  public getState(): FocusSnapshot {
+    return {
+      activeElement: this.activeElement,
+      activeCard: this.activeCard,
+      inputMode: this.inputMode,
+    };
+  }
+
+  public getInputMode(): InputMode {
+    return this.inputMode;
+  }
+
+  public getFocusedCard(): HTMLElement | null {
+    return this.activeCard;
+  }
+
+  public getFocusedElement(): HTMLElement | null {
+    return this.activeElement;
+  }
+
+  public subscribe(listener: (snapshot: FocusSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    const snapshot = this.getState();
+    this.listeners.forEach((listener) => {
+      try {
+        listener(snapshot);
+      } catch {
+        // Ignore subscriber errors so focus tracking never stalls navigation
+      }
+    });
+  }
+
+  public setInputMode(mode: InputMode): void {
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (root && root.getAttribute('data-input-mode') !== mode) {
+      root.setAttribute('data-input-mode', mode);
+    }
+
+    if (this.inputMode === mode) return;
+    this.inputMode = mode;
+
+    if (mode === 'pointer') {
+      this.clearHighlight();
+      return;
+    }
+
+    if (typeof document !== 'undefined') {
+      const current = document.activeElement;
+      if (
+        current instanceof HTMLElement &&
+        current !== document.body &&
+        current !== document.documentElement
+      ) {
+        this.syncFocus(current, { scroll: false });
+        return;
+      }
+    }
+
+    this.notify();
+  }
+
+  public clearHighlight(): void {
+    if (this.activeElement) {
+      this.activeElement.removeAttribute('data-tv-focused');
+    }
+    if (this.activeCard) {
+      this.activeCard.removeAttribute('data-tv-focused');
+    }
+    const hadActive = this.activeElement !== null || this.activeCard !== null;
+    this.activeElement = null;
+    this.activeCard = null;
+    if (hadActive) {
+      this.notify();
+    }
+  }
+
+  public syncFocus(target: HTMLElement | null, options?: { scroll?: boolean }): void {
+    if (
+      !target ||
+      !target.isConnected ||
+      target === document.body ||
+      target === document.documentElement
+    ) {
+      this.clearHighlight();
+      return;
+    }
+
+    const nextCard = target.closest<HTMLElement>('[data-spatial-card="true"]');
+
+    if (this.activeElement && this.activeElement !== target) {
+      this.activeElement.removeAttribute('data-tv-focused');
+    }
+    if (this.activeCard && this.activeCard !== nextCard) {
+      this.activeCard.removeAttribute('data-tv-focused');
+    }
+
+    this.activeElement = target;
+    this.activeCard = nextCard;
+
+    if (this.inputMode === 'keyboard') {
+      if (nextCard) {
+        if (target === nextCard) {
+          nextCard.setAttribute('data-tv-focused', 'true');
+        } else {
+          nextCard.removeAttribute('data-tv-focused');
+          target.setAttribute('data-tv-focused', 'true');
+        }
+      } else {
+        target.setAttribute('data-tv-focused', 'true');
+      }
+
+      if (options?.scroll !== false && typeof target.scrollIntoView === 'function') {
+        this.scheduleScrollIntoView(target);
+      }
+    } else {
+      target.removeAttribute('data-tv-focused');
+      if (nextCard) {
+        nextCard.removeAttribute('data-tv-focused');
+      }
+    }
+
+    this.notify();
+  }
+
+  private scheduleScrollIntoView(target: HTMLElement): void {
+    if (this.scrollRaf) {
+      window.cancelAnimationFrame(this.scrollRaf);
+      this.scrollRaf = 0;
+    }
+
+    const inHorizontalRail = Boolean(target.closest('[data-tv-rail="true"]'));
+    const rapidNav = performance.now() - this.lastArrowAt < 200;
+
+    this.scrollRaf = window.requestAnimationFrame(() => {
+      this.scrollRaf = 0;
+      if (!target.isConnected) return;
+      target.scrollIntoView({
+        behavior: rapidNav || inHorizontalRail ? 'auto' : 'smooth',
+        block: 'nearest',
+        inline: inHorizontalRail ? 'center' : 'nearest',
+      });
+    });
+  }
+
+  public focusElement(target: HTMLElement, options?: { scroll?: boolean }): boolean {
+    if (!target || !target.isConnected) return false;
+    this.setInputMode('keyboard');
+    target.focus({ preventScroll: true });
+    this.syncFocus(target, options);
+    return true;
+  }
+
+  public focusInitialInScope(scopeRoot: HTMLElement = getActiveScopeRoot()): boolean {
+    const initialMarker = scopeRoot.querySelector<HTMLElement>('[data-tv-initial="true"]');
+    const currentPageMarker = scopeRoot.querySelector<HTMLElement>('[aria-current="page"]');
+    const firstCard = scopeRoot.querySelector<HTMLElement>('[data-spatial-card="true"]');
+
+    let initial: HTMLElement | null = null;
+    if (initialMarker && isElementVisibleQuick(initialMarker)) {
+      initial = initialMarker;
+    } else if (currentPageMarker && isElementVisibleQuick(currentPageMarker)) {
+      initial = currentPageMarker;
+    } else if (firstCard && isElementVisibleQuick(firstCard)) {
+      initial = firstCard;
+    } else {
+      initial = getFocusableCandidates(scopeRoot, null)[0]?.el ?? null;
+    }
+
+    if (!initial) return false;
+    return this.focusElement(initial);
+  }
+
+  public navigate(direction: Direction): boolean {
+    this.lastArrowAt = performance.now();
+    const scopeRoot = getActiveScopeRoot();
+    const docActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let current = docActive;
+
+    if (
+      !current ||
+      current === document.body ||
+      current === document.documentElement ||
+      !scopeRoot.contains(current)
+    ) {
+      if (
+        this.activeElement &&
+        this.activeElement.isConnected &&
+        scopeRoot.contains(this.activeElement) &&
+        isElementVisibleQuick(this.activeElement)
+      ) {
+        this.focusElement(this.activeElement);
+        current = this.activeElement;
+      } else {
+        return this.focusInitialInScope(scopeRoot);
+      }
+    }
+
+    const candidates = getFocusableCandidates(scopeRoot, current);
+    if (candidates.length === 0) return false;
+
+    const nextEl = findBestCandidate(current, candidates, direction);
+    if (!nextEl) return false;
+
+    return this.focusElement(nextEl);
+  }
+
+  public reset(): void {
+    if (this.scrollRaf && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.scrollRaf);
+      this.scrollRaf = 0;
+    }
+    this.clearHighlight();
+  }
+}
+
+export const focusManager = new FocusManager();
 
 function findBestCandidate(
   current: HTMLElement,
@@ -157,30 +395,24 @@ export function useSpatialNavigation(
 ) {
   useEffect(() => {
     const root = document.documentElement;
-    if (!root.getAttribute('data-input-mode')) {
-      root.setAttribute('data-input-mode', 'pointer');
-    }
-
-    let lastArrowTs = 0;
+    const initialMode: InputMode =
+      root.getAttribute('data-input-mode') === 'keyboard' ? 'keyboard' : 'pointer';
+    focusManager.setInputMode(initialMode);
 
     const markPointer = () => {
-      root.setAttribute('data-input-mode', 'pointer');
+      focusManager.setInputMode('pointer');
     };
 
     const onFocusIn = (e: FocusEvent) => {
-      if (root.getAttribute('data-input-mode') !== 'keyboard') return;
-      const target = e.target as HTMLElement | null;
-      if (!target || typeof target.scrollIntoView !== 'function') return;
-      if (target === document.body || target === document.documentElement) return;
-      const inHorizontalRail = Boolean(target.closest('[data-tv-rail="true"]'));
-      const rapidNav = performance.now() - lastArrowTs < 200;
-      requestAnimationFrame(() => {
-        target.scrollIntoView({
-          behavior: rapidNav || inHorizontalRail ? 'auto' : 'smooth',
-          block: 'nearest',
-          inline: inHorizontalRail ? 'center' : 'nearest',
-        });
-      });
+      if (focusManager.getInputMode() !== 'keyboard') return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      focusManager.syncFocus(target);
+    };
+
+    const onFocusOut = (e: FocusEvent) => {
+      if (!e.relatedTarget) {
+        focusManager.clearHighlight();
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -191,7 +423,7 @@ export function useSpatialNavigation(
         key === 'ColorF0Red' ||
         key === 'Guide'
       ) {
-        root.setAttribute('data-input-mode', 'keyboard');
+        focusManager.setInputMode('keyboard');
         onTvRemoteActivate?.();
         return;
       }
@@ -210,7 +442,7 @@ export function useSpatialNavigation(
         key === 'XF86Back';
 
       if (isNavKey) {
-        root.setAttribute('data-input-mode', 'keyboard');
+        focusManager.setInputMode('keyboard');
       }
 
       if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
@@ -240,8 +472,6 @@ export function useSpatialNavigation(
         return;
       }
 
-      lastArrowTs = performance.now();
-
       // Preserve native caret/number/dropdown behavior inside form controls
       if (activeEl instanceof HTMLTextAreaElement) return;
       if (activeEl instanceof HTMLSelectElement && (key === 'ArrowUp' || key === 'ArrowDown')) return;
@@ -257,28 +487,8 @@ export function useSpatialNavigation(
         }
       }
 
-      const scopeRoot = getActiveScopeRoot();
-
-      // If focus isn't inside an active control yet, focus the primary anchor in the current view
-      if (!activeEl || activeEl === document.body || activeEl === document.documentElement || !scopeRoot.contains(activeEl)) {
-        const initial =
-          scopeRoot.querySelector<HTMLElement>('[data-tv-initial="true"]') ||
-          scopeRoot.querySelector<HTMLElement>('[aria-current="page"]') ||
-          getFocusableCandidates(scopeRoot, null)[0]?.el;
-        if (initial) {
-          e.preventDefault();
-          initial.focus({ preventScroll: true });
-        }
-        return;
-      }
-
-      const candidates = getFocusableCandidates(scopeRoot, activeEl);
-      if (candidates.length === 0) return;
-
-      const nextEl = findBestCandidate(activeEl, candidates, key);
-      if (nextEl) {
+      if (focusManager.navigate(key)) {
         e.preventDefault();
-        nextEl.focus({ preventScroll: true });
       }
     };
 
@@ -286,6 +496,7 @@ export function useSpatialNavigation(
     window.addEventListener('mousedown', markPointer, { passive: true });
     window.addEventListener('touchstart', markPointer, { passive: true });
     document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
@@ -293,7 +504,9 @@ export function useSpatialNavigation(
       window.removeEventListener('mousedown', markPointer);
       window.removeEventListener('touchstart', markPointer);
       document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
       window.removeEventListener('keydown', onKeyDown);
+      focusManager.reset();
     };
   }, [onBackNavigate, onTvRemoteActivate]);
 }

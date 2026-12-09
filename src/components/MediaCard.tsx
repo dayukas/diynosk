@@ -98,7 +98,9 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
 
   const isPlayable =
     item.kind === 'Anime'
-      ? /^\d+$/.test(String(item.anilistId || (item.source === 'AniList' ? item.id : '') || ''))
+      ? /^\d+$/.test(String(item.anilistId || (item.source === 'AniList' ? item.id : '') || '')) ||
+        item.source === 'WitAnime' ||
+        Boolean(item.witanimeSlug)
       : item.source === 'TMDB' && /^\d+$/.test(String(item.apiId || item.id || ''));
 
   const handleCardClick = () => {
@@ -148,6 +150,8 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
           }`}
         >
           <svg
+            width={isTwoDigitRank ? 114 : 74}
+            height={140}
             viewBox={isTwoDigitRank ? '0 0 134 130' : '0 0 84 130'}
             className="block h-[112px] sm:h-[140px] xl:h-[156px] 2xl:h-[172px] w-full overflow-visible"
           >

@@ -1,0 +1,81 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep cinema background -->
+    <path
+        android:fillColor="#09090b"
+        android:pathData="M0,0 L320,0 L320,180 L0,180 Z" />
+    <!-- Subtle crimson atmospheric glow panel -->
+    <path
+        android:fillColor="#180a12"
+        android:pathData="M0,18 L320,0 L320,162 L0,180 Z"
+        android:fillAlpha="0.85" />
+    <!-- Top and bottom hairline accent bars -->
+    <path
+        android:fillColor="#e11d48"
+        android:pathData="M0,0 L320,0 L320,3 L0,3 Z" />
+    <path
+        android:fillColor="#9f1239"
+        android:pathData="M0,177 L320,177 L320,180 L0,180 Z" />
+    <!-- Center emblem plate -->
+    <path
+        android:fillColor="#121216"
+        android:pathData="M40,42 L280,42 C286,42 290,46 290,52 L290,128 C290,134 286,138 280,138 L40,138 C34,138 30,134 30,128 L30,52 C30,46 34,42 40,42 Z"
+        android:fillAlpha="0.88" />
+    <!-- Emblem stroke highlight -->
+    <path
+        android:fillColor="#e11d48"
+        android:pathData="M40,42 L280,42 L280,44 L40,44 Z"
+        android:fillAlpha="0.65" />
+    <!-- DIYNOSK demon-crest icon (left) -->
+    <path
+        android:fillColor="#e11d48"
+        android:pathData="M78,68.6 L85.5,65.9 C92.3,63.2 97.0,58.4 99.8,53.3 C104.5,63.2 103.5,74.1 97.4,81.6 L100.8,84.3 L93.0,98.9 L83.4,111.2 L78,115.2 L72.6,111.2 L63.0,98.9 L55.2,84.3 L58.6,81.6 C52.5,74.1 51.5,63.2 56.2,53.3 C59.0,58.4 63.7,63.2 70.5,65.9 Z" />
+    <path
+        android:fillColor="#09090d"
+        android:pathData="M78,71.4 L85.5,68.8 C91.3,66.2 95.0,63.2 97.2,59.1 C100.3,66.6 99.1,74.4 93.3,80.5 L97.2,83.9 L90.4,97.2 L81.9,108.3 L78,111.3 L74.1,108.3 L65.6,97.2 L58.8,83.9 L62.7,80.5 C56.9,74.4 55.7,66.6 58.8,59.1 C61.0,63.2 64.7,66.2 70.5,68.8 Z" />
+    <path
+        android:fillColor="#fb7185"
+        android:pathData="M78,73.8 L80.0,78.2 L78,81.6 L76.0,78.2 Z" />
+    <path
+        android:fillColor="#ff2a4b"
+        android:pathData="M65.4,85.3 L74.4,89.4 L71.5,92.0 L66.4,88.9 Z" />
+    <path
+        android:fillColor="#ff2a4b"
+        android:pathData="M90.6,85.3 L81.6,89.4 L84.5,92.0 L89.6,88.9 Z" />
+    <!-- Geometric wordmark: D I Y N O S K -->
+    <!-- D -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M118,68 L131,68 C137,68 140,71 140,77 L140,95 C140,101 137,104 131,104 L118,104 Z M123.5,73.5 L123.5,98.5 L130,98.5 C133,98.5 134.5,97 134.5,94 L134.5,78 C134.5,75 133,73.5 130,73.5 Z" />
+    <!-- I -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M146,68 L151.5,68 L151.5,104 L146,104 Z" />
+    <!-- Y -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M156,68 L162,68 L167.5,82 L173,68 L179,68 L170.2,88 L170.2,104 L164.8,104 L164.8,88 Z" />
+    <!-- N -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M183,68 L188.5,68 L199,92 L199,68 L204.5,68 L204.5,104 L199,104 L188.5,80 L188.5,104 L183,104 Z" />
+    <!-- O -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M216,68 L225,68 C230,68 233,71 233,76 L233,96 C233,101 230,104 225,104 L216,104 C211,104 208,101 208,96 L208,76 C208,71 211,68 216,68 Z M216.5,73.5 C214.5,73.5 213.5,74.5 213.5,76.5 L213.5,95.5 C213.5,97.5 214.5,98.5 216.5,98.5 L224.5,98.5 C226.5,98.5 227.5,97.5 227.5,95.5 L227.5,76.5 C227.5,74.5 226.5,73.5 224.5,73.5 Z" />
+    <!-- S -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M242,68 L255,68 L255,73.5 L243.5,73.5 C242,73.5 241.5,74.5 241.5,76 L241.5,81 C241.5,82.5 242,83 243.5,83 L251,83 C255,83 257,85 257,89 L257,98 C257,102 255,104 251,104 L237,104 L237,98.5 L249.5,98.5 C251,98.5 251.5,97.5 251.5,96 L251.5,90.5 C251.5,89 251,88.5 249.5,88.5 L242,88.5 C238,88.5 236,86.5 236,82.5 L236,74 C236,70 238,68 242,68 Z" />
+    <!-- K -->
+    <path
+        android:fillColor="#f3f1f1"
+        android:pathData="M261,68 L266.5,68 L266.5,83 L276.5,68 L283,68 L272,85 L283.5,104 L276.5,104 L266.5,87.5 L266.5,104 L261,104 Z" />
+    <!-- Crimson underline bar below wordmark -->
+    <path
+        android:fillColor="#e11d48"
+        android:pathData="M118,113 L184,113 L184,116.5 L118,116.5 Z" />
+</vector>

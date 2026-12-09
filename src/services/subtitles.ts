@@ -8,7 +8,7 @@ export interface ExternalSubtitleTrack {
   releaseName: string;
   url: string;
   lang: 'ar';
-  source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie' | 'Local file';
+  source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie' | 'WitAnime' | 'Local file';
   qualityScore?: number;
   isAi?: boolean;
   matchPercent?: number;
@@ -255,6 +255,30 @@ async function resolveImdbTarget(
   return null;
 }
 
+const malIdCache = new Map<string, string>();
+
+export async function resolveAnimeMalId(
+  anilistId: string | number | undefined,
+  signal?: AbortSignal
+): Promise<string> {
+  const cleanId = String(anilistId || '').trim();
+  if (!/^\d+$/.test(cleanId)) return '';
+  if (malIdCache.has(cleanId)) return malIdCache.get(cleanId) || '';
+  try {
+    const aniZip = await fetchJSON<any>(
+      `https://api.ani.zip/mappings?anilist_id=${encodeURIComponent(cleanId)}`,
+      signal
+    );
+    const mal = String(aniZip?.mappings?.mal_id || '').trim();
+    const valid = /^\d+$/.test(mal) ? mal : '';
+    malIdCache.set(cleanId, valid);
+    return valid;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return '';
+  }
+}
+
 function scoreOpenSubtitlesItem(item: any): number {
   const fmt = String(item?.releaseFormat || '').toLowerCase();
   const rel = `${item?.movieReleaseName || ''} ${item?.subtitleFileName || ''}`.toLowerCase();
@@ -321,21 +345,29 @@ async function queryProxyArabicTracks(
   season: number,
   episode: number,
   signal?: AbortSignal,
-  opts?: { tmdbId?: string; absEpisode?: number }
+  opts?: { tmdbId?: string; absEpisode?: number; title?: string; witanimeSlug?: string; typeOverride?: 'anime' }
 ): Promise<ExternalSubtitleTrack[]> {
   if (typeof window !== 'undefined' && typeof fetch === 'function') {
     try {
       const params = new URLSearchParams({
-        imdbId,
-        type: isMovie ? 'movie' : 'series',
+        type: opts?.typeOverride || (isMovie ? 'movie' : 'series'),
         season: String(season),
         episode: String(episode),
       });
+      if (/^tt\d+$/.test(imdbId)) {
+        params.set('imdbId', imdbId);
+      }
       if (opts?.tmdbId && /^\d+$/.test(opts.tmdbId)) {
         params.set('tmdbId', opts.tmdbId);
       }
       if (!isMovie && opts?.absEpisode && opts.absEpisode > 0) {
         params.set('absEpisode', String(opts.absEpisode));
+      }
+      if (opts?.title) {
+        params.set('title', opts.title);
+      }
+      if (opts?.witanimeSlug) {
+        params.set('witanimeSlug', opts.witanimeSlug);
       }
       const res = await fetch(`/api/subtitles?${params.toString()}`, { signal });
       if (res.ok) {
@@ -349,7 +381,7 @@ async function queryProxyArabicTracks(
     }
   }
 
-  return queryOpenSubtitlesArabic(isMovie, imdbId, season, episode, signal);
+  return /^tt\d+$/.test(imdbId) ? queryOpenSubtitlesArabic(isMovie, imdbId, season, episode, signal) : [];
 }
 
 function mergeAndSortArabicTracks(lists: ExternalSubtitleTrack[][]): ExternalSubtitleTrack[] {
@@ -386,15 +418,31 @@ export async function fetchArabicSubtitleBundle(
 ): Promise<SubtitleFetchBundle> {
   const ep = Math.max(1, Number(title.episode) || 1);
   const season = Math.max(1, Number(title.season) || 1);
-  const key = [title.kind, title.apiId, title.anilistId, title.format, season, ep].join(':');
+  const key = [title.kind, title.apiId, title.anilistId, title.witanimeSlug || '', title.format, season, ep].join(':');
   if (trackListCache.has(key)) return trackListCache.get(key)!;
 
   const target = await resolveImdbTarget(title, signal);
-  if (!target) return { tracks: [], runtimeSeconds: 0 };
+  if (!target) {
+    if (title.kind === 'Anime' && (title.witanimeSlug || title.title)) {
+      const witTracks = await queryProxyArabicTracks(false, '', 1, ep, signal, {
+        absEpisode: ep,
+        title: title.title,
+        witanimeSlug: title.witanimeSlug,
+        typeOverride: 'anime',
+      });
+      const bundle = { tracks: witTracks, runtimeSeconds: title.format === 'MOVIE' ? 5400 : 1440 };
+      trackListCache.set(key, bundle);
+      return bundle;
+    }
+    return { tracks: [], runtimeSeconds: 0 };
+  }
 
   const primaryOpts = {
     tmdbId: target.tmdbId,
     absEpisode: !target.isMovie && title.kind === 'Anime' ? ep : undefined,
+    title: title.title,
+    witanimeSlug: title.witanimeSlug,
+    typeOverride: title.kind === 'Anime' ? ('anime' as const) : undefined,
   };
 
   let tracks: ExternalSubtitleTrack[] = [];
@@ -457,7 +505,13 @@ export async function fetchArabicSubtitleBundle(
         tmdbAlt.season,
         tmdbAlt.episode,
         signal,
-        { tmdbId: tmdbAlt.tmdbId, absEpisode: ep }
+        {
+          tmdbId: tmdbAlt.tmdbId,
+          absEpisode: ep,
+          title: strippedTitle || title.title,
+          witanimeSlug: title.witanimeSlug,
+          typeOverride: 'anime',
+        }
       );
     }
   }
