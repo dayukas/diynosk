@@ -343,26 +343,37 @@ export async function fetchWitAnimeCatalog(
 
     const combined: WitAnimeCatalogEntry[] = [];
     const seen = new Set<string>();
-    if (homeRes.status === 'fulfilled' && homeRes.value.ok) {
-      fetchedOk = true;
-      const homeHtml = await homeRes.value.text();
-      for (const entry of parseHomepageCardsFromHtml(homeHtml)) {
-        if (!seen.has(entry.slug)) {
-          seen.add(entry.slug);
-          combined.push(entry);
-        }
-      }
-    }
-    if (browseRes.status === 'fulfilled' && browseRes.value.ok) {
-      fetchedOk = true;
-      if (combined.length < 18) {
-        const browseHtml = await browseRes.value.text();
-        for (const entry of parseBrowseCardsFromHtml(browseHtml)) {
+    if (homeRes.status === 'fulfilled') {
+      lastStatusCode = homeRes.value.status;
+      if (homeRes.value.ok) {
+        fetchedOk = true;
+        const homeHtml = await homeRes.value.text();
+        for (const entry of parseHomepageCardsFromHtml(homeHtml)) {
           if (!seen.has(entry.slug)) {
             seen.add(entry.slug);
             combined.push(entry);
           }
         }
+      } else if (homeRes.value.status === 429 || homeRes.value.status === 403 || homeRes.value.status >= 500) {
+        rateLimited = true;
+      }
+    }
+    if (browseRes.status === 'fulfilled') {
+      if (!fetchedOk) lastStatusCode = browseRes.value.status;
+      if (browseRes.value.ok) {
+        fetchedOk = true;
+        rateLimited = false;
+        if (combined.length < 18) {
+          const browseHtml = await browseRes.value.text();
+          for (const entry of parseBrowseCardsFromHtml(browseHtml)) {
+            if (!seen.has(entry.slug)) {
+              seen.add(entry.slug);
+              combined.push(entry);
+            }
+          }
+        }
+      } else if (!fetchedOk && (browseRes.value.status === 429 || browseRes.value.status === 403 || browseRes.value.status >= 500)) {
+        rateLimited = true;
       }
     }
     items = combined;
@@ -773,7 +784,12 @@ async function unwrapDotplayDirectUrl(dotplayEmbedUrl: string, refererOrigin: st
   const data = (await apiRes.json()) as { success?: boolean; video_url?: string };
   if (!data?.success || !data?.video_url) return '';
 
-  const decoded = decodeBase64Utf8(data.video_url).split('|')[0]?.trim() || '';
+  let decoded = '';
+  try {
+    decoded = decodeBase64Utf8(data.video_url).split('|')[0]?.trim() || '';
+  } catch {
+    return '';
+  }
   return isSafeExternalHttpsUrl(decoded) ? decoded : '';
 }
 
@@ -1832,9 +1848,8 @@ export async function resolveWitAnimeSources(opts: {
           targetUrl = new URL(targetUrl, WITANIME_BASE_URL).href;
         }
         if (!targetUrl || !isSafeExternalHttpsUrl(targetUrl)) continue;
-        if (targetUrl.startsWith(WITANIME_BASE_URL)) continue;
-
         const parsedTarget = new URL(targetUrl);
+        if (parsedTarget.hostname === 'witanime.site' || parsedTarget.hostname.endsWith('.witanime.site')) continue;
         if (isYonaPlayHost(parsedTarget.hostname)) {
           const yonaResolved = await unwrapYonaPlayEmbed(targetUrl).catch(() => []);
           if (yonaResolved.length > 0) {

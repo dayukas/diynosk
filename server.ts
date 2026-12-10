@@ -4,6 +4,11 @@ import http from 'http';
 import path from 'path';
 import dotenv from 'dotenv';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
+import {
+  handleWitAnimeAnimeRequest,
+  handleWitAnimeCatalogRequest,
+  handleWitAnimeSourcesRequest,
+} from './server/witanimeProxy.ts';
 
 dotenv.config();
 
@@ -39,6 +44,13 @@ app.use((req, res, next) => {
   next();
 });
 
+app.options('/api/*', (_req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.status(204).end();
+});
+
 app.get('/api/subtitles', async (req, res) => {
   const url = parseLocalRequestUrl(req);
   if (!url) {
@@ -70,6 +82,48 @@ app.get('/api/subtitles/file', async (req, res) => {
     await sendWebResponse(res, webRes);
   } catch {
     res.status(500).json({ error: 'Failed to fetch subtitle file.' });
+  }
+});
+
+app.get('/api/witanime/catalog', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
+    const webRes = await handleWitAnimeCatalogRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to load WitAnime catalog.' });
+  }
+});
+
+app.get('/api/witanime/anime', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
+    const webRes = await handleWitAnimeAnimeRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to load WitAnime anime details.' });
+  }
+});
+
+app.get('/api/witanime/sources', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
+    const webRes = await handleWitAnimeSourcesRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ error: 'Failed to load WitAnime stream sources.' });
   }
 });
 

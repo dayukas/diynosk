@@ -162,7 +162,7 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net)\/.*/i,
+              urlPattern: /^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net|images\.witanime\.site)\/.*/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'media-artwork-cache',

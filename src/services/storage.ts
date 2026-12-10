@@ -245,11 +245,19 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
         continueProgress[key] = {
           title: String(rec.title || key).trim().slice(0, 300),
           kind,
-          source: rec.source === 'TMDB' || rec.source === 'AniList' || rec.source === 'Jikan' ? rec.source : '',
+          source:
+            rec.source === 'TMDB' ||
+            rec.source === 'AniList' ||
+            rec.source === 'Jikan' ||
+            rec.source === 'WitAnime'
+              ? rec.source
+              : '',
           id: String(rec.id || '').slice(0, 64),
           apiId: String(rec.apiId || '').slice(0, 64),
           anilistId: String(rec.anilistId || '').slice(0, 64),
           malId: String(rec.malId || '').slice(0, 64),
+          witanimeSlug: typeof rec.witanimeSlug === 'string' ? rec.witanimeSlug.slice(0, 128) : undefined,
+          witanimeUrl: typeof rec.witanimeUrl === 'string' ? rec.witanimeUrl.slice(0, 500) : undefined,
           format: String(rec.format || '').slice(0, 32),
           year: String(rec.year || '').slice(0, 16),
           rating: String(rec.rating || '').slice(0, 16),

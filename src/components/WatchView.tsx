@@ -116,6 +116,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
     return firstEnabled || candidate;
   }, [currentTitle.sourceProvider, currentTitle.kind, disabledServerSet]);
 
+  const titleIdentity = [
+    currentTitle.kind,
+    currentTitle.apiId || currentTitle.witanimeSlug || currentTitle.title,
+  ].join(':');
+  const pickPreferredInitialSourceRef = useRef(pickPreferredInitialSource);
+  pickPreferredInitialSourceRef.current = pickPreferredInitialSource;
+
   const [activeSource, setActiveSource] = useState<PlayerSourceId>(pickPreferredInitialSource);
   const [embedded, setEmbedded] = useState(true);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
@@ -737,8 +744,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   }, [enabledSources, currentTitle.kind, lockedTitleForUrl, audioTrack, sourceOpts, effectiveSource]);
 
   useEffect(() => {
-    setActiveSource(pickPreferredInitialSource());
-  }, [currentTitle.kind, currentTitle.apiId, currentTitle.anilistId, pickPreferredInitialSource]);
+    setActiveSource(pickPreferredInitialSourceRef.current());
+  }, [titleIdentity]);
 
   useEffect(() => {
     if (effectiveSource && effectiveSource !== activeSource) {
@@ -1824,7 +1831,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   ]);
 
   const handleSelectAudioTrack = (track: AnimeAudioTrack) => {
-    if (track === 'dub' && effectiveSource && !getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, 'dub').supportsDubToggle) {
+    if (track === 'dub' && effectiveSource && !getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, 'dub', sourceOpts).supportsDubToggle) {
       const dubFallback = enabledSources.find(
         (s) =>
           isSourceVisibleForKind(s, 'Anime') &&
@@ -2296,11 +2303,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   onError={() => {
                     if (effectiveSource === 'witanime') {
                       const failedId = witanimeActiveMirrorId;
-                      if (failedId) {
-                        setWitanimeUnavailableIds((prev) => (prev.includes(failedId) ? prev : [...prev, failedId]));
+                      const nextUnavailable = failedId && !witanimeUnavailableIds.includes(failedId)
+                        ? [...witanimeUnavailableIds, failedId]
+                        : witanimeUnavailableIds;
+                      if (failedId && nextUnavailable !== witanimeUnavailableIds) {
+                        setWitanimeUnavailableIds(nextUnavailable);
                       }
                       const fallbackMirror = witanimeMirrors.find(
-                        (m) => m.id !== failedId && !witanimeUnavailableIds.includes(m.id)
+                        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
                       );
                       if (fallbackMirror) {
                         onShowToastRef.current(`${witanimeActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);

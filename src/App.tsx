@@ -2264,8 +2264,16 @@ export default function App() {
       const path = pathname.replace(/\/+$/, '') || '/';
       const params = new URLSearchParams(search);
 
-      const titleMatch = path.match(/^\/title\/(movie|tv|anime)\/(\d+)$/);
-      const watchMatch = path.match(/^\/watch\/(movie|tv|anime)\/(\d+)(?:\/(\d+)(?:\/(\d+))?)?$/);
+      const rawTitleMatch = path.match(/^\/title\/(movie|tv|anime)\/([a-zA-Z0-9][a-zA-Z0-9-]*)$/);
+      const rawWatchMatch = path.match(/^\/watch\/(movie|tv|anime)\/([a-zA-Z0-9][a-zA-Z0-9-]*)(?:\/(\d+)(?:\/(\d+))?)?$/);
+      const titleMatch =
+        rawTitleMatch && (rawTitleMatch[1] === 'anime' || /^\d+$/.test(rawTitleMatch[2]))
+          ? rawTitleMatch
+          : null;
+      const watchMatch =
+        rawWatchMatch && (rawWatchMatch[1] === 'anime' || /^\d+$/.test(rawWatchMatch[2]))
+          ? rawWatchMatch
+          : null;
 
       if (titleMatch || watchMatch) {
         const match = (watchMatch || titleMatch)!;
@@ -2287,7 +2295,11 @@ export default function App() {
             item.kind === 'Anime'
               ? String(item.anilistId || (item.source === 'AniList' ? item.id : '') || '')
               : String(item.apiId || item.id || '');
-          if (item.kind === expectedKind && itemId === routeId) {
+          const witSlug =
+            item.kind === 'Anime'
+              ? String(item.witanimeSlug || (item.source === 'WitAnime' ? item.id : '') || '')
+              : '';
+          if (item.kind === expectedKind && (itemId === routeId || (witSlug && witSlug === routeId))) {
             localMatch = item;
             break;
           }
@@ -2477,9 +2489,11 @@ export default function App() {
       const rk = toRouteKind(currentPlayerTitle.kind);
       const id =
         currentPlayerTitle.kind === 'Anime'
-          ? String(currentPlayerTitle.anilistId || '')
+          ? String(currentPlayerTitle.anilistId || currentPlayerTitle.witanimeSlug || '')
           : String(currentPlayerTitle.apiId || '');
-      if (/^\d+$/.test(id)) {
+      const validRouteId =
+        currentPlayerTitle.kind === 'Anime' ? /^[a-z0-9][a-z0-9-]*$/i.test(id) : /^\d+$/.test(id);
+      if (validRouteId) {
         if (currentPlayerTitle.kind === 'Series') {
           nextUrl = `/watch/tv/${id}/${currentPlayerTitle.season}/${currentPlayerTitle.episode}`;
         } else if (currentPlayerTitle.kind === 'Anime' && currentPlayerTitle.format !== 'MOVIE') {
@@ -2493,9 +2507,17 @@ export default function App() {
       const rk = toRouteKind(currentDetailItem.kind);
       const id =
         currentDetailItem.kind === 'Anime'
-          ? String(currentDetailItem.anilistId || (currentDetailItem.source === 'AniList' ? currentDetailItem.id : '') || '')
+          ? String(
+              currentDetailItem.anilistId ||
+                (currentDetailItem.source === 'AniList' ? currentDetailItem.id : '') ||
+                currentDetailItem.witanimeSlug ||
+                (currentDetailItem.source === 'WitAnime' ? currentDetailItem.id : '') ||
+                ''
+            )
           : String(currentDetailItem.apiId || currentDetailItem.id || '');
-      if (/^\d+$/.test(id)) {
+      const validRouteId =
+        currentDetailItem.kind === 'Anime' ? /^[a-z0-9][a-z0-9-]*$/i.test(id) : /^\d+$/.test(id);
+      if (validRouteId) {
         nextUrl = `/title/${rk}/${id}`;
       }
       nextTitle = `${currentDetailItem.title} · DIYNOSK`;
