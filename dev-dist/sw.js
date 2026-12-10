@@ -78,7 +78,7 @@ define(['./workbox-b1bafff1'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "/index.html",
-    "revision": "0.3sovl7cqnt"
+    "revision": "0.14dga01blb8"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {
@@ -103,7 +103,7 @@ define(['./workbox-b1bafff1'], (function (workbox) { 'use strict';
       statuses: [0, 200]
     })]
   }), 'GET');
-  workbox.registerRoute(/^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net)\/.*/i, new workbox.CacheFirst({
+  workbox.registerRoute(/^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net|images\.witanime\.site)\/.*/i, new workbox.CacheFirst({
     "cacheName": "media-artwork-cache",
     plugins: [new workbox.ExpirationPlugin({
       maxEntries: 250,
