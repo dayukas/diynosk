@@ -56,13 +56,22 @@ test('pickBestWitAnimeCandidate respects Season 2 when requested from TMDB', () 
   );
 });
 
-test('pickBestWitAnimeCandidate avoids selecting OVA/Movie when TV series is requested', () => {
+test('pickBestWitAnimeCandidate avoids selecting OVA/Movie when TV series is requested and avoids TV for MOVIE', () => {
   const candidates = [
     { entry: entry('some-anime-ova', 'Some Anime OVA', 'OVA'), queryIndex: 0, rank: 0 },
     { entry: entry('some-anime-movie', 'Some Anime Movie', 'MOVIE'), queryIndex: 0, rank: 1 },
   ];
   assert.equal(
     pickBestWitAnimeCandidate(candidates, ['Unrelated Title'], 'TV'),
+    ''
+  );
+
+  const jjkCandidates = [
+    { entry: entry('jujutsu-kaisen', 'JUJUTSU KAISEN', 'TV'), queryIndex: 0, rank: 0 },
+    { entry: entry('jujutsu-kaisen-season-2', 'JUJUTSU KAISEN Season 2', 'TV'), queryIndex: 0, rank: 1 },
+  ];
+  assert.equal(
+    pickBestWitAnimeCandidate(jjkCandidates, ['Jujutsu Kaisen 0'], 'MOVIE'),
     ''
   );
 });
@@ -94,10 +103,111 @@ test('buildWitAnimeMirrorPlan preserves multi-quality servers and skips 4shared 
   }, 'sub');
 
   assert.equal(plan.length, 5);
-  assert.equal(plan[0].id, 'google');
+  assert.equal(plan[0].id, 'mega');
   assert.equal(plan[0].quality, 'FHD');
+  assert.ok(plan.some((m) => m.id === 'google' && m.quality === 'FHD'));
   assert.ok(plan.some((m) => m.id === 'google_hd' && m.quality === 'HD'));
   assert.ok(plan.some((m) => m.id === 'ok' && m.quality === 'HD'));
   assert.ok(plan.some((m) => m.id === 'mail' && m.quality === 'SD'));
   assert.ok(!plan.some((m) => m.hostKey === '4shared'));
+});
+
+test('resolveWitAnimeSources hydrates persisted mirrors from disk after process/memory restart without upstream calls', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {
+    resetWitAnimeMemoryCachesForTests,
+    resolveWitAnimeSources,
+    setWitAnimeCacheFileForTests,
+  } = await import('./witanimeProxy');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'witanime-store-test-'));
+  const cacheFile = path.join(tmpDir, 'store.json');
+  const futureExp = Date.now() + 1000 * 60 * 60 * 24;
+
+  try {
+    await fs.writeFile(
+      cacheFile,
+      JSON.stringify({
+        version: 1,
+        slugs: {
+          'test anime::TV': { slug: 'test-anime-slug', expiresAt: futureExp },
+        },
+        details: {},
+        catalogs: {},
+        episodes: {
+          'test-anime-slug::3': {
+            watchUrl: 'https://witanime.site/watch/test-anime-slug/3',
+            subtitleTracks: [{ label: 'WitAnime · العربية', url: 'https://cdn.witanime.site/sub.vtt', lang: 'ar' }],
+            planByTrack: {
+              sub: [
+                { id: 'google', label: 'Google Drive', quality: 'FHD', version: 'sub', lang: 'jp' },
+                { id: 'mega', label: 'Mega', quality: 'HD', version: 'sub', lang: 'jp' },
+              ],
+            },
+            mirrorsByTrack: {
+              sub: {
+                google: {
+                  source: {
+                    id: 'google',
+                    label: 'Google Drive',
+                    url: 'https://drive.google.com/file/d/abc123/preview',
+                    quality: 'FHD',
+                    mediaType: 'iframe',
+                    referrerPolicy: 'no-referrer',
+                  },
+                  savedAt: Date.now(),
+                  expiresAt: futureExp,
+                },
+                mega: {
+                  source: {
+                    id: 'mega',
+                    label: 'Mega',
+                    url: 'https://mega.nz/embed/xyz789',
+                    quality: 'HD',
+                    mediaType: 'iframe',
+                    referrerPolicy: 'no-referrer',
+                  },
+                  savedAt: Date.now(),
+                  expiresAt: futureExp,
+                },
+              },
+            },
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(cacheFile);
+
+    const primary = await resolveWitAnimeSources({
+      title: 'Test Anime',
+      format: 'TV',
+      episode: 3,
+      track: 'sub',
+    });
+    assert.equal(primary.available, true);
+    assert.equal(primary.slug, 'test-anime-slug');
+    assert.equal(primary.sources[0]?.id, 'mega');
+    assert.equal(primary.sources[0]?.url, 'https://mega.nz/embed/xyz789');
+    assert.equal(primary.mirrors?.length, 2);
+
+    const switched = await resolveWitAnimeSources({
+      slug: 'test-anime-slug',
+      episode: 3,
+      prefer: 'google',
+      track: 'sub',
+    });
+    assert.equal(switched.available, true);
+    assert.equal(switched.sources[0]?.id, 'google');
+    assert.equal(switched.sources[0]?.url, 'https://drive.google.com/file/d/abc123/preview');
+  } finally {
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

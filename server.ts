@@ -44,13 +44,6 @@ app.use((req, res, next) => {
   next();
 });
 
-app.options('/api/*', (_req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  res.status(204).end();
-});
-
 app.get('/api/subtitles', async (req, res) => {
   const url = parseLocalRequestUrl(req);
   if (!url) {
@@ -95,7 +88,7 @@ app.get('/api/witanime/catalog', async (req, res) => {
     const webRes = await handleWitAnimeCatalogRequest(url);
     await sendWebResponse(res, webRes);
   } catch {
-    res.status(500).json({ error: 'Failed to load WitAnime catalog.' });
+    res.status(500).json({ items: [], source: 'WitAnime', error: 'Failed to load WitAnime catalog.' });
   }
 });
 
@@ -123,7 +116,7 @@ app.get('/api/witanime/sources', async (req, res) => {
     const webRes = await handleWitAnimeSourcesRequest(url);
     await sendWebResponse(res, webRes);
   } catch {
-    res.status(500).json({ error: 'Failed to load WitAnime stream sources.' });
+    res.status(500).json({ available: false, reason: 'Failed to resolve WitAnime sources.' });
   }
 });
 

@@ -35,7 +35,6 @@ import {
   type WitAnimeMirrorOption,
 } from '../services/catalogApi';
 import {
-  getFallbackSourceOrderForKind,
   getPlayerSourceInfo,
   isSourceVisibleForKind,
   PLAYER_SOURCE_ORDER,
@@ -162,6 +161,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [witanimeSwitchingId, setWitanimeSwitchingId] = useState('');
   const [witanimeQualityFilter, setWitanimeQualityFilter] = useState('ALL');
   const [witanimeUnavailableIds, setWitanimeUnavailableIds] = useState<string[]>([]);
+  const [witanimeRefreshNonce, setWitanimeRefreshNonce] = useState(0);
+  const witanimeForceRefreshRef = useRef(false);
   const witMirrorSwitchRef = useRef<AbortController | null>(null);
   const witResolvedSlugRef = useRef('');
 
@@ -378,6 +379,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
       return;
     }
 
+    const forceRefresh = witanimeForceRefreshRef.current;
+    witanimeForceRefreshRef.current = false;
+
     const incomingSlug = currentTitle.witanimeSlug || '';
     const requestSig = [
       currentTitle.kind,
@@ -390,8 +394,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
       audioTrack,
     ].join('::');
 
-    // Never tear down or re-fetch the active stream on progress ticks or slug backfill
+    // Never tear down or re-fetch the active stream on progress ticks or slug backfill unless user clicked Retry
     if (
+      !forceRefresh &&
       witResolvedRef.current.sig === requestSig &&
       (!incomingSlug || witResolvedRef.current.slug === incomingSlug) &&
       witanimeEmbedUrlRef.current
@@ -422,7 +427,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       )
     );
 
-    const requestWitSources = () =>
+    const requestWitSources = (refresh = false) =>
       fetchWitAnimeSources(
         {
           slug: incomingSlug,
@@ -431,22 +436,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
           format: currentTitle.format,
           episode: currentTitle.episode,
           track: audioTrack,
+          refresh,
         },
         controller.signal
       );
 
-    requestWitSources()
+    requestWitSources(forceRefresh)
       .then(async (firstRes) => {
         if (cancelled) return;
         let res = firstRes;
-        // Retry once automatically only on stale CSRF (419) or transient 5xx responses (never double-hit 429)
+        // Retry once politely on transient 419/429/5xx responses
         if (
           !res.available &&
-          (res.statusCode === 419 || (res.statusCode && res.statusCode >= 500))
+          (res.statusCode === 419 || res.statusCode === 429 || (res.statusCode && res.statusCode >= 500))
         ) {
-          await new Promise((ok) => setTimeout(ok, 1000));
+          await new Promise((ok) => setTimeout(ok, res.statusCode === 429 ? 1600 : 1000));
           if (cancelled || controller.signal.aborted) return;
-          res = await requestWitSources().catch(() => firstRes);
+          res = await requestWitSources(false).catch(() => firstRes);
           if (cancelled) return;
         }
 
@@ -485,35 +491,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           return;
         }
 
-        const isTemporaryBusy = Boolean(
-          res.blockedByAntiBot ||
-            res.statusCode === 429 ||
-            (res.statusCode && res.statusCode >= 500)
-        );
-
-        // Seamless in-app fallback if WitAnime has no entry or is temporarily rate-limited
-        const lockedTitle = lockedTitleForUrlRef.current;
-        const disabledSet = disabledServerSetRef.current;
-        const fallbackOrder = getFallbackSourceOrderForKind(currentTitle.kind, 'witanime');
-        const fallbackId = fallbackOrder.find((id) => {
-          if (disabledSet.has(id)) return false;
-          return Boolean(getPlayerSourceInfo(id, lockedTitle, audioTrack).url);
-        });
-        if (fallbackId) {
-          const fallbackLabel = getPlayerSourceInfo(fallbackId, lockedTitle, audioTrack).label;
-          setActiveSource(fallbackId);
-          setEmbedded(true);
-          onUpdateTitleStateRef.current((prev) =>
-            prev.sourceProvider === fallbackId ? prev : { ...prev, sourceProvider: fallbackId }
-          );
-          onShowToastRef.current(
-            isTemporaryBusy
-              ? `WitAnime is temporarily busy · Playing via ${fallbackLabel}`
-              : `Not available on WitAnime · Playing in-app via ${fallbackLabel}`
-          );
-          return;
-        }
-
+        // Keep WitAnime selected so in-stage Retry + late altTitles resolution stay active
         setWitanimeEmbedUrl('');
         setWitanimeError(res.reason || 'WitAnime stream is unavailable for this episode.');
       })
@@ -539,6 +517,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     currentTitle.episode,
     activeSource,
     audioTrack,
+    witanimeRefreshNonce,
   ]);
 
   const handleSelectWitAnimeMirror = useCallback(
@@ -2351,6 +2330,52 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   className="absolute inset-0 z-10 h-full w-full border-0 bg-black"
                 />
               )
+            ) : effectiveSource === 'witanime' && !effectiveInfo.url ? (
+              <div className="relative z-10 flex flex-col items-center gap-3 text-center px-4 max-w-md">
+                {/loading|checking/i.test(witanimeError) ? (
+                  <>
+                    <div className="grid h-14 w-14 place-items-center rounded-full border border-white/15 bg-[#171720] text-[#fb7185]">
+                      <RotateCw className="h-6 w-6 animate-spin" />
+                    </div>
+                    <span className="text-xs font-bold tracking-[0.14em] uppercase text-white">
+                      WitAnime Arabic Servers
+                    </span>
+                    <span className="text-xs text-[#b5afb2]">{witanimeError}</span>
+                  </>
+                ) : (
+                  <>
+                    <div className="grid h-14 w-14 place-items-center rounded-full border border-white/15 bg-[#171720] text-[#fb7185]">
+                      <AlertCircle className="h-6 w-6" />
+                    </div>
+                    <span className="text-sm font-bold text-white">WitAnime Stream Needed Attention</span>
+                    <span className="text-xs text-[#b5afb2] leading-relaxed">{effectiveInfo.reason}</span>
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          witanimeForceRefreshRef.current = true;
+                          setEmbedded(true);
+                          setWitanimeRefreshNonce((n) => n + 1);
+                        }}
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                      >
+                        <RotateCw className="h-3.5 w-3.5" />
+                        <span>Retry WitAnime</span>
+                      </button>
+                      {nextAvailableServer && (
+                        <button
+                          type="button"
+                          onClick={handleTryNextServer}
+                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                        >
+                          <SkipForward className="h-3.5 w-3.5" />
+                          <span>Play via {nextAvailableServer.label}</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
             ) : (
               <div className="relative z-10 flex flex-col items-center gap-3 text-center px-4">
                 <button
@@ -2466,13 +2491,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
           {/* Stream Troubleshooting & One-Tap Server Fallback Helper */}
           {(showStallHint ||
             streamHelpOpen ||
-            (!effectiveInfo.url &&
-              !(effectiveSource === 'witanime' && /loading|checking/i.test(witanimeError)))) && (
+            (!effectiveInfo.url && effectiveSource !== 'witanime')) && (
             <div
               role="status"
               className="mt-3 rounded-xl border border-amber-500/30 bg-[#17130d] px-4 py-3 text-xs xl:text-sm text-amber-100 space-y-2.5"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-start gap-2.5 min-w-0 flex-1">
                   <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" aria-hidden="true" />
                   <div className="min-w-0">
@@ -2736,28 +2760,44 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     <span className="text-[11px] font-semibold text-[#b9b3b6]">
                       WitAnime Servers{witanimeActiveMirror ? ` · ${witanimeActiveMirror}` : ''}
                     </span>
-                    {qualities.length > 1 && (
-                      <div role="group" aria-label="WitAnime quality tiers" className="inline-flex items-center gap-1">
-                        {(['ALL', ...qualities] as string[]).map((q) => {
-                          const qActive = activeQualFilter === q;
-                          return (
-                            <button
-                              key={q}
-                              type="button"
-                              aria-pressed={qActive}
-                              onClick={() => setWitanimeQualityFilter(q)}
-                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
-                                qActive
-                                  ? 'bg-[#e11d48] text-white'
-                                  : 'bg-white/[0.06] text-[#a8a2a5] hover:bg-white/[0.12] hover:text-white'
-                              }`}
-                            >
-                              {q === 'ALL' ? 'All' : q}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {qualities.length > 1 && (
+                        <div role="group" aria-label="WitAnime quality tiers" className="inline-flex items-center gap-1">
+                          {(['ALL', ...qualities] as string[]).map((q) => {
+                            const qActive = activeQualFilter === q;
+                            return (
+                              <button
+                                key={q}
+                                type="button"
+                                aria-pressed={qActive}
+                                onClick={() => setWitanimeQualityFilter(q)}
+                                className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
+                                  qActive
+                                    ? 'bg-[#e11d48] text-white'
+                                    : 'bg-white/[0.06] text-[#a8a2a5] hover:bg-white/[0.12] hover:text-white'
+                                }`}
+                              >
+                                {q === 'ALL' ? 'All' : q}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          witanimeForceRefreshRef.current = true;
+                          setWitanimeRefreshNonce((n) => n + 1);
+                          onShowToast('Refreshing WitAnime servers…');
+                        }}
+                        title="Refresh WitAnime servers"
+                        aria-label="Refresh WitAnime servers"
+                        className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-[#c8c2c5] hover:border-white/25 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <RotateCw className="h-3 w-3" aria-hidden="true" />
+                        <span>Refresh</span>
+                      </button>
+                    </div>
                   </div>
                   <div className="inline-flex flex-wrap items-center gap-1.5">
                     {visibleMirrors.map((mirror) => {
