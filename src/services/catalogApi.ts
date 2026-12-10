@@ -827,6 +827,17 @@ function writePersistentWitStorage(key: string, data: unknown): void {
   }
 }
 
+function resolveClientWitRelayOrigin(): string {
+  try {
+    const raw = String((import.meta as any)?.env?.VITE_WITANIME_RELAY_URL || '').trim();
+    if (!raw) return '';
+    const u = new URL(raw);
+    return u.protocol === 'https:' ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function fetchWitAnimeCatalog(
   query = '',
   page = 1,
@@ -843,13 +854,44 @@ export async function fetchWitAnimeCatalog(
   const params = new URLSearchParams();
   if (cleanQuery) params.set('q', cleanQuery);
   if (safePage > 1) params.set('page', String(safePage));
-  const data = await apiJSON<{ items?: WitAnimeCatalogEntry[]; source?: 'WitAnime'; page?: number; query?: string }>(
-    `/api/witanime/catalog${params.toString() ? `?${params.toString()}` : ''}`,
-    {},
-    signal
-  );
+  const qs = params.toString() ? `?${params.toString()}` : '';
+
+  let data: {
+    items?: WitAnimeCatalogEntry[];
+    source?: 'WitAnime';
+    page?: number;
+    query?: string;
+    rateLimited?: boolean;
+    statusCode?: number;
+  } = {};
+  try {
+    data = await apiJSON(`/api/witanime/catalog${qs}`, {}, signal);
+  } catch {
+    data = { items: [], rateLimited: true };
+  }
+
+  let items = Array.isArray(data?.items) ? data.items : [];
+  if (items.length === 0 && (data?.rateLimited || data?.statusCode === 403 || data?.statusCode === 401)) {
+    const relayOrigin = resolveClientWitRelayOrigin();
+    if (relayOrigin && !signal?.aborted) {
+      const relayData = await apiJSON<typeof data>(`${relayOrigin}/api/witanime/catalog${qs}`, {}, signal).catch(
+        () => null
+      );
+      if (relayData?.items?.length) items = relayData.items;
+    }
+    if (items.length === 0 && !signal?.aborted) {
+      const { fetchWitAnimeCatalogViaNativeBridge, hasWitAnimeNativeBridge } = await import(
+        './witanimeNativeBridge'
+      );
+      if (hasWitAnimeNativeBridge()) {
+        const nativeRes = await fetchWitAnimeCatalogViaNativeBridge(cleanQuery, safePage).catch(() => null);
+        if (nativeRes?.items?.length) items = nativeRes.items;
+      }
+    }
+  }
+
   const normalized = {
-    items: Array.isArray(data?.items) ? data.items : [],
+    items,
     source: 'WitAnime' as const,
     page: Number(data?.page) || safePage,
     query: String(data?.query ?? cleanQuery),
@@ -984,16 +1026,63 @@ export async function fetchWitAnimeSources(
   try {
     result = await apiJSON<WitAnimeStreamResult>(`/api/witanime/sources?${params.toString()}`, {}, signal);
   } catch (err) {
-    if (primaryStorageKey) {
-      const stale = readPersistentWitStorage<WitAnimeStreamResult>(
-        primaryStorageKey,
-        1000 * 60 * 60 * 24 * 30
-      );
-      if (stale?.available && stale.sources?.length) {
-        return stale;
+    if (signal?.aborted) throw err;
+    result = {
+      available: false,
+      slug: mappedSlug || cleanSlug,
+      episode,
+      watchUrl: 'https://witanime.site',
+      sources: [],
+      mirrors: [],
+      downloads: [],
+      subtitleTracks: [],
+      statusCode: 502,
+      reason: 'Could not reach WitAnime stream resolver.',
+    };
+  }
+
+  if (!result.available && !signal?.aborted && (result.statusCode === 403 || result.statusCode === 401 || result.statusCode === 502)) {
+    const relayOrigin = resolveClientWitRelayOrigin();
+    if (relayOrigin) {
+      const relayRes = await apiJSON<WitAnimeStreamResult>(
+        `${relayOrigin}/api/witanime/sources?${params.toString()}`,
+        {},
+        signal
+      ).catch(() => null);
+      if (relayRes?.available && relayRes.sources?.length) {
+        result = relayRes;
       }
     }
-    throw err;
+
+    if (!result.available) {
+      const { hasWitAnimeNativeBridge, resolveWitAnimeViaNativeBridge } = await import(
+        './witanimeNativeBridge'
+      );
+      if (hasWitAnimeNativeBridge()) {
+        const nativeRes = await resolveWitAnimeViaNativeBridge({
+          slug: mappedSlug || cleanSlug,
+          title: opts.title,
+          titles: opts.titles,
+          format: opts.format,
+          episode,
+          prefer: opts.prefer,
+          track,
+        }).catch(() => null);
+        if (nativeRes && (nativeRes.available || nativeRes.slug)) {
+          result = nativeRes;
+        }
+      }
+    }
+  }
+
+  if (!result.available && primaryStorageKey) {
+    const stale = readPersistentWitStorage<WitAnimeStreamResult>(
+      primaryStorageKey,
+      1000 * 60 * 60 * 24 * 30
+    );
+    if (stale?.available && stale.sources?.length) {
+      return stale;
+    }
   }
 
   if (result.slug && titleNorm) {

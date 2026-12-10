@@ -19,6 +19,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -33,6 +34,25 @@ import android.widget.Toast;
 
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.HttpsURLConnection;
 
 public class MainActivity extends ComponentActivity {
 
@@ -50,6 +70,7 @@ public class MainActivity extends ComponentActivity {
     private WebChromeClient.CustomViewCallback customViewCallback;
     private long lastBackPressedAtMs = 0L;
     private Toast exitToast;
+    private final ExecutorService bridgeExecutor = Executors.newFixedThreadPool(3);
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -89,6 +110,7 @@ public class MainActivity extends ComponentActivity {
 
         configureCookies();
         configureWebViewSettings();
+        webView.addJavascriptInterface(new DiynoskTvWitBridge(), "DiynoskTvWitBridge");
         configureWebViewClients();
         registerBackNavigationCallback();
 
@@ -428,6 +450,7 @@ public class MainActivity extends ComponentActivity {
 
     @Override
     protected void onDestroy() {
+        bridgeExecutor.shutdownNow();
         if (exitToast != null) {
             exitToast.cancel();
             exitToast = null;
@@ -435,10 +458,238 @@ public class MainActivity extends ComponentActivity {
         if (webView != null) {
             rootLayout.removeView(webView);
             webView.stopLoading();
+            webView.removeJavascriptInterface("DiynoskTvWitBridge");
             webView.setWebChromeClient(null);
             webView.destroy();
             webView = null;
         }
         super.onDestroy();
+    }
+
+    private static boolean isTrustedBridgeCallerUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(rawUrl);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null) return false;
+            String lowerHost = host.toLowerCase();
+            if ("https".equalsIgnoreCase(scheme)) {
+                return lowerHost.equals("diynosk.ds-yukas.workers.dev")
+                        || lowerHost.endsWith(".run.app")
+                        || lowerHost.endsWith(".vercel.app");
+            }
+            if ("http".equalsIgnoreCase(scheme)) {
+                return lowerHost.equals("localhost") || lowerHost.equals("127.0.0.1");
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isAllowedWitBridgeTarget(Uri uri) {
+        if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())) return false;
+        String host = uri.getHost();
+        if (host == null) return false;
+        String lower = host.toLowerCase();
+        return lower.equals("witanime.site")
+                || lower.equals("www.witanime.site")
+                || lower.equals("yonaplay.net")
+                || lower.endsWith(".yonaplay.net")
+                || lower.equals("yonaplay.org")
+                || lower.endsWith(".yonaplay.org")
+                || lower.equals("dotplay.net")
+                || lower.endsWith(".dotplay.net")
+                || lower.equals("dotplay.org")
+                || lower.endsWith(".dotplay.org");
+    }
+
+    private boolean isWebViewOnTrustedOrigin() {
+        final WebView wv = webView;
+        if (wv == null) return false;
+        final AtomicBoolean trusted = new AtomicBoolean(false);
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    trusted.set(isTrustedBridgeCallerUrl(wv.getUrl()));
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(1500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            return false;
+        }
+        return trusted.get();
+    }
+
+    private class DiynoskTvWitBridge {
+        @JavascriptInterface
+        public void httpRequestAsync(
+                final String requestId,
+                final String method,
+                final String urlStr,
+                final String headersJson,
+                final String bodyStr
+        ) {
+            if (requestId == null || !requestId.matches("^[a-zA-Z0-9_-]{1,64}$")) {
+                return;
+            }
+            bridgeExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    String resultJson;
+                    try {
+                        resultJson = executeScopedRequest(method, urlStr, headersJson, bodyStr);
+                    } catch (Exception e) {
+                        resultJson = buildErrorJson(0, "Native bridge error");
+                    }
+                    final String safePayload = resultJson;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (webView == null || isFinishing() || isDestroyed()) return;
+                            String js = "window.__diynoskNativeHttpCb && window.__diynoskNativeHttpCb("
+                                    + JSONObject.quote(requestId)
+                                    + ","
+                                    + JSONObject.quote(safePayload)
+                                    + ");";
+                            webView.evaluateJavascript(js, null);
+                        }
+                    });
+                }
+            });
+        }
+
+        private String buildErrorJson(int status, String message) {
+            try {
+                JSONObject err = new JSONObject();
+                err.put("status", status);
+                err.put("location", "");
+                err.put("setCookies", new JSONArray());
+                err.put("body", "");
+                err.put("error", message);
+                return err.toString();
+            } catch (Exception ignored) {
+                return "{\"status\":0,\"location\":\"\",\"setCookies\":[],\"body\":\"\"}";
+            }
+        }
+
+        private String executeScopedRequest(
+                String rawMethod,
+                String urlStr,
+                String headersJson,
+                String bodyStr
+        ) {
+            if (!isWebViewOnTrustedOrigin()) {
+                return buildErrorJson(403, "Unauthorized origin");
+            }
+            String method = rawMethod == null ? "GET" : rawMethod.trim().toUpperCase();
+            if (!method.equals("GET") && !method.equals("POST") && !method.equals("HEAD")) {
+                return buildErrorJson(405, "Method not allowed");
+            }
+            if (urlStr == null || urlStr.length() > 2048) {
+                return buildErrorJson(400, "Invalid URL");
+            }
+            Uri parsedUri = Uri.parse(urlStr);
+            if (!isAllowedWitBridgeTarget(parsedUri)) {
+                return buildErrorJson(403, "Target host not allowed");
+            }
+
+            HttpsURLConnection conn = null;
+            try {
+                URL url = new URL(urlStr);
+                conn = (HttpsURLConnection) url.openConnection();
+                conn.setRequestMethod(method);
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(7000);
+                conn.setReadTimeout(7000);
+
+                if (headersJson != null && !headersJson.isEmpty()) {
+                    JSONObject hdrObj = new JSONObject(headersJson);
+                    Iterator<String> keys = hdrObj.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        if (key == null) continue;
+                        String cleanKey = key.replaceAll("[\\r\\n]", "").trim();
+                        String lowerKey = cleanKey.toLowerCase();
+                        if (cleanKey.isEmpty()
+                                || lowerKey.equals("host")
+                                || lowerKey.equals("content-length")
+                                || lowerKey.equals("connection")) {
+                            continue;
+                        }
+                        String val = hdrObj.optString(key, "").replaceAll("[\\r\\n]", " ").trim();
+                        if (!val.isEmpty()) {
+                            conn.setRequestProperty(cleanKey, val);
+                        }
+                    }
+                }
+
+                if (method.equals("POST")) {
+                    byte[] bodyBytes = (bodyStr == null ? "" : bodyStr).getBytes(StandardCharsets.UTF_8);
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(bodyBytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        if (bodyBytes.length > 0) {
+                            os.write(bodyBytes);
+                        }
+                    }
+                }
+
+                int status = conn.getResponseCode();
+                String location = conn.getHeaderField("Location");
+                JSONArray cookiesArr = new JSONArray();
+                Map<String, List<String>> respHeaders = conn.getHeaderFields();
+                if (respHeaders != null) {
+                    for (Map.Entry<String, List<String>> entry : respHeaders.entrySet()) {
+                        if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("set-cookie") && entry.getValue() != null) {
+                            for (String c : entry.getValue()) {
+                                if (c != null && !c.isEmpty()) cookiesArr.put(c);
+                            }
+                        }
+                    }
+                }
+
+                String bodyText = "";
+                if (!method.equals("HEAD")) {
+                    InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                    if (is != null) {
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int total = 0;
+                        int maxBytes = 1048576;
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            int remaining = maxBytes - total;
+                            if (remaining <= 0) break;
+                            int toWrite = Math.min(n, remaining);
+                            baos.write(buf, 0, toWrite);
+                            total += toWrite;
+                        }
+                        is.close();
+                        bodyText = baos.toString(StandardCharsets.UTF_8.name());
+                    }
+                }
+
+                JSONObject out = new JSONObject();
+                out.put("status", status);
+                out.put("location", location == null ? "" : location);
+                out.put("setCookies", cookiesArr);
+                out.put("body", bodyText);
+                return out.toString();
+            } catch (Exception e) {
+                return buildErrorJson(0, "Request failed");
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
     }
 }

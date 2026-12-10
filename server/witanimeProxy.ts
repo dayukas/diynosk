@@ -540,28 +540,39 @@ export async function fetchWitAnimeCatalog(
 
       const combined: WitAnimeCatalogEntry[] = [];
       const seen = new Set<string>();
-      if (homeRes.status === 'fulfilled' && homeRes.value.ok) {
-        fetchedOk = true;
-        const homeHtml = await homeRes.value.text();
-        for (const entry of parseHomepageCardsFromHtml(homeHtml)) {
-          if (!seen.has(entry.slug)) {
-            seen.add(entry.slug);
-            combined.push(entry);
-          }
-        }
-      }
-      if (browseRes.status === 'fulfilled' && browseRes.value.ok) {
-        fetchedOk = true;
-        if (combined.length < 18) {
-          const browseHtml = await browseRes.value.text();
-          for (const entry of parseBrowseCardsFromHtml(browseHtml)) {
+      if (homeRes.status === 'fulfilled') {
+        lastStatusCode = homeRes.value.status;
+        if (homeRes.value.ok) {
+          fetchedOk = true;
+          const homeHtml = await homeRes.value.text();
+          for (const entry of parseHomepageCardsFromHtml(homeHtml)) {
             if (!seen.has(entry.slug)) {
               seen.add(entry.slug);
               combined.push(entry);
             }
           }
+        } else if (homeRes.value.status === 429 || homeRes.value.status === 403 || homeRes.value.status >= 500) {
+          rateLimited = true;
         }
       }
+      if (browseRes.status === 'fulfilled') {
+        if (!fetchedOk) lastStatusCode = browseRes.value.status;
+        if (browseRes.value.ok) {
+          fetchedOk = true;
+          if (combined.length < 18) {
+            const browseHtml = await browseRes.value.text();
+            for (const entry of parseBrowseCardsFromHtml(browseHtml)) {
+              if (!seen.has(entry.slug)) {
+                seen.add(entry.slug);
+                combined.push(entry);
+              }
+            }
+          }
+        } else if (!fetchedOk && (browseRes.value.status === 429 || browseRes.value.status === 403 || browseRes.value.status >= 500)) {
+          rateLimited = true;
+        }
+      }
+      if (fetchedOk) rateLimited = false;
       items = combined;
     } else {
       const params = new URLSearchParams({ page: String(safePage) });
@@ -1859,6 +1870,7 @@ export async function resolveWitAnimeSources(opts: {
   }
 
   if (!slug) {
+    const isEdgeBlock = slugLookupStatus === 403 || slugLookupStatus === 401;
     return {
       available: false,
       slug: '',
@@ -1872,7 +1884,9 @@ export async function resolveWitAnimeSources(opts: {
         ? {
             blockedByAntiBot: true,
             statusCode: slugLookupStatus || 429,
-            reason: 'WitAnime server is temporarily busy. Please try again in a moment.',
+            reason: isEdgeBlock
+              ? `WitAnime blocked the edge server request (HTTP ${slugLookupStatus}).`
+              : 'WitAnime server is temporarily busy. Please try again in a moment.',
           }
         : {
             reason: 'No matching anime entry was found on WitAnime.',
@@ -1966,16 +1980,21 @@ export async function resolveWitAnimeSources(opts: {
             watchCooldownUntil = Date.now() + 3500;
           }
           const blocked =
-            watchRes.status === 403 || watchRes.status === 419 || watchRes.status === 429;
+            watchRes.status === 401 ||
+            watchRes.status === 403 ||
+            watchRes.status === 419 ||
+            watchRes.status === 429;
           return {
             rateLimited: blocked,
             statusCode: watchRes.status,
             reason:
               watchRes.status === 404
                 ? `Episode ${episode} is not available on WitAnime for this anime.`
-                : watchRes.status === 429
-                  ? 'WitAnime is rate-limiting requests right now. Please retry in a moment.'
-                  : `WitAnime watch page returned HTTP ${watchRes.status}.`,
+                : watchRes.status === 403 || watchRes.status === 401
+                  ? `WitAnime blocked the edge server request (HTTP ${watchRes.status}).`
+                  : watchRes.status === 429
+                    ? 'WitAnime is rate-limiting requests right now. Please retry in a moment.'
+                    : `WitAnime watch page returned HTTP ${watchRes.status}.`,
           };
         }
 
@@ -2008,14 +2027,19 @@ export async function resolveWitAnimeSources(opts: {
             watchCooldownUntil = Date.now() + 3500;
           }
           const blocked =
-            sourcesRes.status === 403 || sourcesRes.status === 419 || sourcesRes.status === 429;
+            sourcesRes.status === 401 ||
+            sourcesRes.status === 403 ||
+            sourcesRes.status === 419 ||
+            sourcesRes.status === 429;
           return {
             rateLimited: blocked,
             statusCode: sourcesRes.status,
             reason:
-              sourcesRes.status === 429
-                ? 'WitAnime is rate-limiting requests right now. Please retry in a moment.'
-                : `WitAnime sources endpoint returned HTTP ${sourcesRes.status}.`,
+              sourcesRes.status === 403 || sourcesRes.status === 401
+                ? `WitAnime blocked the edge server request (HTTP ${sourcesRes.status}).`
+                : sourcesRes.status === 429
+                  ? 'WitAnime is rate-limiting requests right now. Please retry in a moment.'
+                  : `WitAnime sources endpoint returned HTTP ${sourcesRes.status}.`,
           };
         }
 
@@ -2178,6 +2202,7 @@ export async function resolveWitAnimeSources(opts: {
       const resolveLimit = exactPreferred ? 1 : 2;
       let resolvedCount = 0;
       let hitRateLimit = false;
+      let hitEdgeBlockStatus: number | undefined;
       const seenResolvedHost = new Set<string>();
 
       for (const candidate of candidates) {
@@ -2210,6 +2235,10 @@ export async function resolveWitAnimeSources(opts: {
             apiHeaders,
             5500
           );
+        }
+        if (streamMetaRes.status === 403 || streamMetaRes.status === 401) {
+          hitEdgeBlockStatus = streamMetaRes.status;
+          break;
         }
         if (streamMetaRes.status === 429) {
           hitRateLimit = true;
@@ -2256,6 +2285,10 @@ export async function resolveWitAnimeSources(opts: {
             gateHeaders,
             6000
           );
+        }
+        if (gateRes.status === 403 || gateRes.status === 401) {
+          hitEdgeBlockStatus = gateRes.status;
+          break;
         }
         if (gateRes.status === 429) {
           hitRateLimit = true;
@@ -2366,16 +2399,24 @@ export async function resolveWitAnimeSources(opts: {
         mirrors,
         downloads: [],
         subtitleTracks,
-        blockedByAntiBot: sources.length === 0 ? hitRateLimit || uniquePlayers.length > 0 : false,
-        statusCode: sources.length === 0 && hitRateLimit ? 429 : undefined,
+        blockedByAntiBot:
+          sources.length === 0
+            ? Boolean(hitEdgeBlockStatus || hitRateLimit || uniquePlayers.length > 0)
+            : false,
+        statusCode:
+          sources.length === 0
+            ? hitEdgeBlockStatus || (hitRateLimit ? 429 : undefined)
+            : undefined,
         reason:
           sources.length > 0
             ? undefined
-            : hitRateLimit
-              ? 'WitAnime is rate-limiting requests right now. Please retry in a moment.'
-              : exactPreferred
-                ? `${formatMirrorLabel(exactPreferred.label)} (${exactPreferred.quality}) is unavailable for this episode.`
-                : 'WitAnime did not return a playable embed stream for this episode.',
+            : hitEdgeBlockStatus
+              ? `WitAnime blocked the edge server request (HTTP ${hitEdgeBlockStatus}).`
+              : hitRateLimit
+                ? 'WitAnime is rate-limiting requests right now. Please retry in a moment.'
+                : exactPreferred
+                  ? `${formatMirrorLabel(exactPreferred.label)} (${exactPreferred.quality}) is unavailable for this episode.`
+                  : 'WitAnime did not return a playable embed stream for this episode.',
       };
       if (sources.length > 0) {
         sourcesCache.set(cacheKey, { expiresAt: Date.now() + 15 * 60 * 1000, result });

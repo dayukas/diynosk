@@ -35,9 +35,11 @@ import {
   type WitAnimeMirrorOption,
 } from '../services/catalogApi';
 import {
+  getNextPlayableFallbackSource,
   getPlayerSourceInfo,
   isSourceVisibleForKind,
   PLAYER_SOURCE_ORDER,
+  shouldAutoFallbackWitAnimeBlock,
 } from '../services/playerProviders';
 import {
   decodeSubtitleBytes,
@@ -165,6 +167,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const witanimeForceRefreshRef = useRef(false);
   const witMirrorSwitchRef = useRef<AbortController | null>(null);
   const witResolvedSlugRef = useRef('');
+  const witAutoFallbackKeyRef = useRef('');
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -491,7 +494,34 @@ export const WatchView: React.FC<WatchViewProps> = ({
           return;
         }
 
-        // Keep WitAnime selected so in-stage Retry + late altTitles resolution stay active
+        // Auto-switch to the next playable server on unrecoverable 403/401 edge WAF blocks
+        // so browser visitors never get stranded on a static error card.
+        const episodeFallbackKey = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+        if (
+          shouldAutoFallbackWitAnimeBlock(res) &&
+          witAutoFallbackKeyRef.current !== episodeFallbackKey
+        ) {
+          const fallback = getNextPlayableFallbackSource(
+            currentTitle.kind,
+            'witanime',
+            [...disabledServerSetRef.current],
+            lockedTitleForUrlRef.current,
+            audioTrack
+          );
+          if (fallback) {
+            witAutoFallbackKeyRef.current = episodeFallbackKey;
+            setWitanimeEmbedUrl('');
+            setWitanimeError('');
+            setActiveSource(fallback.id);
+            setEmbedded(true);
+            setStallPromptDismissed(false);
+            onUpdateTitleStateRef.current((prev) => ({ ...prev, sourceProvider: fallback.id }));
+            onShowToastRef.current(`WitAnime unavailable on this edge host · Playing via ${fallback.info.label}`);
+            return;
+          }
+        }
+
+        // Keep WitAnime selected for transient 429/404 or explicit manual retry
         setWitanimeEmbedUrl('');
         setWitanimeError(res.reason || 'WitAnime stream is unavailable for this episode.');
       })
@@ -2619,6 +2649,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
                             if (currentTitle.kind === 'Anime' && audioTrack === 'dub' && !info.supportsDubToggle) {
                               setAudioTrack('sub');
                               onShowToast(`${info.label} plays Sub · Switched audio to Sub`);
+                            }
+                            if (src === 'witanime') {
+                              witAutoFallbackKeyRef.current = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+                              witanimeForceRefreshRef.current = true;
+                              setWitanimeRefreshNonce((n) => n + 1);
                             }
                             setActiveSource(src);
                             setEmbedded(true);

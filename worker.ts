@@ -11,10 +11,63 @@ interface FetcherBinding {
 
 interface WorkerEnv extends ProxySubtitleEnv {
   ASSETS: FetcherBinding;
+  WITANIME_RELAY_URL?: string;
 }
 
 interface ExecutionContextLike {
   waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+function resolveRelayOrigin(raw?: string): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== 'https:') return '';
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.workers.dev') ||
+      /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return '';
+    }
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
+
+async function fetchFromWitAnimeRelayOrLocal(
+  url: URL,
+  env: WorkerEnv,
+  localHandler: () => Promise<Response>
+): Promise<Response> {
+  const relayOrigin = resolveRelayOrigin(env.WITANIME_RELAY_URL);
+  if (relayOrigin) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9500);
+    try {
+      const target = `${relayOrigin}${url.pathname}${url.search}`;
+      const relayed = await fetch(target, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (relayed.ok) {
+        return relayed;
+      }
+    } catch {
+      // fall through to local Worker execution
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return localHandler();
 }
 
 function getEdgeCache(): { match: (req: Request) => Promise<Response | undefined>; put: (req: Request, res: Response) => Promise<void> } | null {
@@ -98,7 +151,7 @@ export default {
         request,
         url,
         ctx,
-        () => handleWitAnimeCatalogRequest(url),
+        () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeCatalogRequest(url)),
         (res, body) => {
           if (!res.ok) return false;
           try {
@@ -117,7 +170,7 @@ export default {
         request,
         url,
         ctx,
-        () => handleWitAnimeAnimeRequest(url),
+        () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeAnimeRequest(url)),
         (res, body) => {
           if (!res.ok) return false;
           try {
@@ -136,7 +189,7 @@ export default {
         request,
         url,
         ctx,
-        () => handleWitAnimeSourcesRequest(url),
+        () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeSourcesRequest(url)),
         (res, body) => {
           if (!res.ok) return false;
           try {

@@ -1,0 +1,15 @@
+import { handleWitAnimeAnimeRequest } from '../../server/witanimeProxy.ts';
+
+export async function GET(request: Request): Promise<Response> {
+  return handleWitAnimeAnimeRequest(new URL(request.url));
+}
+
+export function OPTIONS(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    },
+  });
+}

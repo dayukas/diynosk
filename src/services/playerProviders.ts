@@ -71,6 +71,39 @@ export function getFallbackSourceOrderForKind(
   );
 }
 
+export function shouldAutoFallbackWitAnimeBlock(
+  res: { available?: boolean; statusCode?: number; reason?: string } | null | undefined
+): boolean {
+  if (!res || res.available) return false;
+  if (res.statusCode === 403 || res.statusCode === 401) return true;
+  if (typeof res.reason === 'string' && /\bHTTP\s+(?:401|403)\b/i.test(res.reason)) return true;
+  return false;
+}
+
+export function getNextPlayableFallbackSource(
+  kind: CurrentPlayerTitle['kind'],
+  excludeSource: PlayerSourceId,
+  disabledServers: readonly PlayerSourceId[],
+  currentTitle: CurrentPlayerTitle,
+  audioTrack: AnimeAudioTrack = 'sub',
+  options?: PlayerSourceOptions
+): { id: PlayerSourceId; info: PlayerSourceInfo } | null {
+  const disabled = new Set(disabledServers);
+  const candidates = PLAYER_SOURCE_ORDER.filter(
+    (src) =>
+      src !== excludeSource &&
+      !disabled.has(src) &&
+      isSourceVisibleForKind(src, kind)
+  );
+  for (const id of candidates) {
+    const info = getPlayerSourceInfo(id, currentTitle, audioTrack, options);
+    if (info.url) {
+      return { id, info };
+    }
+  }
+  return null;
+}
+
 export function getPlayerSourceInfo(
   provider: PlayerSourceId,
   currentTitle: CurrentPlayerTitle,

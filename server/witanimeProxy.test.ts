@@ -211,3 +211,35 @@ test('resolveWitAnimeSources hydrates persisted mirrors from disk after process/
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('resolveWitAnimeSources distinguishes HTTP 403 edge blocks from 429 rate limits accurately', async () => {
+  const {
+    resetWitAnimeMemoryCachesForTests,
+    resolveWitAnimeSources,
+    setWitAnimeCacheFileForTests,
+  } = await import('./witanimeProxy');
+
+  const prevFetch = globalThis.fetch;
+  resetWitAnimeMemoryCachesForTests();
+  setWitAnimeCacheFileForTests('off');
+
+  globalThis.fetch = (async () =>
+    new Response('Forbidden by Cloudflare WAF', { status: 403 })) as typeof fetch;
+
+  try {
+    const blocked = await resolveWitAnimeSources({
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(blocked.available, false);
+    assert.equal(blocked.blockedByAntiBot, true);
+    assert.equal(blocked.statusCode, 403);
+    assert.match(blocked.reason || '', /403/);
+    assert.ok(!/temporarily busy/i.test(blocked.reason || ''));
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+  }
+});
