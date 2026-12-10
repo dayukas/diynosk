@@ -3,6 +3,7 @@ import { queryWitAnimeSubtitleTracks } from './witanimeProxy.ts';
 export interface ProxySubtitleEnv {
   SUBDL_API_KEY?: string;
   WYZIE_API_KEY?: string;
+  WITANIME_RELAY_URL?: string;
 }
 
 export interface ProxySubtitleTrack {
@@ -761,18 +762,62 @@ export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEn
   }
   if (shouldQueryWitAnime) {
     jobs.push(
-      queryWitAnimeSubtitleTracks({
-        title: titleQuery,
-        slug: witanimeSlug,
-        episode: absEpisode || episode,
-      }).then((rows) =>
-        rows
+      (async () => {
+        let rows: Awaited<ReturnType<typeof queryWitAnimeSubtitleTracks>> = [];
+        const rawRelay = String(env.WITANIME_RELAY_URL || '').trim();
+        if (rawRelay) {
+          try {
+            const u = new URL(rawRelay);
+            const host = u.hostname.toLowerCase();
+            if (u.protocol === 'https:' && !host.endsWith('.workers.dev') && host !== 'localhost') {
+              const qp = new URLSearchParams();
+              if (witanimeSlug) qp.set('slug', witanimeSlug);
+              if (titleQuery) qp.set('title', titleQuery);
+              qp.set('episode', String(absEpisode || episode));
+              const relayRes = await fetchWithTimeout(`${u.origin}/api/witanime/sources?${qp.toString()}`, {
+                headers: { Accept: 'application/json' },
+              }, 5500);
+              if (relayRes.ok) {
+                const json = (await relayRes.json()) as {
+                  slug?: string;
+                  episode?: number;
+                  subtitleTracks?: Array<{ label?: string; url?: string }>;
+                };
+                if (Array.isArray(json?.subtitleTracks) && json.subtitleTracks.length > 0) {
+                  rows = json.subtitleTracks
+                    .filter((t) => t?.url && isAllowedSubtitleUrl(t.url))
+                    .map((t, idx) => ({
+                      id: `witanime:${json.slug || witanimeSlug || 'ep'}:${json.episode || episode}:${idx}`,
+                      label: t.label || 'WitAnime · العربية',
+                      releaseName: `${json.slug || titleQuery || 'WitAnime'} Ep ${json.episode || episode} (WitAnime)`,
+                      url: String(t.url),
+                      rawUrl: String(t.url),
+                      lang: 'ar' as const,
+                      source: 'WitAnime' as const,
+                      qualityScore: 80 - idx,
+                      isAi: false as const,
+                    }));
+                }
+              }
+            }
+          } catch {
+            // fall through to local WitAnime subtitle query
+          }
+        }
+        if (rows.length === 0) {
+          rows = await queryWitAnimeSubtitleTracks({
+            title: titleQuery,
+            slug: witanimeSlug,
+            episode: absEpisode || episode,
+          });
+        }
+        return rows
           .filter((r) => isAllowedSubtitleUrl(r.rawUrl))
           .map((r) => ({
             ...r,
             url: wrapProxyFileUrl(r.rawUrl, season, episode, absEpisode),
-          }))
-      )
+          }));
+      })()
     );
   }
 

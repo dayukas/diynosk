@@ -168,6 +168,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const witMirrorSwitchRef = useRef<AbortController | null>(null);
   const witResolvedSlugRef = useRef('');
   const witAutoFallbackKeyRef = useRef('');
+  const [witPendingBlockFallbackKey, setWitPendingBlockFallbackKey] = useState('');
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -510,6 +511,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           );
           if (fallback) {
             witAutoFallbackKeyRef.current = episodeFallbackKey;
+            setWitPendingBlockFallbackKey('');
             setWitanimeEmbedUrl('');
             setWitanimeError('');
             setActiveSource(fallback.id);
@@ -519,6 +521,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
             onShowToastRef.current(`WitAnime unavailable on this edge host · Playing via ${fallback.info.label}`);
             return;
           }
+          // If AniList/TMDB IDs are still resolving asynchronously, remember the block so
+          // the companion effect below auto-switches the instant those IDs arrive.
+          setWitPendingBlockFallbackKey(episodeFallbackKey);
+        } else {
+          setWitPendingBlockFallbackKey('');
         }
 
         // Keep WitAnime selected for transient 429/404 or explicit manual retry
@@ -528,6 +535,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       .catch(() => {
         if (!cancelled) {
           witResolvedRef.current = { sig: '', slug: '' };
+          setWitPendingBlockFallbackKey('');
           setWitanimeEmbedUrl('');
           setWitanimeError('Could not reach WitAnime stream resolver.');
         }
@@ -548,6 +556,44 @@ export const WatchView: React.FC<WatchViewProps> = ({
     activeSource,
     audioTrack,
     witanimeRefreshNonce,
+  ]);
+
+  useEffect(() => {
+    const episodeFallbackKey = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+    if (
+      activeSource !== 'witanime' ||
+      witPendingBlockFallbackKey !== episodeFallbackKey ||
+      witAutoFallbackKeyRef.current === episodeFallbackKey
+    ) {
+      return;
+    }
+    const fallback = getNextPlayableFallbackSource(
+      currentTitle.kind,
+      'witanime',
+      [...disabledServerSetRef.current],
+      lockedTitleForUrlRef.current,
+      audioTrack
+    );
+    if (!fallback) return;
+    witAutoFallbackKeyRef.current = episodeFallbackKey;
+    setWitPendingBlockFallbackKey('');
+    setWitanimeEmbedUrl('');
+    setWitanimeError('');
+    setActiveSource(fallback.id);
+    setEmbedded(true);
+    setStallPromptDismissed(false);
+    onUpdateTitleStateRef.current((prev) => ({ ...prev, sourceProvider: fallback.id }));
+    onShowToastRef.current(`WitAnime unavailable on this edge host · Playing via ${fallback.info.label}`);
+  }, [
+    activeSource,
+    witPendingBlockFallbackKey,
+    titleIdentity,
+    currentTitle.kind,
+    currentTitle.anilistId,
+    currentTitle.tmdbId,
+    currentTitle.season,
+    currentTitle.episode,
+    audioTrack,
   ]);
 
   const handleSelectWitAnimeMirror = useCallback(

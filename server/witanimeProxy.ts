@@ -801,7 +801,10 @@ interface WitHttpSession {
   close: () => void;
 }
 
-async function createWitAnimeSession(initialCookies?: string): Promise<WitHttpSession> {
+async function createWitAnimeSession(
+  initialCookies?: string,
+  opts?: { forceFetch?: boolean }
+): Promise<WitHttpSession> {
   const jar = new Map<string, string>();
   if (initialCookies) {
     for (const part of initialCookies.split(';')) {
@@ -813,7 +816,9 @@ async function createWitAnimeSession(initialCookies?: string): Promise<WitHttpSe
     }
   }
   const isNodeRuntime =
-    typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
+    !opts?.forceFetch &&
+    typeof process !== 'undefined' &&
+    Boolean(process.versions && process.versions.node);
 
   if (isNodeRuntime) {
     try {
@@ -1968,9 +1973,14 @@ export async function resolveWitAnimeSources(opts: {
           };
         }
       }
-      const session = await createWitAnimeSession();
+      let session = await createWitAnimeSession();
       try {
         let watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
+        if (watchRes.status === 403 && isNodeRuntimeEnv()) {
+          session.close();
+          session = await createWitAnimeSession(undefined, { forceFetch: true });
+          watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
+        }
         if (watchRes.status === 429) {
           await sleep(1250);
           watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
