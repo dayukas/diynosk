@@ -243,3 +243,157 @@ test('resolveWitAnimeSources distinguishes HTTP 403 edge blocks from 429 rate li
     setWitAnimeCacheFileForTests(null);
   }
 });
+
+test('Anime4up fallback parsers extract search cards, Arabic episode pagination, and strip unembeddable mirrors', async () => {
+  const {
+    parseAnime4upEpisodesHtml,
+    parseAnime4upSearchHtml,
+    parseAnime4upServersFromEpisodeHtml,
+  } = await import('./anime4upFallback');
+
+  const searchHtml = `
+    <div class="anime-card-container">
+      <div class="anime-card-poster">
+        <img src="https://animee4up.com/wp-content/uploads/2024/one-piece.jpg" alt="One Piece" />
+      </div>
+      <div class="anime-card-title"><h3><a href="https://animee4up.com/anime/one-piece-gfjgfh/">One Piece</a></h3></div>
+      <div class="anime-card-type">TV</div>
+    </div>
+    <div class="anime-card-container">
+      <div class="anime-card-title"><h3><a href="https://animee4up.com/anime/kimi-no-na-wa-film/">Kimi no Na wa.</a></h3></div>
+      <div class="anime-card-type">Movie</div>
+    </div>
+  `;
+  const entries = parseAnime4upSearchHtml(searchHtml);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].slug, 'a4u--one-piece-gfjgfh');
+  assert.equal(entries[0].format, 'TV');
+  assert.equal(entries[1].slug, 'a4u--kimi-no-na-wa-film');
+  assert.equal(entries[1].format, 'MOVIE');
+
+  const epHtml = `
+    <a href="https://animee4up.com/episode/one-piece-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-1/">الحلقة 1</a>
+    <a href="https://animee4up.com/episode/فيلم-kimi-no-na-wa/">فيلم</a>
+    <a href="https://animee4up.com/episode/one-piece-1/feed/">Feed</a>
+    <a href="https://animee4up.com/anime/one-piece-gfjgfh/page/26/">26</a>
+  `;
+  const parsedEps = parseAnime4upEpisodesHtml(epHtml);
+  assert.equal(parsedEps.maxPage, 26);
+  assert.equal(parsedEps.episodes.length, 2);
+  assert.equal(parsedEps.episodes[0].number, 1);
+  assert.equal(parsedEps.episodes[1].isMovie, true);
+
+  const serverHtml = `
+    <script>const episodeId = 98765;</script>
+    <ul id="episode-servers">
+      <li data-watch="${'1'.repeat(32)}"><bdi class="watch-server-name">anime4up1</bdi><span class="quality">FHD</span></li>
+      <li data-watch="${'2'.repeat(32)}"><bdi class="watch-server-name">anime4up2</bdi><span class="quality">HD</span></li>
+      <li data-watch="${'3'.repeat(32)}"><bdi class="watch-server-name">4shared</bdi><span class="quality">HD</span></li>
+      <li data-watch="${'4'.repeat(32)}"><bdi class="watch-server-name">MegaMax</bdi><span class="quality">FHD</span></li>
+      <li data-watch="${'5'.repeat(32)}"><bdi class="watch-server-name">MegaMax 2</bdi><span class="quality">FHD</span></li>
+      <li data-watch="${'6'.repeat(32)}"><bdi class="watch-server-name">Mp4upload</bdi><span class="quality">FHD</span></li>
+      <li data-watch="${'7'.repeat(32)}"><bdi class="watch-server-name">Uqload</bdi><span class="quality">HD</span></li>
+    </ul>
+  `;
+  const parsedServers = parseAnime4upServersFromEpisodeHtml(serverHtml);
+  assert.equal(parsedServers.episodeId, '98765');
+  assert.ok(!parsedServers.servers.some((s) => /anime4up|4shared/i.test(s.id)));
+  assert.equal(parsedServers.servers[0].id, 'megamax');
+  assert.equal(parsedServers.servers[1].id, 'megamax2');
+  assert.equal(parsedServers.servers[0].hostKey, parsedServers.servers[1].hostKey);
+  assert.equal(parsedServers.servers[2].id, 'mp4upload');
+  assert.equal(parsedServers.servers[3].id, 'uqload');
+});
+
+test('resolveWitAnimeSources fails over cleanly from WitAnime HTTP 403 to Arabic backup mirrors and supports mirror switching', async () => {
+  const {
+    resetWitAnimeMemoryCachesForTests,
+    resolveWitAnimeSources,
+    setWitAnimeCacheFileForTests,
+  } = await import('./witanimeProxy');
+
+  const prevFetch = globalThis.fetch;
+  resetWitAnimeMemoryCachesForTests();
+  setWitAnimeCacheFileForTests('off');
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+    if (url.startsWith('https://witanime.site')) {
+      return new Response('Forbidden by Cloudflare WAF', { status: 403 });
+    }
+    if (url.startsWith('https://animee4up.com/?search_param=animes')) {
+      return new Response(
+        `<div class="anime-card-container">
+          <div class="anime-card-title"><h3><a href="https://animee4up.com/anime/one-piece-gfjgfh/">One Piece</a></h3></div>
+          <div class="anime-card-type">TV</div>
+        </div>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/anime/one-piece-gfjgfh/') {
+      return new Response(
+        `<a href="https://animee4up.com/episode/one-piece-episode-1/">الحلقة 1</a>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/episode/one-piece-episode-1/') {
+      return new Response(
+        `<script>const episodeId = 555;</script>
+        <ul id="episode-servers">
+          <li data-watch="${'a'.repeat(32)}"><bdi class="watch-server-name">anime4up1</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'b'.repeat(32)}"><bdi class="watch-server-name">MegaMax</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'c'.repeat(32)}"><bdi class="watch-server-name">MegaMax 2</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'d'.repeat(32)}"><bdi class="watch-server-name">Mp4upload</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'e'.repeat(32)}"><bdi class="watch-server-name">Uqload</bdi><span class="quality">HD</span></li>
+        </ul>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/episode/one-piece-episode-1/?a4sl_media=1') {
+      const bodyStr = String(init?.body || '');
+      if (bodyStr.includes('b'.repeat(32))) {
+        return Response.json({ play: 'https://megamax.me/iframe/TestEmbed123' });
+      }
+      if (bodyStr.includes('d'.repeat(32))) {
+        return Response.json({ play: 'https://mp4upload.com/embed-test456.html' });
+      }
+      if (bodyStr.includes('e'.repeat(32))) {
+        return Response.json({ play: 'https://uqload.is/e/test789' });
+      }
+      return Response.json({ play: '' });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const primary = await resolveWitAnimeSources({
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(primary.available, true);
+    assert.equal(primary.slug, 'a4u--one-piece-gfjgfh');
+    assert.equal(primary.sources.length, 2);
+    assert.equal(primary.sources[0].id, 'megamax');
+    assert.equal(primary.sources[0].url, 'https://megamax.me/iframe/TestEmbed123');
+    assert.equal(primary.sources[1].id, 'mp4upload');
+    assert.equal(primary.sources[1].url, 'https://mp4upload.com/embed-test456.html');
+    assert.ok(primary.mirrors?.some((m) => m.id === 'uqload' && !m.url));
+
+    const switched = await resolveWitAnimeSources({
+      slug: primary.slug,
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+      prefer: 'uqload',
+    });
+    assert.equal(switched.available, true);
+    assert.equal(switched.sources[0].id, 'uqload');
+    assert.equal(switched.sources[0].url, 'https://uqload.is/e/test789');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+  }
+});

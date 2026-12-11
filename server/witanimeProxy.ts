@@ -1,3 +1,11 @@
+import {
+  ANIME4UP_BASE_URL,
+  fetchAnime4upCatalogFallback,
+  fetchAnime4upDetailFallback,
+  resetAnime4upMemoryCachesForTests,
+  resolveAnime4upFallbackSources,
+} from './anime4upFallback.ts';
+
 export const WITANIME_BASE_URL = 'https://witanime.site';
 
 export interface WitAnimeCatalogEntry {
@@ -314,6 +322,7 @@ export function resetWitAnimeMemoryCachesForTests(): void {
   watchCooldownUntil = 0;
   storeHydrated = false;
   hydratePromise = null;
+  resetAnime4upMemoryCachesForTests();
 }
 
 function sleep(ms: number): Promise<void> {
@@ -602,6 +611,19 @@ export async function fetchWitAnimeCatalog(
     return { items: cached.items, source: 'WitAnime', page: safePage, query: cleanQuery };
   }
 
+  if (!fetchedOk && rateLimited) {
+    const backup = await fetchAnime4upCatalogFallback(cleanQuery, safePage).catch(() => null);
+    if (backup && backup.items.length > 0) {
+      const backupSliced = backup.items.slice(0, 36);
+      catalogCache.set(cacheKey, {
+        expiresAt: Date.now() + 15 * 60 * 1000,
+        items: backupSliced,
+      });
+      pruneMapBySize(catalogCache, 140);
+      return { items: backupSliced, source: 'WitAnime', page: safePage, query: cleanQuery };
+    }
+  }
+
   return {
     items: sliced,
     source: 'WitAnime',
@@ -613,7 +635,12 @@ export async function fetchWitAnimeCatalog(
 
 function sanitizeSlug(rawSlug: string): string {
   const clean = String(rawSlug || '').trim().replace(/^\/+|\/+$/g, '');
-  if (!clean || !/^[a-z0-9][a-z0-9-]*$/i.test(clean)) return '';
+  if (!clean || clean.includes('..') || clean.includes('/') || clean.includes('\\')) return '';
+  if (clean.startsWith('a4u--')) {
+    const inner = clean.slice(5);
+    return inner && /^[a-z0-9_-]+$/i.test(inner) ? clean : '';
+  }
+  if (!/^[a-z0-9][a-z0-9-]*$/i.test(clean)) return '';
   return clean;
 }
 
@@ -621,6 +648,9 @@ export async function fetchWitAnimeDetail(rawSlug: string): Promise<WitAnimeDeta
   await hydrateWitAnimeStore();
   const slug = sanitizeSlug(rawSlug);
   if (!slug) return null;
+  if (slug.startsWith('a4u--')) {
+    return fetchAnime4upDetailFallback(slug);
+  }
 
   const cached = detailCache.get(slug);
   if (cached && cached.expiresAt > Date.now()) {
@@ -1865,6 +1895,89 @@ export async function resolveWitAnimeSources(opts: {
     .map((t) => String(t || '').trim())
     .filter(Boolean);
 
+  const tryAnime4upBackup = () =>
+    resolveAnime4upFallbackSources(
+      {
+        slug,
+        title: opts.title,
+        titles: candidateTitles,
+        format: opts.format,
+        episode,
+        prefer: preferServer,
+      },
+      {
+        buildSearchQueries,
+        pickBestCandidate: pickBestWitAnimeCandidate,
+        fetchAniListAltTitles: fetchAniListAltTitlesForQuery,
+      }
+    );
+
+  const cacheBackupResult = (primaryKey: string, res: WitAnimeStreamResult) => {
+    const exp = Date.now() + 15 * 60 * 1000;
+    if (primaryKey) {
+      sourcesCache.set(primaryKey, { expiresAt: exp, result: res });
+    }
+    if (res.slug) {
+      const slugKey = `${res.slug}::${episode}::${preferredTrack}::${preferServer || 'auto'}`;
+      sourcesCache.set(slugKey, { expiresAt: exp, result: res });
+    }
+    pruneCache(sourcesCache, 160);
+  };
+
+  if (slug.startsWith('a4u--')) {
+    const a4uCacheKey = opts.subtitlesOnly
+      ? `${slug}::${episode}::subs`
+      : `${slug}::${episode}::${preferredTrack}::${preferServer || 'auto'}`;
+
+    if (opts.subtitlesOnly) {
+      return {
+        available: false,
+        slug,
+        episode,
+        watchUrl: `${ANIME4UP_BASE_URL}/anime/${encodeURIComponent(slug.slice(5))}/`,
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+      };
+    }
+
+    if (!opts.refresh) {
+      const cached = sourcesCache.get(a4uCacheKey);
+      if (cached && cached.expiresAt > Date.now() && cached.result.available) {
+        return cached.result;
+      }
+    }
+
+    const existingA4uFlight = inFlightSources.get(a4uCacheKey);
+    if (existingA4uFlight) return existingA4uFlight;
+
+    const a4uFlight = (async (): Promise<WitAnimeStreamResult> => {
+      const backup = await tryAnime4upBackup().catch(() => null);
+      if (backup && backup.available && backup.sources.length > 0) {
+        cacheBackupResult(a4uCacheKey, backup);
+        return backup;
+      }
+      return {
+        available: false,
+        slug,
+        episode,
+        watchUrl: `${ANIME4UP_BASE_URL}/anime/${encodeURIComponent(slug.slice(5))}/`,
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        reason: `Episode ${episode} Arabic mirrors are currently unavailable.`,
+      };
+    })();
+    inFlightSources.set(a4uCacheKey, a4uFlight);
+    try {
+      return await a4uFlight;
+    } finally {
+      inFlightSources.delete(a4uCacheKey);
+    }
+  }
+
   let slugLookupRateLimited = false;
   let slugLookupStatus: number | undefined;
   if (!slug && candidateTitles.length > 0) {
@@ -1875,6 +1988,59 @@ export async function resolveWitAnimeSources(opts: {
   }
 
   if (!slug) {
+    if (!opts.subtitlesOnly && candidateTitles.length > 0) {
+      const backupTitleKey = `a4u-title::${candidateTitles[0].toLowerCase()}::${episode}::${preferredTrack}::${preferServer || 'auto'}`;
+      if (!opts.refresh) {
+        const cachedBackup = sourcesCache.get(backupTitleKey);
+        if (cachedBackup && cachedBackup.expiresAt > Date.now() && cachedBackup.result.available) {
+          return cachedBackup.result;
+        }
+      }
+      const existingFlight = inFlightSources.get(backupTitleKey);
+      if (existingFlight) {
+        return existingFlight;
+      }
+      const fallbackFlight = (async (): Promise<WitAnimeStreamResult | null> => {
+        const backup = await tryAnime4upBackup().catch(() => null);
+        if (backup && backup.available && backup.sources.length > 0) {
+          cacheBackupResult(backupTitleKey, backup);
+          return backup;
+        }
+        return null;
+      })();
+      const wrappedFlight = fallbackFlight.then((hit): WitAnimeStreamResult => {
+        if (hit) return hit;
+        const isEdgeBlock = slugLookupStatus === 403 || slugLookupStatus === 401;
+        return {
+          available: false,
+          slug: '',
+          episode,
+          watchUrl: WITANIME_BASE_URL,
+          sources: [],
+          mirrors: [],
+          downloads: [],
+          subtitleTracks: [],
+          ...(slugLookupRateLimited
+            ? {
+                blockedByAntiBot: true,
+                statusCode: slugLookupStatus || 429,
+                reason: isEdgeBlock
+                  ? `WitAnime blocked the edge server request (HTTP ${slugLookupStatus}).`
+                  : 'WitAnime server is temporarily busy. Please try again in a moment.',
+              }
+            : {
+                reason: 'No matching anime entry was found on WitAnime.',
+              }),
+        };
+      });
+      inFlightSources.set(backupTitleKey, wrappedFlight);
+      try {
+        return await wrappedFlight;
+      } finally {
+        inFlightSources.delete(backupTitleKey);
+      }
+    }
+
     const isEdgeBlock = slugLookupStatus === 403 || slugLookupStatus === 401;
     return {
       available: false,
@@ -2119,6 +2285,13 @@ export async function resolveWitAnimeSources(opts: {
           allowExpired: true,
         });
         if (staleFallback) return staleFallback;
+      }
+      if (!opts.subtitlesOnly) {
+        const backup = await tryAnime4upBackup().catch(() => null);
+        if (backup && backup.available && backup.sources.length > 0) {
+          cacheBackupResult(cacheKey, backup);
+          return backup;
+        }
       }
       const failResult: WitAnimeStreamResult = {
         available: false,
@@ -2428,6 +2601,13 @@ export async function resolveWitAnimeSources(opts: {
                   ? `${formatMirrorLabel(exactPreferred.label)} (${exactPreferred.quality}) is unavailable for this episode.`
                   : 'WitAnime did not return a playable embed stream for this episode.',
       };
+      if (sources.length === 0 && !opts.subtitlesOnly && (hitEdgeBlockStatus || hitRateLimit)) {
+        const backup = await tryAnime4upBackup().catch(() => null);
+        if (backup && backup.available && backup.sources.length > 0) {
+          cacheBackupResult(cacheKey, backup);
+          return backup;
+        }
+      }
       if (sources.length > 0) {
         sourcesCache.set(cacheKey, { expiresAt: Date.now() + 15 * 60 * 1000, result });
         pruneCache(sourcesCache, 160);
@@ -2444,6 +2624,13 @@ export async function resolveWitAnimeSources(opts: {
           })
         : null;
       if (staleFallback) return staleFallback;
+      if (!opts.subtitlesOnly) {
+        const backup = await tryAnime4upBackup().catch(() => null);
+        if (backup && backup.available && backup.sources.length > 0) {
+          cacheBackupResult(cacheKey, backup);
+          return backup;
+        }
+      }
       return {
         available: false,
         slug,
