@@ -184,38 +184,58 @@ export function parseAnime4upSearchHtml(html: string): WitAnimeCatalogEntry[] {
 export function parseAnime4upEpisodesHtml(html: string): {
   episodes: Array<{ number: number; url: string; isMovie: boolean }>;
   maxPage: number;
+  firstEpUrl?: string;
 } {
   const epMap = new Map<string, { number: number; url: string; isMovie: boolean }>();
-  const epRe = /<a\b[^>]*href="(https:\/\/animee4up\.com\/episode\/([^"/?#]+)\/?)"[^>]*>([\s\S]*?)<\/a>/gi;
+  let firstEpUrl = '';
+  const epRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
   let m: RegExpExecArray | null;
 
   while ((m = epRe.exec(html)) !== null) {
-    const fullUrl = m[1];
-    const rawSeg = safeDecodeUri(m[2] || '');
-    const innerText = stripTags(m[3] || '');
+    const attrs = m[1] || '';
+    const hrefMatch = attrs.match(/\bhref=["'](https:\/\/animee4up\.com\/episode\/([^"'?#]+)\/?)[^"']*["']/i);
+    if (!hrefMatch) continue;
+
+    const fullUrl = hrefMatch[1];
+    const rawSeg = safeDecodeUri(hrefMatch[2] || '');
     if (!rawSeg || fullUrl.includes('/feed/')) continue;
 
-    const isMovie = /(?:^|[\s-])(?:فيلم|movie|film)(?:$|[\s-])/i.test(`${rawSeg} ${innerText}`);
+    const innerText = stripTags(m[2] || '');
+    const ariaLabel = decodeHtml(attrs.match(/\baria-label=["']([^"']*)["']/i)?.[1] || '');
+    const titleAttr = decodeHtml(attrs.match(/\btitle=["']([^"']*)["']/i)?.[1] || '');
+    const isShortcut = /\banime-first-ep\b/i.test(attrs);
+    if (isShortcut && !firstEpUrl) {
+      firstEpUrl = fullUrl;
+    }
+
+    const labelText = [innerText, ariaLabel, titleAttr].filter(Boolean).join(' ');
+    const isMovie = /(?:^|[\s-])(?:فيلم|فلم|movie|film)(?:$|[\s-])/i.test(`${rawSeg} ${labelText}`);
     const epMatch =
-      innerText.match(/(?:الحلقة|حلقة|episode|ep)\s*(\d{1,4})(?!\w)/i) ||
+      labelText.match(/(?:الحلقة|حلقة|episode|ep)\s*(\d{1,4})(?!\w)/i) ||
       rawSeg.match(/(?:الحلقة|حلقة|episode|ep)[-_\s]*(\d{1,4})(?=$|[-_\s])/i) ||
       innerText.match(/^\s*(\d{1,4})\s*$/) ||
       rawSeg.match(/-(\d{1,4})(?:-مترجمة|-والاخيرة|-الأخيرة)?$/i);
     const num = epMatch ? Number(epMatch[1]) : isMovie ? 1 : 0;
-    if (!epMap.has(fullUrl)) {
-      epMap.set(fullUrl, { number: num, url: fullUrl, isMovie });
+
+    const normKey = fullUrl.replace(/\/+$/, '');
+    const existing = epMap.get(normKey);
+    if (!existing) {
+      epMap.set(normKey, { number: num, url: fullUrl, isMovie });
+    } else {
+      if (existing.number <= 0 && num > 0) existing.number = num;
+      if (!existing.isMovie && isMovie) existing.isMovie = true;
     }
   }
 
   let maxPage = 1;
-  const pageRe = /\/page\/(\d+)\//gi;
+  const pageRe = /(?:\/page\/(\d+)\/|data-max-pages=["'](\d+)["'])/gi;
   let pm: RegExpExecArray | null;
   while ((pm = pageRe.exec(html)) !== null) {
-    const p = Number(pm[1]);
+    const p = Number(pm[1] || pm[2]);
     if (Number.isFinite(p) && p > maxPage) maxPage = p;
   }
 
-  return { episodes: [...epMap.values()], maxPage };
+  return { episodes: [...epMap.values()], maxPage, ...(firstEpUrl ? { firstEpUrl } : {}) };
 }
 
 export interface Anime4upServerCandidate {
@@ -442,7 +462,12 @@ async function findEpisodePageUrl(
   const p1 = parseAnime4upEpisodesHtml(p1Html);
   const directHit = pickMatch(p1.episodes);
   if (directHit) return directHit;
-  if (isMovie || p1.episodes.length === 0) return '';
+  if (isMovie) {
+    return p1.firstEpUrl || '';
+  }
+  if (p1.episodes.length === 0) {
+    return episode === 1 && p1.firstEpUrl ? p1.firstEpUrl : '';
+  }
 
   // Low episode numbers (1..48) are listed directly on ?ep_order=asc page 1
   if (episode <= 48) {
@@ -498,6 +523,10 @@ async function findEpisodePageUrl(
     }
   }
 
+  if (episode === 1 && p1.firstEpUrl) {
+    return p1.firstEpUrl;
+  }
+
   return '';
 }
 
@@ -509,6 +538,7 @@ export async function resolveAnime4upFallbackSources(
     format?: string;
     episode: number;
     prefer?: string;
+    refresh?: boolean;
   },
   helpers: {
     buildSearchQueries: (titles: string[]) => string[];
@@ -596,6 +626,14 @@ export async function resolveAnime4upFallbackSources(
   if (!a4uSlug) return null;
 
   const epCacheKey = `${a4uSlug}::${episode}::${opts.format || ''}`;
+  if (opts.refresh) {
+    episodeHtmlCache.delete(epCacheKey);
+    for (const k of resolvedMirrorCache.keys()) {
+      if (k.startsWith(`${epCacheKey}::`)) {
+        resolvedMirrorCache.delete(k);
+      }
+    }
+  }
   let epHtml = '';
   let epUrl = '';
   const cachedEp = episodeHtmlCache.get(epCacheKey);
@@ -619,7 +657,8 @@ export async function resolveAnime4upFallbackSources(
 
   const preferClean = String(opts.prefer || '').trim().toLowerCase();
   const exactPreferred = preferClean
-    ? servers.find((s) => s.id === preferClean || s.hostKey === preferClean.split('_')[0])
+    ? servers.find((s) => s.id === preferClean) ||
+      servers.find((s) => s.hostKey === preferClean.split('_')[0])
     : undefined;
   const targets = exactPreferred ? [exactPreferred] : servers;
 
@@ -633,7 +672,7 @@ export async function resolveAnime4upFallbackSources(
 
   for (const cand of targets) {
     const mirrorCacheKey = `${epCacheKey}::${cand.id}`;
-    const cachedMirror = resolvedMirrorCache.get(mirrorCacheKey);
+    const cachedMirror = !opts.refresh ? resolvedMirrorCache.get(mirrorCacheKey) : undefined;
     if (cachedMirror && cachedMirror.expiresAt > Date.now()) {
       resolvedMap.set(cand.id, cachedMirror.source);
       if (!seenHosts.has(cand.hostKey) || exactPreferred) {
@@ -799,6 +838,7 @@ export async function resolveArabicAnimeSources(opts: {
         format: opts.format,
         episode,
         prefer: preferServer,
+        refresh: opts.refresh,
       },
       {
         buildSearchQueries,

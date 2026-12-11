@@ -16,7 +16,8 @@ export type PlayerSourceId =
   | 'vidnest'
   | 'vidprime'
   | 'vidrock'
-  | 'vidsrc';
+  | 'vidsrc'
+  | 'direct';
 export type LibraryTab = 'watching' | 'later' | 'favorites' | 'history';
 export type SortMode = 'trending' | 'rating' | 'newest' | 'az' | 'relevance';
 export type ExplicitMode = 'All' | 'Explicit' | 'Ecchi' | 'Hentai' | 'Adult';
@@ -180,6 +181,7 @@ export interface CurrentPlayerTitle {
   backdrop: string;
   episodes: number;
   genres: string[];
+  preferOffline?: boolean;
 }
 
 export type VisitorDeviceType = 'desktop' | 'mobile' | 'tablet' | 'tv';

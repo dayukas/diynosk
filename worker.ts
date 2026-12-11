@@ -1,4 +1,6 @@
 import { handleArabicAnimeSourcesRequest } from './server/anime4upFallback.ts';
+import { handleDirectStreamsRequest } from './server/directProviders.ts';
+import { handleMediaProxyRequest } from './server/mediaProxy.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest, type ProxySubtitleEnv } from './server/subtitleProxy.ts';
 import {
   handleWitAnimeAnimeRequest,
@@ -96,7 +98,10 @@ async function handleWithEdgeCache(
 
   const cached = cache && !bypass ? await cache.match(cacheKey).catch(() => undefined) : undefined;
   if (cached) {
-    return cached;
+    const cachedBody = await cached.clone().text().catch(() => '');
+    if (shouldPersist(cached, cachedBody)) {
+      return cached;
+    }
   }
 
   const liveRes = await fetcher();
@@ -147,6 +152,40 @@ export default {
       }
     }
 
+    if (url.pathname === '/api/streams/direct') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return handleDirectStreamsRequest(url);
+      }
+    }
+
+    if (url.pathname === '/api/media/proxy') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+            'Access-Control-Allow-Headers': 'Range',
+          },
+        });
+      }
+      if (request.method === 'GET' || request.method === 'HEAD') {
+        return handleMediaProxyRequest(url, {
+          range: request.headers.get('Range'),
+          method: request.method,
+        });
+      }
+    }
+
     if (url.pathname === '/api/witanime/catalog' && request.method === 'GET') {
       return handleWithEdgeCache(
         request,
@@ -157,7 +196,12 @@ export default {
           if (!res.ok) return false;
           try {
             const parsed = JSON.parse(body);
-            return Array.isArray(parsed?.items) && parsed.items.length > 0 && !parsed.rateLimited;
+            return (
+              Array.isArray(parsed?.items) &&
+              parsed.items.length > 0 &&
+              !parsed.rateLimited &&
+              !parsed.items.some((it: any) => String(it?.slug || '').startsWith('a4u--'))
+            );
           } catch {
             return false;
           }
@@ -176,7 +220,7 @@ export default {
           if (!res.ok) return false;
           try {
             const parsed = JSON.parse(body);
-            return Boolean(parsed?.slug);
+            return Boolean(parsed?.slug && !String(parsed.slug).startsWith('a4u--'));
           } catch {
             return false;
           }
@@ -195,7 +239,18 @@ export default {
           if (!res.ok) return false;
           try {
             const parsed = JSON.parse(body);
-            return Boolean(parsed?.available && Array.isArray(parsed?.sources) && parsed.sources.length > 0);
+            if (!parsed?.available || !Array.isArray(parsed?.sources) || parsed.sources.length === 0) {
+              return false;
+            }
+            const slug = String(parsed.slug || '').toLowerCase();
+            const watchUrl = String(parsed.watchUrl || '').toLowerCase();
+            if (slug.startsWith('a4u--') || watchUrl.includes('animee4up.com')) {
+              return false;
+            }
+            const hasMegaMax = [...(parsed.sources || []), ...(parsed.mirrors || [])].some((m: any) =>
+              /^megamax/i.test(String(m?.id || m?.label || '').trim())
+            );
+            return !hasMegaMax;
           } catch {
             return false;
           }
@@ -214,7 +269,12 @@ export default {
           if (!res.ok) return false;
           try {
             const parsed = JSON.parse(body);
-            return Boolean(parsed?.available && Array.isArray(parsed?.sources) && parsed.sources.length > 0);
+            return Boolean(
+              parsed?.available &&
+                String(parsed?.slug || '').startsWith('a4u--') &&
+                Array.isArray(parsed?.sources) &&
+                parsed.sources.length > 0
+            );
           } catch {
             return false;
           }

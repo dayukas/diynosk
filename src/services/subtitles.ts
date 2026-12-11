@@ -8,7 +8,7 @@ export interface ExternalSubtitleTrack {
   releaseName: string;
   url: string;
   lang: 'ar';
-  source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie' | 'WitAnime' | 'Local file';
+  source: 'OpenSubtitles' | 'OpenSubtitles REST' | 'SubDL' | 'Wyzie' | 'WitAnime' | 'Direct HD' | 'Local file';
   qualityScore?: number;
   isAi?: boolean;
   matchPercent?: number;

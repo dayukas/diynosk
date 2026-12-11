@@ -153,6 +153,7 @@ let hydratePromise: Promise<void> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistWriteQueue: Promise<void> = Promise.resolve();
 let customCacheFileOverride: string | null = null;
+let forceFetchOverride = false;
 
 function isNodeRuntimeEnv(): boolean {
   return typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
@@ -197,14 +198,26 @@ export async function hydrateWitAnimeStore(): Promise<void> {
       const now = Date.now();
       if (parsed.slugs && typeof parsed.slugs === 'object') {
         for (const [k, v] of Object.entries(parsed.slugs)) {
-          if (v && v.slug && Number(v.expiresAt) > now && !slugCache.has(k)) {
+          if (
+            v &&
+            v.slug &&
+            !String(v.slug).startsWith('a4u--') &&
+            Number(v.expiresAt) > now &&
+            !slugCache.has(k)
+          ) {
             slugCache.set(k, { slug: String(v.slug), expiresAt: Number(v.expiresAt) });
           }
         }
       }
       if (parsed.details && typeof parsed.details === 'object') {
         for (const [k, v] of Object.entries(parsed.details)) {
-          if (v && v.detail && !detailCache.has(k)) {
+          if (
+            v &&
+            v.detail &&
+            !k.startsWith('a4u--') &&
+            !String(v.detail.slug || '').startsWith('a4u--') &&
+            !detailCache.has(k)
+          ) {
             detailCache.set(k, v);
           }
         }
@@ -212,13 +225,22 @@ export async function hydrateWitAnimeStore(): Promise<void> {
       if (parsed.catalogs && typeof parsed.catalogs === 'object') {
         for (const [k, v] of Object.entries(parsed.catalogs)) {
           if (v && Array.isArray(v.items) && v.items.length > 0 && !catalogCache.has(k)) {
-            catalogCache.set(k, v);
+            const cleanItems = v.items.filter((item) => item?.slug && !String(item.slug).startsWith('a4u--'));
+            if (cleanItems.length > 0) {
+              catalogCache.set(k, { ...v, items: cleanItems });
+            }
           }
         }
       }
       if (parsed.episodes && typeof parsed.episodes === 'object') {
         for (const [k, v] of Object.entries(parsed.episodes)) {
-          if (v && v.watchUrl && !persistedEpisodes.has(k)) {
+          if (
+            v &&
+            v.watchUrl &&
+            !k.startsWith('a4u--') &&
+            !String(v.watchUrl).includes('animee4up.com') &&
+            !persistedEpisodes.has(k)
+          ) {
             persistedEpisodes.set(k, v);
           }
         }
@@ -299,6 +321,10 @@ export function setWitAnimeCacheFileForTests(filePath: string | null): void {
   hydratePromise = null;
 }
 
+export function setWitAnimeForceFetchForTests(enabled: boolean): void {
+  forceFetchOverride = enabled;
+}
+
 export function resetWitAnimeMemoryCachesForTests(): void {
   if (persistTimer) {
     clearTimeout(persistTimer);
@@ -312,6 +338,7 @@ export function resetWitAnimeMemoryCachesForTests(): void {
   resolvedMirrorsByEpisode.clear();
   episodeManifestCache.clear();
   watchCooldownUntil = 0;
+  forceFetchOverride = false;
   storeHydrated = false;
   hydratePromise = null;
 }
@@ -397,11 +424,12 @@ function parseBrowseCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
   const seen = new Set<string>();
 
   const previewCardRe =
-    /<a\b[^>]*data-preview="https:\/\/witanime\.site\/preview\/anime\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    /<a\b[^>]*data-preview="https:\/\/witanime\.site\/preview\/(anime|movie)\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>/gi;
   let m: RegExpExecArray | null;
   while ((m = previewCardRe.exec(html)) !== null) {
-    const slug = String(m[1] || '').trim();
-    const inner = m[2] || '';
+    const kind = m[1].toLowerCase() === 'movie' ? 'movie' : 'anime';
+    const slug = String(m[2] || '').trim();
+    const inner = m[3] || '';
     if (!slug || seen.has(slug)) continue;
 
     const imgMatch = inner.match(/<img[^>]+src="([^"]+)"/i);
@@ -411,7 +439,7 @@ function parseBrowseCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
     const poster = normalizeWitAnimeImage(imgMatch?.[1] || '');
 
     const badgeMatch = inner.match(/rounded-md[^>]*>([^<]+)</i);
-    const format = normalizeAnimeFormat(badgeMatch?.[1] || 'TV');
+    const format = kind === 'movie' ? 'MOVIE' : normalizeAnimeFormat(badgeMatch?.[1] || 'TV');
 
     const ratingMatch = inner.match(/<\/svg>\s*([0-9]+(?:\.[0-9]+)?)\s*<\/span>/i);
     const ratingNum = ratingMatch ? Number(ratingMatch[1]) : NaN;
@@ -422,7 +450,7 @@ function parseBrowseCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
       slug,
       title,
       poster,
-      url: `${WITANIME_BASE_URL}/anime/${encodeURIComponent(slug)}`,
+      url: `${WITANIME_BASE_URL}/${kind}/${encodeURIComponent(slug)}`,
       format,
       rating,
     });
@@ -442,7 +470,7 @@ function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
     const slug = String(m[1] || '').trim();
     const epNum = Math.max(1, Number(m[2]) || 1);
     const inner = m[3] || '';
-    if (!slug || seen.has(slug)) continue;
+    if (!slug || seen.has(slug) || slug === 'movie') continue;
 
     const imgMatch = inner.match(/<img[^>]+src="([^"]+)"/i);
     const altMatch = inner.match(/<img[^>]+alt="([^"]*)"/i);
@@ -464,22 +492,23 @@ function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
   }
 
   const topRowRe =
-    /<div[^>]*group\/row[^>]*>([\s\S]{0,2200}?)<a[^>]+href="https:\/\/witanime\.site\/anime\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>([\s\S]{0,1600}?)<\/div>\s*<\/div>/gi;
+    /<div[^>]*group\/row[^>]*>([\s\S]{0,2200}?)<a[^>]+href="https:\/\/witanime\.site\/(anime|movie)\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>([\s\S]{0,1600}?)<\/div>\s*<\/div>/gi;
   while ((m = topRowRe.exec(html)) !== null) {
-    const slug = String(m[2] || '').trim();
+    const kind = m[2].toLowerCase() === 'movie' ? 'movie' : 'anime';
+    const slug = String(m[3] || '').trim();
     if (!slug || seen.has(slug)) continue;
-    const block = `${m[1]}${m[3]}${m[4]}`;
+    const block = `${m[1]}${m[4]}${m[5]}`;
     const posterMatch = block.match(/https:\/\/images\.witanime\.site\/posters\/[a-z0-9]+\.[a-z]+/i);
     const poster = normalizeWitAnimeImage(posterMatch?.[0] || '');
-    const title = stripTags(m[3] || '') || slug.replace(/-/g, ' ');
+    const title = stripTags(m[4] || '') || slug.replace(/-/g, ' ');
     if (!title) continue;
     seen.add(slug);
     out.push({
       slug,
       title,
       poster,
-      url: `${WITANIME_BASE_URL}/anime/${encodeURIComponent(slug)}`,
-      format: 'TV',
+      url: `${WITANIME_BASE_URL}/${kind}/${encodeURIComponent(slug)}`,
+      format: kind === 'movie' ? 'MOVIE' : 'TV',
       rating: '',
     });
   }
@@ -490,7 +519,7 @@ function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
 export async function fetchWitAnimeCatalog(
   query = '',
   page = 1,
-  opts: { refresh?: boolean } = {}
+  opts: { refresh?: boolean; format?: string } = {}
 ): Promise<{
   items: WitAnimeCatalogEntry[];
   source: 'WitAnime';
@@ -502,7 +531,8 @@ export async function fetchWitAnimeCatalog(
   await hydrateWitAnimeStore();
   const cleanQuery = String(query || '').trim();
   const safePage = Math.max(1, Math.min(20, Number(page) || 1));
-  const cacheKey = `${cleanQuery.toLowerCase()}::${safePage}`;
+  const formatUpper = String(opts.format || '').trim().toUpperCase();
+  const cacheKey = `${cleanQuery.toLowerCase()}::${safePage}::${formatUpper}`;
 
   const cached = catalogCache.get(cacheKey);
   if (!opts.refresh && cached && cached.expiresAt > Date.now()) {
@@ -514,23 +544,60 @@ export async function fetchWitAnimeCatalog(
   let rateLimited = false;
   let lastStatusCode: number | undefined;
 
+  const fetchSearchQuery = async (targetUrl: string): Promise<{ entries: WitAnimeCatalogEntry[]; ok: boolean; status: number }> => {
+    let res = await fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS });
+    if (res.status === 429) {
+      await sleep(950);
+      res = await fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS });
+    }
+    if (res.ok) {
+      const html = await res.text();
+      return { entries: parseBrowseCardsFromHtml(html), ok: true, status: res.status };
+    }
+    return { entries: [], ok: false, status: res.status };
+  };
+
   try {
     if (cleanQuery) {
-      const params = new URLSearchParams({ search: cleanQuery, sort: 'popular' });
-      if (safePage > 1) params.set('page', String(safePage));
-      const searchUrl = `${WITANIME_BASE_URL}/browse?${params.toString()}`;
-      let res = await fetchWithTimeout(searchUrl, { headers: DEFAULT_HEADERS });
-      if (res.status === 429) {
-        await sleep(950);
-        res = await fetchWithTimeout(searchUrl, { headers: DEFAULT_HEADERS });
-      }
-      lastStatusCode = res.status;
-      if (res.ok) {
+      const quickSearchUrl = `${WITANIME_BASE_URL}/search?q=${encodeURIComponent(cleanQuery)}`;
+      const browseParams = new URLSearchParams({ search: cleanQuery, sort: 'popular' });
+      if (safePage > 1) browseParams.set('page', String(safePage));
+      const browseSearchUrl = `${WITANIME_BASE_URL}/browse?${browseParams.toString()}`;
+
+      // /search?q= indexes movies alongside TV series, whereas /browse omits movies on live WitAnime.
+      const primaryUrl = safePage === 1 && formatUpper === 'MOVIE' ? quickSearchUrl : browseSearchUrl;
+      const secondaryUrl = primaryUrl === quickSearchUrl ? browseSearchUrl : quickSearchUrl;
+
+      const first = await fetchSearchQuery(primaryUrl);
+      lastStatusCode = first.status;
+      if (first.ok) {
         fetchedOk = true;
-        const html = await res.text();
-        items = parseBrowseCardsFromHtml(html);
-      } else if (res.status === 429 || res.status === 403 || res.status >= 500) {
+        items = first.entries;
+      } else if (first.status === 429 || first.status === 403 || first.status >= 500) {
         rateLimited = true;
+      }
+
+      const needsMovieSupplement =
+        safePage === 1 &&
+        !rateLimited &&
+        (items.length === 0 || (formatUpper === 'MOVIE' && !items.some((i) => i.format === 'MOVIE')));
+
+      if (needsMovieSupplement && safePage === 1) {
+        const second = await fetchSearchQuery(secondaryUrl);
+        if (!fetchedOk) lastStatusCode = second.status;
+        if (second.ok) {
+          fetchedOk = true;
+          rateLimited = false;
+          const seen = new Set(items.map((e) => e.slug));
+          for (const e of second.entries) {
+            if (!seen.has(e.slug)) {
+              seen.add(e.slug);
+              items.push(e);
+            }
+          }
+        } else if (!fetchedOk && (second.status === 429 || second.status === 403 || second.status >= 500)) {
+          rateLimited = true;
+        }
       }
     } else if (safePage === 1) {
       const [homeRes, browseRes] = await Promise.allSettled([
@@ -628,15 +695,25 @@ export async function fetchWitAnimeDetail(rawSlug: string): Promise<WitAnimeDeta
   }
 
   let res: Response | null = null;
+  let fetchedAsMovie = false;
   try {
     res = await fetchWithTimeout(`${WITANIME_BASE_URL}/anime/${encodeURIComponent(slug)}`, {
       headers: DEFAULT_HEADERS,
     });
+    if (!res.ok && (res.status === 404 || res.status === 400)) {
+      const movieRes = await fetchWithTimeout(`${WITANIME_BASE_URL}/movie/${encodeURIComponent(slug)}`, {
+        headers: DEFAULT_HEADERS,
+      });
+      if (movieRes.ok) {
+        res = movieRes;
+        fetchedAsMovie = true;
+      }
+    }
   } catch {
     return cached?.detail || null;
   }
-  if (!res.ok) {
-    return res.status !== 404 && cached?.detail ? cached.detail : null;
+  if (!res || !res.ok) {
+    return res && res.status !== 404 && cached?.detail ? cached.detail : null;
   }
   const html = await res.text();
 
@@ -671,9 +748,10 @@ export async function fetchWitAnimeDetail(rawSlug: string): Promise<WitAnimeDeta
   const yearMatch = String(ldSeries?.startDate || '').match(/\d{4}/);
   const year = yearMatch ? yearMatch[0] : '';
 
+  const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const epMap = new Map<number, string>();
   const epRe = new RegExp(
-    `href="(https:\\/\\/witanime\\.site\\/watch\\/${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\/(\\d+))"`,
+    `href="(https:\\/\\/witanime\\.site\\/watch\\/${escapedSlug}\\/(\\d+))"`,
     'gi'
   );
   let epMatch: RegExpExecArray | null;
@@ -683,6 +761,14 @@ export async function fetchWitAnimeDetail(rawSlug: string): Promise<WitAnimeDeta
       epMap.set(epNum, epMatch[1]);
     }
   }
+  const movieWatchRe = new RegExp(
+    `href="(https:\\/\\/witanime\\.site\\/watch\\/movie\\/${escapedSlug})"`,
+    'i'
+  );
+  const movieWatchMatch = html.match(movieWatchRe);
+  if (movieWatchMatch && !epMap.has(1)) {
+    epMap.set(1, movieWatchMatch[1]);
+  }
 
   const episodes: WitAnimeEpisodeLink[] = [...epMap.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -691,7 +777,7 @@ export async function fetchWitAnimeDetail(rawSlug: string): Promise<WitAnimeDeta
   const ldCount = Number(ldSeries?.numberOfEpisodes) || 0;
   const maxEp = episodes.length ? episodes[episodes.length - 1].number : 0;
   const numberOfEpisodes = Math.max(ldCount, maxEp, episodes.length);
-  const format = ldSeries?.['@type'] === 'Movie' ? 'MOVIE' : 'TV';
+  const format = fetchedAsMovie || ldSeries?.['@type'] === 'Movie' || Boolean(movieWatchMatch) ? 'MOVIE' : 'TV';
 
   const detail: WitAnimeDetail = {
     slug,
@@ -817,6 +903,7 @@ async function createWitAnimeSession(
   }
   const isNodeRuntime =
     !opts?.forceFetch &&
+    !forceFetchOverride &&
     typeof process !== 'undefined' &&
     Boolean(process.versions && process.versions.node);
 
@@ -1417,21 +1504,26 @@ export async function fetchAniListAltTitlesForQuery(rawTitle: string): Promise<s
 
 async function resolveWitAnimeSlugFromTitles(
   titles: string[],
-  desiredFormat?: string
+  desiredFormat?: string,
+  refresh = false
 ): Promise<{ slug: string; rateLimited?: boolean; statusCode?: number }> {
   await hydrateWitAnimeStore();
   const queries = buildSearchQueries(titles);
   if (!queries.length) return { slug: '' };
 
   const slugCacheKey = `${queries.map((q) => q.toLowerCase()).join('|')}::${String(desiredFormat || '').toUpperCase()}`;
-  const cachedSlug = slugCache.get(slugCacheKey);
-  if (cachedSlug && cachedSlug.expiresAt > Date.now()) {
-    return { slug: cachedSlug.slug };
+  if (!refresh) {
+    const cachedSlug = slugCache.get(slugCacheKey);
+    if (cachedSlug && cachedSlug.expiresAt > Date.now() && !cachedSlug.slug.startsWith('a4u--')) {
+      return { slug: cachedSlug.slug };
+    }
   }
   const singleTitleKey = `${queries[0].toLowerCase()}::${String(desiredFormat || '').toUpperCase()}`;
-  const cachedSingle = slugCache.get(singleTitleKey);
-  if (cachedSingle && cachedSingle.expiresAt > Date.now()) {
-    return { slug: cachedSingle.slug };
+  if (!refresh) {
+    const cachedSingle = slugCache.get(singleTitleKey);
+    if (cachedSingle && cachedSingle.expiresAt > Date.now() && !cachedSingle.slug.startsWith('a4u--')) {
+      return { slug: cachedSingle.slug };
+    }
   }
 
   const existingLookup = inFlightSlugLookups.get(slugCacheKey) || inFlightSlugLookups.get(singleTitleKey);
@@ -1461,7 +1553,7 @@ async function resolveWitAnimeSlugFromTitles(
     for (let qi = 0; qi < Math.min(3, queries.length); qi++) {
       try {
         if (qi > 0) await sleep(180);
-        const cat = await fetchWitAnimeCatalog(queries[qi], 1);
+        const cat = await fetchWitAnimeCatalog(queries[qi], 1, { format: desiredFormat, refresh });
         if (cat.rateLimited) {
           sawRateLimit = true;
           lastErrorStatus = cat.statusCode;
@@ -1492,7 +1584,7 @@ async function resolveWitAnimeSlugFromTitles(
         for (let ei = 0; ei < Math.min(2, extraQueries.length); ei++) {
           try {
             await sleep(180);
-            const cat = await fetchWitAnimeCatalog(extraQueries[ei], 1);
+            const cat = await fetchWitAnimeCatalog(extraQueries[ei], 1, { format: desiredFormat, refresh });
             if (cat.rateLimited) {
               sawRateLimit = true;
               lastErrorStatus = cat.statusCode;
@@ -1868,7 +1960,7 @@ export async function resolveWitAnimeSources(opts: {
   let slugLookupRateLimited = false;
   let slugLookupStatus: number | undefined;
   if (!slug && candidateTitles.length > 0) {
-    const slugRes = await resolveWitAnimeSlugFromTitles(candidateTitles, opts.format);
+    const slugRes = await resolveWitAnimeSlugFromTitles(candidateTitles, opts.format, Boolean(opts.refresh));
     slug = slugRes.slug;
     slugLookupRateLimited = Boolean(slugRes.rateLimited);
     slugLookupStatus = slugRes.statusCode;
@@ -2103,12 +2195,28 @@ export async function resolveWitAnimeSources(opts: {
   };
 
   const runResolve = (async (): Promise<WitAnimeStreamResult> => {
-    const watchPath = `/watch/${encodeURIComponent(slug)}/${episode}`;
-    const watchUrl = `${WITANIME_BASE_URL}${watchPath}`;
+    const knownMovieDetail = detailCache.get(slug)?.detail?.format === 'MOVIE';
+    const isMovieRequest =
+      episode === 1 && (String(opts.format || '').toUpperCase() === 'MOVIE' || knownMovieDetail);
+    const seriesWatchPath = `/watch/${encodeURIComponent(slug)}/${episode}`;
+    const movieWatchPath = `/watch/movie/${encodeURIComponent(slug)}`;
+
+    let watchPath = isMovieRequest ? movieWatchPath : seriesWatchPath;
+    let watchUrl = `${WITANIME_BASE_URL}${watchPath}`;
     const manifestKey = `${slug}::${episode}`;
     const cachedBefore = episodeManifestCache.get(manifestKey);
     const hasValidManifest = Boolean(!opts.refresh && cachedBefore && cachedBefore.expiresAt > Date.now());
-    const outcome = await getOrFetchEpisodeManifest(manifestKey, watchPath, watchUrl);
+    let outcome = await getOrFetchEpisodeManifest(manifestKey, watchPath, watchUrl);
+    if (!outcome.manifest && outcome.statusCode === 404 && episode === 1) {
+      const altPath = watchPath === movieWatchPath ? seriesWatchPath : movieWatchPath;
+      const altUrl = `${WITANIME_BASE_URL}${altPath}`;
+      const altOutcome = await getOrFetchEpisodeManifest(manifestKey, altPath, altUrl);
+      if (altOutcome.manifest || altOutcome.statusCode !== 404) {
+        watchPath = altPath;
+        watchUrl = altUrl;
+        outcome = altOutcome;
+      }
+    }
     if (!outcome.manifest) {
       if (outcome.statusCode !== 404 && !opts.subtitlesOnly) {
         const staleFallback = buildResultFromPersistedEpisode({
@@ -2515,9 +2623,10 @@ const CORS_HEADERS = {
 export async function handleWitAnimeCatalogRequest(url: URL): Promise<Response> {
   const q = String(url.searchParams.get('q') || url.searchParams.get('search') || '').trim().slice(0, 160);
   const page = Math.max(1, Math.min(20, Number(url.searchParams.get('page')) || 1));
+  const format = String(url.searchParams.get('format') || '').trim().toUpperCase();
   const refresh = url.searchParams.get('refresh') === '1';
   try {
-    const payload = await fetchWitAnimeCatalog(q, page, { refresh });
+    const payload = await fetchWitAnimeCatalog(q, page, { refresh, ...(format ? { format } : {}) });
     return Response.json(payload, {
       headers: {
         ...CORS_HEADERS,

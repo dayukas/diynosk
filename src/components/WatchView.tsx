@@ -406,7 +406,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
     const forceRefresh = witanimeForceRefreshRef.current;
     witanimeForceRefreshRef.current = false;
 
-    const incomingSlug = currentTitle.witanimeSlug || '';
+    const incomingSlug =
+      currentTitle.witanimeSlug && !currentTitle.witanimeSlug.startsWith('a4u--')
+        ? currentTitle.witanimeSlug
+        : '';
     const requestSig = [
       currentTitle.kind,
       currentTitle.title,
@@ -657,7 +660,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
       const controller = new AbortController();
       witMirrorSwitchRef.current = controller;
       setWitanimeSwitchingId(mirror.id);
-      const slug = witResolvedSlugRef.current || currentTitle.witanimeSlug || '';
+      const rawWitSlug = witResolvedSlugRef.current || currentTitle.witanimeSlug || '';
+      const slug = rawWitSlug.startsWith('a4u--') ? '' : rawWitSlug;
       const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
         .map((t) => String(t || '').trim())
         .filter(Boolean);

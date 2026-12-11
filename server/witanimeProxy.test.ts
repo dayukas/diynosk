@@ -422,3 +422,335 @@ test('WitAnime stays strictly on WitAnime HTTP 403 while standalone Arabic resol
     setWitAnimeCacheFileForTests(null);
   }
 });
+
+test('Anime4up episode parser upgrades .anime-first-ep shortcut URL when numbered episode card or aria-label follows, and never poisons WitAnime slugCache', async () => {
+  const { parseAnime4upEpisodesHtml } = await import('./anime4upFallback');
+  const {
+    resetWitAnimeMemoryCachesForTests,
+    resolveWitAnimeSources,
+    setWitAnimeCacheFileForTests,
+    setWitAnimeForceFetchForTests,
+  } = await import('./witanimeProxy');
+
+  const realA4uHtml = `
+    <a href="https://animee4up.com/episode/black-clover-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-ij9wq/" class="anime-first-ep anime-trailer">
+      <i class="fas fa-play"></i> مشاهدة وتحميل الآن
+    </a>
+    <a href="https://animee4up.com/episode/black-clover-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-ij9wq/">
+      الحلقة 1
+    </a>
+    <a href="https://animee4up.com/episode/black-clover-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-ij9wq/" class="overlay" aria-label="Black Clover الحلقة 1"></a>
+    <a class="episodes-load-more" href="https://animee4up.com/anime/black-clover-fgh/page/2/" data-current-page="1" data-max-pages="4"></a>
+  `;
+  const parsed = parseAnime4upEpisodesHtml(realA4uHtml);
+  assert.equal(parsed.maxPage, 4);
+  assert.equal(parsed.episodes.length, 1);
+  assert.equal(parsed.episodes[0].number, 1);
+
+  const { resetAnime4upMemoryCachesForTests, resolveArabicAnimeSources } = await import(
+    './anime4upFallback'
+  );
+
+  const prevFetch = globalThis.fetch;
+  resetWitAnimeMemoryCachesForTests();
+  resetAnime4upMemoryCachesForTests();
+  setWitAnimeCacheFileForTests('off');
+  setWitAnimeForceFetchForTests(true);
+
+  let witanimeUnblocked = false;
+  const requestedWitUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+    if (url.startsWith('https://witanime.site')) {
+      requestedWitUrls.push(url);
+      if (!witanimeUnblocked) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      if (url.includes('/browse') || url.includes('/search')) {
+        return new Response(
+          `<a data-preview="https://witanime.site/preview/anime/black-clover" href="https://witanime.site/anime/black-clover">
+            <h3>Black Clover</h3><span class="rounded-md">TV</span>
+          </a>`,
+          { status: 200 }
+        );
+      }
+      if (url === 'https://witanime.site/watch/black-clover/1') {
+        return new Response(
+          `<meta name="csrf-token" content="tok123"><script>sourcesUrl: '/watch/black-clover/1/sources'</script>`,
+          { status: 200 }
+        );
+      }
+      if (url === 'https://witanime.site/watch/black-clover/1/sources') {
+        return Response.json({
+          players: { fhd: [{ token: 'a'.repeat(32), label: 'Mega', version: 'sub', lang: 'jp' }] },
+          subtitles: [],
+        });
+      }
+      if (url.includes('/watch/stream-source/')) {
+        return Response.json({ referrerPolicy: 'no-referrer' });
+      }
+      if (url.includes('/watch/stream-gate/')) {
+        return new Response('', { status: 302, headers: { Location: 'https://mega.nz/embed/recovered' } });
+      }
+      return new Response('Not found', { status: 404 });
+    }
+
+    if (url.startsWith('https://animee4up.com/?search_param=animes')) {
+      return new Response(
+        `<div class="anime-card-container">
+          <div class="anime-card-title"><h3><a href="https://animee4up.com/anime/black-clover-fgh/">Black Clover</a></h3></div>
+          <div class="anime-card-type">TV</div>
+        </div>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/anime/black-clover-fgh/') {
+      return new Response(
+        `<a href="https://animee4up.com/episode/black-clover-ep-ij9wq/" class="anime-first-ep anime-trailer">مشاهدة</a>
+         <a href="https://animee4up.com/episode/black-clover-ep-170/">الحلقة 170</a>
+         <a class="episodes-load-more" href="https://animee4up.com/anime/black-clover-fgh/page/2/" data-max-pages="4"></a>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/anime/black-clover-fgh/?ep_order=asc') {
+      return new Response(realA4uHtml.replace(/black-clover-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-ij9wq/g, 'black-clover-ep-ij9wq'), {
+        status: 200,
+      });
+    }
+    if (url === 'https://animee4up.com/episode/black-clover-ep-ij9wq/') {
+      return new Response(
+        `<script>const episodeId = 777;</script>
+         <ul id="episode-servers">
+           <li data-watch="${'b'.repeat(32)}"><bdi class="watch-server-name">MegaMax</bdi><span class="quality">FHD</span></li>
+         </ul>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/episode/black-clover-ep-ij9wq/?a4sl_media=1') {
+      return Response.json({ play: 'https://megamax.me/iframe/BlackCloverEp1' });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. WitAnime AR stays strictly WitAnime (reports 403 block without mixing MegaMax / a4u--)
+    const witBlocked = await resolveWitAnimeSources({
+      title: 'Black Clover',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(witBlocked.available, false);
+    assert.equal(witBlocked.statusCode, 403);
+    assert.equal(witBlocked.slug, '');
+
+    // 2. Arabic AR resolves real Anime4up MegaMax servers cleanly on its dedicated route
+    const viaA4u = await resolveArabicAnimeSources({
+      title: 'Black Clover',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(viaA4u.available, true);
+    assert.equal(viaA4u.slug, 'a4u--black-clover-fgh');
+    assert.equal(viaA4u.sources[0].label, 'MegaMax');
+    assert.equal(viaA4u.sources[0].url, 'https://megamax.me/iframe/BlackCloverEp1');
+    assert.ok(!requestedWitUrls.some((u) => u.includes('witanime.site/watch/a4u--')));
+
+    // 3. WitAnime AR recovers cleanly to real WitAnime Mega once unblocked
+    witanimeUnblocked = true;
+    const recovered = await resolveWitAnimeSources({
+      title: 'Black Clover',
+      format: 'TV',
+      episode: 1,
+      refresh: true,
+    });
+    assert.equal(recovered.available, true);
+    assert.equal(recovered.slug, 'black-clover');
+    assert.equal(recovered.sources[0].label, 'Mega');
+    assert.equal(recovered.sources[0].url, 'https://mega.nz/embed/recovered');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetWitAnimeMemoryCachesForTests();
+    resetAnime4upMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+  }
+});
+
+test('WitAnime store hydration discards any legacy a4u-- or animee4up.com entries', async () => {
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fs = await import('node:fs/promises');
+  const {
+    hydrateWitAnimeStore,
+    resetWitAnimeMemoryCachesForTests,
+    resolveWitAnimeSources,
+    setWitAnimeCacheFileForTests,
+  } = await import('./witanimeProxy');
+
+  const tmpFile = path.join(os.tmpdir(), `witanime-poison-test-${Date.now()}.json`);
+  const futureExp = Date.now() + 60 * 60 * 1000;
+  await fs.writeFile(
+    tmpFile,
+    JSON.stringify({
+      version: 1,
+      slugs: {
+        'one piece::TV': { expiresAt: futureExp, slug: 'a4u--one-piece-poison' },
+      },
+      details: {},
+      catalogs: {},
+      episodes: {
+        'a4u--one-piece-poison::1': {
+          watchUrl: 'https://animee4up.com/episode/one-piece-1/',
+          subtitleTracks: [],
+          planByTrack: { sub: [{ id: 'megamax', label: 'MegaMax', quality: 'FHD', version: 'sub', lang: 'ar' }] },
+          mirrorsByTrack: {
+            sub: {
+              megamax: {
+                savedAt: Date.now(),
+                expiresAt: futureExp,
+                source: { id: 'megamax', label: 'MegaMax', url: 'https://megamax.me/iframe/poison', quality: 'FHD' },
+              },
+            },
+          },
+          updatedAt: Date.now(),
+        },
+      },
+    }),
+    'utf8'
+  );
+
+  resetWitAnimeMemoryCachesForTests();
+  setWitAnimeCacheFileForTests(tmpFile);
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('Forbidden', { status: 403 })) as typeof fetch;
+
+  try {
+    await hydrateWitAnimeStore();
+    const res = await resolveWitAnimeSources({
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(res.available, false);
+    assert.ok(!res.slug.startsWith('a4u--'));
+    assert.equal(res.sources.length, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+    await fs.unlink(tmpFile).catch(() => {});
+  }
+});
+
+test('WitAnime supports /search?q=, /movie/<slug>, and /watch/movie/<slug> for anime movies', async () => {
+  const {
+    fetchWitAnimeDetail,
+    resetWitAnimeMemoryCachesForTests,
+    resolveWitAnimeSources,
+    setWitAnimeCacheFileForTests,
+    setWitAnimeForceFetchForTests,
+  } = await import('./witanimeProxy');
+
+  const prevFetch = globalThis.fetch;
+  resetWitAnimeMemoryCachesForTests();
+  setWitAnimeCacheFileForTests('off');
+  setWitAnimeForceFetchForTests(true);
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === 'https://witanime.site/search?q=Jujutsu%20Kaisen%200') {
+      return new Response(
+        `<a data-preview="https://witanime.site/preview/anime/jujutsu-kaisen" href="https://witanime.site/anime/jujutsu-kaisen">
+          <h3>JUJUTSU KAISEN</h3><span class="rounded-md">TV</span>
+        </a>
+        <a data-preview="https://witanime.site/preview/movie/jujutsu-kaisen-0" href="https://witanime.site/movie/jujutsu-kaisen-0">
+          <h3>JUJUTSU KAISEN 0</h3><span class="rounded-md">Movie</span>
+        </a>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://witanime.site/anime/jujutsu-kaisen-0') {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url === 'https://witanime.site/movie/jujutsu-kaisen-0') {
+      return new Response(
+        `<h1>JUJUTSU KAISEN 0</h1>
+         <a href="https://witanime.site/watch/movie/jujutsu-kaisen-0">Watch Movie</a>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://witanime.site/watch/movie/jujutsu-kaisen-0') {
+      return new Response(
+        `<meta name="csrf-token" content="mvtok"><script>sourcesUrl: '/watch/movie/jujutsu-kaisen-0/sources'</script>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://witanime.site/watch/movie/jujutsu-kaisen-0/sources') {
+      return Response.json({
+        players: { fhd: [{ token: 'f'.repeat(32), label: 'Mega', version: 'sub', lang: 'jp' }] },
+        subtitles: [],
+      });
+    }
+    if (url.includes('/watch/stream-source/')) {
+      return Response.json({ referrerPolicy: 'no-referrer' });
+    }
+    if (url.includes('/watch/stream-gate/')) {
+      return new Response('', { status: 302, headers: { Location: 'https://mega.nz/embed/jjk0movie' } });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const detail = await fetchWitAnimeDetail('jujutsu-kaisen-0');
+    assert.ok(detail);
+    assert.equal(detail.format, 'MOVIE');
+    assert.equal(detail.episodes[0]?.url, 'https://witanime.site/watch/movie/jujutsu-kaisen-0');
+
+    const movieStream = await resolveWitAnimeSources({
+      title: 'Jujutsu Kaisen 0',
+      format: 'MOVIE',
+      episode: 1,
+    });
+    assert.equal(movieStream.available, true);
+    assert.equal(movieStream.slug, 'jujutsu-kaisen-0');
+    assert.equal(movieStream.watchUrl, 'https://witanime.site/watch/movie/jujutsu-kaisen-0');
+    assert.equal(movieStream.sources[0].url, 'https://mega.nz/embed/jjk0movie');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+  }
+});
+
+test('mediaProxy blocks private IPs and rewrites extensionless fmt=hls playlists safely', async () => {
+  const { handleMediaProxyRequest } = await import('./mediaProxy');
+
+  const blocked = await handleMediaProxyRequest(
+    new URL('http://localhost:3000/api/media/proxy?url=http%3A%2F%2F127.0.0.1%3A8080%2Fsecret')
+  );
+  assert.equal(blocked.status, 400);
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nhttps://cdn.example.com/seg1.jpg', {
+      status: 200,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    })) as typeof fetch;
+
+  try {
+    const proxied = await handleMediaProxyRequest(
+      new URL(
+        'http://localhost:3000/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fmaster&ref=vidrock&fmt=hls'
+      )
+    );
+    assert.equal(proxied.status, 200);
+    assert.match(proxied.headers.get('content-type') || '', /mpegurl/);
+    const body = await proxied.text();
+    assert.match(body, /\/api\/media\/proxy\?url=https%3A%2F%2Fcdn\.example\.com%2Fseg1\.jpg&ref=vidrock/);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+

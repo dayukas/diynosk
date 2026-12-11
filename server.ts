@@ -4,6 +4,8 @@ import http from 'http';
 import path from 'path';
 import dotenv from 'dotenv';
 import { handleArabicAnimeSourcesRequest } from './server/anime4upFallback.ts';
+import { handleDirectStreamsRequest } from './server/directProviders.ts';
+import { handleMediaProxyRequest } from './server/mediaProxy.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
 import {
   handleWitAnimeAnimeRequest,
@@ -132,6 +134,48 @@ app.get('/api/arabic/sources', async (req, res) => {
     await sendWebResponse(res, webRes);
   } catch {
     res.status(500).json({ available: false, reason: 'Failed to resolve Arabic sources.' });
+  }
+});
+
+app.get('/api/streams/direct', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
+    const webRes = await handleDirectStreamsRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ available: false, reason: 'Failed to resolve direct streams.' });
+  }
+});
+
+app.all('/api/media/proxy', async (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+  if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range');
+    res.status(204).end();
+    return;
+  }
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
+    const webRes = await handleMediaProxyRequest(url, {
+      range: typeof req.headers.range === 'string' ? req.headers.range : null,
+      method: req.method,
+    });
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(502).json({ error: 'Failed to proxy stream.' });
   }
 });
 

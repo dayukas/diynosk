@@ -572,12 +572,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
-    <header className="sticky top-0 z-40 w-full px-2.5 sm:px-5 lg:px-8 pt-2 pb-1.5 bg-gradient-to-b from-[#070709]/95 via-[#070709]/75 to-transparent pointer-events-none">
+    <header className="sticky top-0 z-40 w-full px-2.5 sm:px-5 lg:px-8 pt-2 pb-1.5 bg-gradient-to-b from-[#070709] via-[#070709]/92 to-transparent pointer-events-none">
       <div
         className={`pointer-events-auto relative mx-auto flex h-[50px] sm:h-[54px] xl:h-[58px] max-w-[1680px] items-center justify-between gap-2 sm:gap-3 lg:gap-4 px-2 sm:px-3.5 lg:px-4.5 rounded-2xl border transition-colors duration-150 ${
           scrolled
-            ? 'border-white/[0.13] bg-[#0b0b11]/96 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-md'
-            : 'border-white/[0.08] bg-[#0a0a0f]/92 shadow-[0_8px_28px_rgba(0,0,0,0.45)] backdrop-blur-sm'
+            ? 'border-white/[0.13] bg-[#0b0b11]/[0.98] shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-md'
+            : 'border-white/[0.08] bg-[#0a0a0f]/95 shadow-[0_8px_28px_rgba(0,0,0,0.45)] backdrop-blur-sm'
         }`}
       >
         {/* Zone 1: Clean Cinema Brand Wordmark + Mobile Menu Trigger */}

@@ -101,6 +101,7 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { useSpatialNavigation } from './hooks/useSpatialNavigation';
 import type { AdvancedSearchValues } from './components/AdvancedSearchModal';
 import type { LegalPageKind } from './components/LegalView';
+import type { OfflineVideoRecord } from './services/offlineDownloads';
 
 const AdvancedSearchModal = lazy(() =>
   import('./components/AdvancedSearchModal').then((m) => ({ default: m.AdvancedSearchModal }))
@@ -1633,7 +1634,8 @@ export default function App() {
     (
       item: MediaItem | ContinueProgressEntry,
       seasonOverride?: number,
-      episodeOverride?: number
+      episodeOverride?: number,
+      options?: { preferOffline?: boolean }
     ) => {
       const saved = continueProgress[item.title];
       const season = seasonOverride ?? saved?.season ?? 1;
@@ -1694,6 +1696,7 @@ export default function App() {
         backdrop: item.backdrop || '',
         episodes: Number(item.episodes) || 0,
         genres: item.genres || [],
+        preferOffline: Boolean(options?.preferOffline),
       };
 
       setHistorySet((prev) => {
@@ -1718,6 +1721,40 @@ export default function App() {
       siteConfig.disabledServers,
       viewMode,
     ]
+  );
+
+  const handlePlayOfflineRecord = useCallback(
+    (rec: OfflineVideoRecord) => {
+      const existing = libraryLookup.get(rec.title);
+      if (existing) {
+        openPlayer(existing, rec.season, rec.episode, { preferOffline: true });
+        return;
+      }
+      const idParts = rec.watchIdentity.split(':');
+      const source =
+        idParts[1] === 'AniList' || idParts[1] === 'TMDB' || idParts[1] === 'Jikan' || idParts[1] === 'WitAnime'
+          ? idParts[1]
+          : rec.kind === 'Anime'
+            ? 'AniList'
+            : 'TMDB';
+      const fallbackItem: MediaItem = {
+        id: idParts.slice(2).join(':') || rec.title,
+        apiId: source === 'TMDB' ? idParts.slice(2).join(':') : '',
+        anilistId: source === 'AniList' ? idParts.slice(2).join(':') : '',
+        title: rec.title,
+        kind: rec.kind,
+        source,
+        format: rec.format,
+        year: rec.year,
+        rating: '',
+        overview: '',
+        poster: rec.poster,
+        backdrop: '',
+        genres: rec.genres || [],
+      };
+      openPlayer(fallbackItem, rec.season, rec.episode, { preferOffline: true });
+    },
+    [libraryLookup, openPlayer]
   );
 
   // Record initial play and any in-player server switches (deduped per title+server/session)
@@ -2657,7 +2694,7 @@ export default function App() {
 
   return (
     <div
-      className={`min-h-screen flex flex-col bg-[#070709] text-[#f4f1f0] ${
+      className={`min-h-screen w-full max-w-full overflow-x-clip flex flex-col bg-[#070709] text-[#f4f1f0] ${
         !tvActive && viewMode !== 'player' && viewMode !== 'detail' ? 'pb-[76px] md:pb-0' : ''
       }`}
     >
@@ -2759,7 +2796,7 @@ export default function App() {
           )}
 
           <div
-            className={`mx-auto max-w-[1720px] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 ${
+            className={`mx-auto w-full min-w-0 max-w-[1720px] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 ${
               isSearchActive || isFilteringHome ? 'pt-6 pb-16 xl:pt-8 xl:pb-20' : 'pt-4 pb-20 xl:pt-6 xl:pb-24'
             }`}
           >
@@ -3729,6 +3766,8 @@ export default function App() {
               history: historySet,
             }}
             titleLookup={libraryLookup}
+            continueProgress={continueProgress}
+            watchedMap={watchedMap}
             personalRatings={personalRatings}
             customLists={customLists}
             episodeAlerts={visibleEpisodeAlerts}
@@ -3749,6 +3788,7 @@ export default function App() {
             onToggleLater={(t) => toggleCollection('later', t)}
             onRemoveItems={removeFromLibraryTab}
             onClearTab={clearLibraryTab}
+            onPlayOffline={handlePlayOfflineRecord}
             onCreateCustomList={(name) => handleCreateCustomList(name)}
             onRenameCustomList={handleRenameCustomList}
             onDeleteCustomList={handleDeleteCustomList}

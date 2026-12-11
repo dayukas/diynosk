@@ -678,7 +678,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
       </div>
 
       {/* Content Sections */}
-      <div className="mx-auto max-w-[1720px] space-y-12 xl:space-y-14 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-8 sm:py-10 xl:py-12">
+      <div className="mx-auto w-full min-w-0 max-w-[1720px] space-y-12 xl:space-y-14 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-8 sm:py-10 xl:py-12">
         {/* Episodes Section */}
         {!isFilmLike && (
           <section aria-labelledby="detailEpisodeHeading">

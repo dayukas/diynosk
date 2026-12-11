@@ -153,11 +153,12 @@ function stripTags(raw: string): string {
 function parseCatalogCards(html: string): WitAnimeCatalogEntry[] {
   const out: WitAnimeCatalogEntry[] = [];
   const seen = new Set<string>();
-  const re = /<a\b[^>]*data-preview="https:\/\/witanime\.site\/preview\/anime\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const re = /<a\b[^>]*data-preview="https:\/\/witanime\.site\/preview\/(anime|movie)\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
-    const slug = String(m[1] || '').trim();
-    const inner = m[2] || '';
+    const kind = String(m[1] || 'anime').toLowerCase() === 'movie' ? 'movie' : 'anime';
+    const slug = String(m[2] || '').trim();
+    const inner = m[3] || '';
     if (!slug || seen.has(slug)) continue;
     const imgMatch = inner.match(/<img[^>]+src="([^"]+)"/i);
     const altMatch = inner.match(/<img[^>]+alt="([^"]*)"/i);
@@ -165,13 +166,13 @@ function parseCatalogCards(html: string): WitAnimeCatalogEntry[] {
     const title = stripTags(h3Match?.[1] || '') || decodeEntities(altMatch?.[1] || '') || slug.replace(/-/g, ' ');
     const badgeMatch = inner.match(/rounded-md[^>]*>([^<]+)</i);
     const badgeUpper = stripTags(badgeMatch?.[1] || 'TV').toUpperCase();
-    const format = badgeUpper.includes('MOVIE') ? 'MOVIE' : badgeUpper.includes('OVA') ? 'OVA' : 'TV';
+    const format = kind === 'movie' ? 'MOVIE' : badgeUpper.includes('MOVIE') ? 'MOVIE' : badgeUpper.includes('OVA') ? 'OVA' : 'TV';
     seen.add(slug);
     out.push({
       slug,
       title,
       poster: imgMatch?.[1] || '',
-      url: `${WITANIME_BASE_URL}/anime/${encodeURIComponent(slug)}`,
+      url: `${WITANIME_BASE_URL}/${kind}/${encodeURIComponent(slug)}`,
       format,
       rating: '',
     });
@@ -336,19 +337,38 @@ async function unwrapYonaNative(embedUrl: string): Promise<WitAnimeResolvedSourc
 
 export async function fetchWitAnimeCatalogViaNativeBridge(
   query = '',
-  page = 1
+  page = 1,
+  format = ''
 ): Promise<{ items: WitAnimeCatalogEntry[]; source: 'WitAnime'; page: number; query: string }> {
   const cleanQuery = String(query || '').trim();
   const safePage = Math.max(1, Math.min(20, Number(page) || 1));
-  const params = new URLSearchParams();
-  if (cleanQuery) {
-    params.set('search', cleanQuery);
-    params.set('sort', 'popular');
+  const desiredFormat = String(format || '').trim().toUpperCase();
+
+  let url = '';
+  if (cleanQuery && safePage === 1 && (!desiredFormat || desiredFormat === 'MOVIE')) {
+    url = `${WITANIME_BASE_URL}/search?q=${encodeURIComponent(cleanQuery)}`;
+  } else {
+    const params = new URLSearchParams();
+    if (cleanQuery) {
+      params.set('search', cleanQuery);
+      params.set('sort', 'popular');
+    }
+    if (safePage > 1) params.set('page', String(safePage));
+    url = `${WITANIME_BASE_URL}/browse${params.toString() ? `?${params.toString()}` : ''}`;
   }
-  if (safePage > 1) params.set('page', String(safePage));
-  const url = `${WITANIME_BASE_URL}/browse${params.toString() ? `?${params.toString()}` : ''}`;
+
   const res = await nativeHttp('GET', url, COMMON_HEADERS);
-  const items = res.status >= 200 && res.status < 300 ? parseCatalogCards(res.body) : [];
+  let items = res.status >= 200 && res.status < 300 ? parseCatalogCards(res.body) : [];
+  if (cleanQuery && safePage === 1 && items.length === 0 && url.includes('/browse')) {
+    const searchRes = await nativeHttp(
+      'GET',
+      `${WITANIME_BASE_URL}/search?q=${encodeURIComponent(cleanQuery)}`,
+      COMMON_HEADERS
+    );
+    if (searchRes.status >= 200 && searchRes.status < 300) {
+      items = parseCatalogCards(searchRes.body);
+    }
+  }
   return { items: items.slice(0, 36), source: 'WitAnime', page: safePage, query: cleanQuery };
 }
 
@@ -370,11 +390,11 @@ export async function resolveWitAnimeViaNativeBridge(opts: {
   let slug = String(opts.slug || '')
     .trim()
     .replace(/^\/+|\/+$/g, '');
-  if (!/^[a-z0-9][a-z0-9-]*$/i.test(slug)) slug = '';
+  if (slug.startsWith('a4u--') || !/^[a-z0-9][a-z0-9-]*$/i.test(slug)) slug = '';
 
   if (!slug && titles.length > 0) {
     for (const q of titles.slice(0, 3)) {
-      const cat = await fetchWitAnimeCatalogViaNativeBridge(q, 1);
+      const cat = await fetchWitAnimeCatalogViaNativeBridge(q, 1, opts.format || '');
       if (cat.items.length > 0) {
         const picked = pickBestSlug(cat.items, titles, opts.format);
         if (picked) {
@@ -400,10 +420,24 @@ export async function resolveWitAnimeViaNativeBridge(opts: {
   }
 
   const jar = new Map<string, string>();
-  const watchPath = `/watch/${encodeURIComponent(slug)}/${episode}`;
-  const watchUrl = `${WITANIME_BASE_URL}${watchPath}`;
-  const watchRes = await nativeHttp('GET', watchUrl, COMMON_HEADERS);
+  const isMovieRequest = String(opts.format || '').trim().toUpperCase() === 'MOVIE';
+  let watchPath = isMovieRequest
+    ? `/watch/movie/${encodeURIComponent(slug)}`
+    : `/watch/${encodeURIComponent(slug)}/${episode}`;
+  let watchUrl = `${WITANIME_BASE_URL}${watchPath}`;
+  let watchRes = await nativeHttp('GET', watchUrl, COMMON_HEADERS);
   updateJar(jar, watchRes.setCookies);
+
+  if (watchRes.status === 404 && !isMovieRequest && episode === 1) {
+    const movieUrl = `${WITANIME_BASE_URL}/watch/movie/${encodeURIComponent(slug)}`;
+    const movieRes = await nativeHttp('GET', movieUrl, COMMON_HEADERS);
+    if (movieRes.status >= 200 && movieRes.status < 300) {
+      watchPath = `/watch/movie/${encodeURIComponent(slug)}`;
+      watchUrl = movieUrl;
+      watchRes = movieRes;
+      updateJar(jar, watchRes.setCookies);
+    }
+  }
 
   if (watchRes.status < 200 || watchRes.status >= 300) {
     return {

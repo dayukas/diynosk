@@ -23,6 +23,7 @@ export const ALL_PLAYER_SERVERS: ReadonlyArray<{
   { id: 'arabic', label: 'Arabic', scope: 'anime' },
   { id: 'vidy', label: 'Vidy', scope: 'all' },
   { id: 'vidrift', label: 'VidRift', scope: 'all' },
+  { id: 'direct', label: 'Direct HD', scope: 'all' },
   { id: 'vidlink', label: 'VidLink', scope: 'all' },
   { id: 'vidsrcsu', label: 'VidSrc.su', scope: 'all' },
   { id: 'vidfast', label: 'VidFast', scope: 'film_series' },
@@ -136,7 +137,7 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
   const seen = new Set<string>();
   for (const s of Array.isArray(raw?.disabledServers) ? raw!.disabledServers : []) {
     const id = String(s || '');
-    if (VALID_SERVER_IDS.has(id) && !seen.has(id) && disabledServers.length < 15) {
+    if (VALID_SERVER_IDS.has(id) && !seen.has(id) && disabledServers.length < 20) {
       seen.add(id);
       disabledServers.push(id as PlayerSourceId);
     }

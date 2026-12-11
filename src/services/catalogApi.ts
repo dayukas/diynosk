@@ -935,7 +935,21 @@ function witTitleCacheKey(raw: string): string {
 }
 
 function witSourcesStorageKey(slugOrTitleKey: string, episode: number, track: 'sub' | 'dub'): string {
-  return `diynosk-wit-src-v2:${slugOrTitleKey}::${episode}::${track}`;
+  return `diynosk-wit-src-v3:${slugOrTitleKey}::${episode}::${track}`;
+}
+
+function isContaminatedWitPayload(res: Partial<WitAnimeStreamResult> | null | undefined): boolean {
+  if (!res) return false;
+  if (typeof res.slug === 'string' && res.slug.trim().toLowerCase().startsWith('a4u--')) {
+    return true;
+  }
+  if (typeof res.watchUrl === 'string' && res.watchUrl.toLowerCase().includes('animee4up.com')) {
+    return true;
+  }
+  const hasMegaMax = (arr?: Array<{ id?: string; label?: string }>) =>
+    Array.isArray(arr) &&
+    arr.some((item) => /^megamax/i.test(String(item?.id || item?.label || '').trim()));
+  return hasMegaMax(res.sources) || hasMegaMax(res.mirrors);
 }
 
 export async function fetchWitAnimeSources(
@@ -953,16 +967,18 @@ export async function fetchWitAnimeSources(
 ): Promise<WitAnimeStreamResult> {
   const episode = Math.max(1, Number(opts.episode) || 1);
   const track = opts.track === 'dub' ? 'dub' : 'sub';
-  const cleanSlug = String(opts.slug || '').trim();
+  const rawIncomingSlug = String(opts.slug || '').trim();
+  const cleanSlug = rawIncomingSlug.toLowerCase().startsWith('a4u--') ? '' : rawIncomingSlug;
   const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
+  const slugStorageKey = titleNorm
+    ? `diynosk-wit-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`
+    : '';
+  const cachedMappedSlug = slugStorageKey
+    ? readPersistentWitStorage<string>(slugStorageKey, 1000 * 60 * 60 * 24 * 30) || ''
+    : '';
   const mappedSlug =
     cleanSlug ||
-    (titleNorm
-      ? readPersistentWitStorage<string>(
-          `diynosk-wit-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
-          1000 * 60 * 60 * 24 * 30
-        ) || ''
-      : '');
+    (cachedMappedSlug && !cachedMappedSlug.toLowerCase().startsWith('a4u--') ? cachedMappedSlug : '');
 
   const primaryStorageKey = mappedSlug
     ? witSourcesStorageKey(`slug:${mappedSlug}`, episode, track)
@@ -975,7 +991,13 @@ export async function fetchWitAnimeSources(
       primaryStorageKey,
       1000 * 60 * 60 * 24 * 7
     );
-    if (stored && stored.available && Array.isArray(stored.sources) && stored.sources.length > 0) {
+    if (stored && isContaminatedWitPayload(stored)) {
+      try {
+        window.localStorage?.removeItem(primaryStorageKey);
+      } catch {
+        // ignore storage errors
+      }
+    } else if (stored && stored.available && Array.isArray(stored.sources) && stored.sources.length > 0) {
       const primaryIsDirectVideo = stored.sources[0]?.mediaType === 'video';
       const storedFreshForDirect =
         !primaryIsDirectVideo ||
@@ -1020,6 +1042,7 @@ export async function fetchWitAnimeSources(
   params.set('episode', String(episode));
   if (opts.prefer) params.set('prefer', opts.prefer);
   params.set('track', track);
+  params.set('v', 'wit3');
   if (opts.refresh) params.set('refresh', '1');
 
   let result: WitAnimeStreamResult;
@@ -1041,6 +1064,21 @@ export async function fetchWitAnimeSources(
     };
   }
 
+  if (isContaminatedWitPayload(result)) {
+    result = {
+      available: false,
+      slug: '',
+      episode,
+      watchUrl: 'https://witanime.site',
+      sources: [],
+      mirrors: [],
+      downloads: [],
+      subtitleTracks: [],
+      statusCode: 502,
+      reason: 'WitAnime cache invalidated — please retry for native WitAnime servers.',
+    };
+  }
+
   if (!result.available && !signal?.aborted && (result.statusCode === 403 || result.statusCode === 401 || result.statusCode === 502)) {
     const relayOrigin = resolveClientWitRelayOrigin();
     if (relayOrigin) {
@@ -1049,7 +1087,7 @@ export async function fetchWitAnimeSources(
         {},
         signal
       ).catch(() => null);
-      if (relayRes?.available && relayRes.sources?.length) {
+      if (relayRes?.available && relayRes.sources?.length && !isContaminatedWitPayload(relayRes)) {
         result = relayRes;
       }
     }
@@ -1059,8 +1097,9 @@ export async function fetchWitAnimeSources(
         './witanimeNativeBridge'
       );
       if (hasWitAnimeNativeBridge()) {
+        const nativeCandidateSlug = (mappedSlug || cleanSlug).startsWith('a4u--') ? '' : mappedSlug || cleanSlug;
         const nativeRes = await resolveWitAnimeViaNativeBridge({
-          slug: mappedSlug || cleanSlug,
+          slug: nativeCandidateSlug,
           title: opts.title,
           titles: opts.titles,
           format: opts.format,
@@ -1068,7 +1107,7 @@ export async function fetchWitAnimeSources(
           prefer: opts.prefer,
           track,
         }).catch(() => null);
-        if (nativeRes && (nativeRes.available || nativeRes.slug)) {
+        if (nativeRes && (nativeRes.available || nativeRes.slug) && !isContaminatedWitPayload(nativeRes)) {
           result = nativeRes;
         }
       }
@@ -1080,26 +1119,29 @@ export async function fetchWitAnimeSources(
       primaryStorageKey,
       1000 * 60 * 60 * 24 * 30
     );
-    if (stale?.available && stale.sources?.length) {
+    if (stale?.available && stale.sources?.length && !isContaminatedWitPayload(stale)) {
       return stale;
     }
   }
 
-  if (result.slug && titleNorm) {
-    writePersistentWitStorage(
-      `diynosk-wit-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
-      result.slug
-    );
+  if (result.slug && !result.slug.toLowerCase().startsWith('a4u--') && slugStorageKey) {
+    writePersistentWitStorage(slugStorageKey, result.slug);
   }
 
-  if (result.available && Array.isArray(result.sources) && result.sources.length > 0) {
+  if (
+    result.available &&
+    Array.isArray(result.sources) &&
+    result.sources.length > 0 &&
+    !isContaminatedWitPayload(result)
+  ) {
     const resolvedKey = result.slug
       ? witSourcesStorageKey(`slug:${result.slug}`, episode, track)
       : primaryStorageKey;
     if (resolvedKey) {
-      const prev = opts.refresh
+      const prevRaw = opts.refresh
         ? null
         : readPersistentWitStorage<WitAnimeStreamResult>(resolvedKey, 1000 * 60 * 60 * 24 * 30);
+      const prev = prevRaw && !isContaminatedWitPayload(prevRaw) ? prevRaw : null;
       const mergedMirrors = (result.mirrors || prev?.mirrors || []).map((m) => {
         if (m.url) return m;
         const fromSource = result.sources.find((s) => s.id === m.id && s.url);
@@ -2264,6 +2306,128 @@ export async function fetchLanguageDiscover(
   writeSessionApiCache(cacheKey, combined);
   return combined;
 }
+
+export interface DirectStreamOption {
+  id: string;
+  provider: 'vidrock' | 'vidvault' | 'zokoanime' | 'witanime';
+  providerLabel: string;
+  label: string;
+  url: string;
+  proxiedUrl: string;
+  downloadProxyUrl?: string;
+  mediaType: 'hls' | 'mp4';
+  quality: string;
+  qualities?: string[];
+  audioTrack?: 'sub' | 'dub' | 'orig';
+}
+
+export interface DirectSubtitleTrack {
+  label: string;
+  lang: string;
+  url: string;
+  format: 'vtt' | 'srt' | 'ass';
+}
+
+export interface DirectSkipHint {
+  intro?: [number, number];
+  outro?: [number, number];
+}
+
+export interface DirectStreamsResponse {
+  available: boolean;
+  kind: MediaKind;
+  title?: string;
+  sources: DirectStreamOption[];
+  subtitles: DirectSubtitleTrack[];
+  skip?: DirectSkipHint;
+  reason?: string;
+}
+
+const directStreamsCache = new Map<string, { expiresAt: number; data: DirectStreamsResponse }>();
+
+export async function fetchDirectStreams(
+  opts: {
+    kind: MediaKind;
+    tmdbId?: string;
+    tmdbMediaType?: 'movie' | 'tv';
+    tmdbSeason?: number;
+    tmdbEpisodeOffset?: number;
+    malId?: string;
+    slug?: string;
+    title?: string;
+    titles?: string[];
+    format?: string;
+    season?: number;
+    episode?: number;
+    track?: 'sub' | 'dub';
+    forceRefresh?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<DirectStreamsResponse> {
+  const ep = Math.max(1, Number(opts.episode) || 1);
+  const season = Math.max(1, Number(opts.season) || 1);
+  const track = opts.track === 'dub' ? 'dub' : 'sub';
+  const cacheKey = [
+    opts.kind,
+    opts.tmdbId || '',
+    opts.malId || '',
+    opts.slug || '',
+    opts.title || '',
+    opts.format || '',
+    season,
+    ep,
+    track,
+  ].join('::');
+
+  if (!opts.forceRefresh) {
+    const hit = directStreamsCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) return hit.data;
+  }
+
+  const params = new URLSearchParams({
+    kind: opts.kind,
+    season: String(season),
+    episode: String(ep),
+    track,
+  });
+  if (opts.tmdbId) params.set('tmdbId', opts.tmdbId);
+  if (opts.tmdbMediaType) params.set('tmdbMediaType', opts.tmdbMediaType);
+  if (opts.tmdbSeason) params.set('tmdbSeason', String(opts.tmdbSeason));
+  if (opts.tmdbEpisodeOffset) params.set('tmdbEpisodeOffset', String(opts.tmdbEpisodeOffset));
+  if (opts.malId) params.set('malId', opts.malId);
+  if (opts.slug) params.set('slug', opts.slug);
+  if (opts.title) params.set('title', opts.title);
+  if (opts.format) params.set('format', opts.format);
+  if (opts.titles?.length) {
+    params.set('titles', opts.titles.slice(0, 5).join('||'));
+  }
+
+  const data = await apiJSON<DirectStreamsResponse>(
+    `/api/streams/direct?${params.toString()}`,
+    {},
+    signal
+  );
+
+  const normalized: DirectStreamsResponse = {
+    available: Boolean(data?.available && Array.isArray(data?.sources) && data.sources.length > 0),
+    kind: opts.kind,
+    title: data?.title || opts.title,
+    sources: Array.isArray(data?.sources) ? data.sources : [],
+    subtitles: Array.isArray(data?.subtitles) ? data.subtitles : [],
+    ...(data?.skip ? { skip: data.skip } : {}),
+    ...(data?.reason ? { reason: data.reason } : {}),
+  };
+
+  if (normalized.available) {
+    directStreamsCache.set(cacheKey, {
+      expiresAt: Date.now() + 3 * 60 * 1000,
+      data: normalized,
+    });
+  }
+
+  return normalized;
+}
+
 
 
 
