@@ -38,6 +38,7 @@ import {
 import {
   getNextPlayableFallbackSource,
   getPlayerSourceInfo,
+  isAsyncAnimeServerForKind,
   isSourceVisibleForKind,
   PLAYER_SOURCE_ORDER,
   shouldAutoFallbackWitAnimeBlock,
@@ -522,7 +523,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         // so browser visitors never get stranded on a static error card.
         const episodeFallbackKey = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
         if (
-          shouldAutoFallbackWitAnimeBlock(res) &&
+          shouldAutoFallbackWitAnimeBlock(res, { retried: true }) &&
           witAutoFallbackKeyRef.current !== episodeFallbackKey
         ) {
           if (!disabledServerSetRef.current.has('arabic')) {
@@ -1077,9 +1078,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack, sourceOpts);
   const activeDisabled = disabledServerSet.has(activeSource);
   const keepExplicitSpecialSource =
-    !activeDisabled &&
-    currentTitle.kind === 'Anime' &&
-    (activeSource === 'witanime' || activeSource === 'arabic');
+    !activeDisabled && isAsyncAnimeServerForKind(activeSource, currentTitle.kind);
   const keepPendingTmdbAnime =
     !activeDisabled &&
     currentTitle.kind === 'Anime' &&
@@ -1092,7 +1091,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           (s) =>
             isSourceVisibleForKind(s, currentTitle.kind) &&
             (Boolean(getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack, sourceOpts).url) ||
-              ((s === 'witanime' || s === 'arabic') && currentTitle.kind === 'Anime'))
+              isAsyncAnimeServerForKind(s, currentTitle.kind))
         ) || null;
   const effectiveInfo = effectiveSource
     ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack, sourceOpts)
@@ -1107,7 +1106,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const nextAvailableServer = useMemo(() => {
     const valid = enabledSources.filter((src) => {
       if (!isSourceVisibleForKind(src, currentTitle.kind)) return false;
-      return Boolean(getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts).url);
+      return (
+        Boolean(getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts).url) ||
+        isAsyncAnimeServerForKind(src, currentTitle.kind)
+      );
     });
     if (!valid.length || !effectiveSource) return null;
     const idx = valid.indexOf(effectiveSource);
@@ -2237,8 +2239,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const trimmedMaintenanceNotice = maintenanceNotice.trim();
 
+  const isAsyncLoadingState =
+    !effectiveInfo.url &&
+    Boolean(effectiveSource && isAsyncAnimeServerForKind(effectiveSource, currentTitle.kind)) &&
+    /loading|checking/i.test(effectiveSource === 'arabic' ? arabicError : witanimeError);
+
   const statusText = !effectiveInfo.url
-    ? `${effectiveInfo.reason} Switch server or reload if playback stalls.`
+    ? isAsyncLoadingState
+      ? `Loading ${effectiveInfo.label}…`
+      : nextAvailableServer
+        ? `${effectiveInfo.reason} Switch to ${nextAvailableServer.label} or use Next server above.`
+        : `${effectiveInfo.reason} Switch server or reload if playback stalls.`
     : effectiveInfo.subtitleMode === 'arabic_auto'
       ? `${effectiveInfo.label} · Arabic subtitles loaded or requested by default · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
       : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
@@ -2777,33 +2788,60 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         </span>
                         <span className="text-xs text-[#b5afb2] leading-relaxed">{effectiveInfo.reason}</span>
                         <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isArabicSrv) {
-                                arabicForceRefreshRef.current = true;
-                                setEmbedded(true);
-                                setArabicRefreshNonce((n) => n + 1);
-                              } else {
-                                witanimeForceRefreshRef.current = true;
-                                setEmbedded(true);
-                                setWitanimeRefreshNonce((n) => n + 1);
-                              }
-                            }}
-                            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
-                          >
-                            <RotateCw className="h-3.5 w-3.5" />
-                            <span>{isArabicSrv ? 'Retry Arabic' : 'Retry WitAnime'}</span>
-                          </button>
-                          {nextAvailableServer && (
-                            <button
-                              type="button"
-                              onClick={handleTryNextServer}
-                              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
-                            >
-                              <SkipForward className="h-3.5 w-3.5" />
-                              <span>Play via {nextAvailableServer.label}</span>
-                            </button>
+                          {!isArabicSrv && nextAvailableServer ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={handleTryNextServer}
+                                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                              >
+                                <SkipForward className="h-3.5 w-3.5" />
+                                <span>Play via {nextAvailableServer.label}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  witanimeForceRefreshRef.current = true;
+                                  setEmbedded(true);
+                                  setWitanimeRefreshNonce((n) => n + 1);
+                                }}
+                                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                              >
+                                <RotateCw className="h-3.5 w-3.5" />
+                                <span>Retry WitAnime</span>
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isArabicSrv) {
+                                    arabicForceRefreshRef.current = true;
+                                    setEmbedded(true);
+                                    setArabicRefreshNonce((n) => n + 1);
+                                  } else {
+                                    witanimeForceRefreshRef.current = true;
+                                    setEmbedded(true);
+                                    setWitanimeRefreshNonce((n) => n + 1);
+                                  }
+                                }}
+                                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                              >
+                                <RotateCw className="h-3.5 w-3.5" />
+                                <span>{isArabicSrv ? 'Retry Arabic' : 'Retry WitAnime'}</span>
+                              </button>
+                              {nextAvailableServer && (
+                                <button
+                                  type="button"
+                                  onClick={handleTryNextServer}
+                                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                                >
+                                  <SkipForward className="h-3.5 w-3.5" />
+                                  <span>Play via {nextAvailableServer.label}</span>
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </>
@@ -3036,7 +3074,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     enabledSources.map((src) => {
                       if (!isSourceVisibleForKind(src, currentTitle.kind)) return null;
                       const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts);
-                      const isAsyncAnimeServer = src === 'witanime' || src === 'arabic';
+                      const isAsyncAnimeServer = isAsyncAnimeServerForKind(src, currentTitle.kind);
                       const selected = effectiveSource === src && (Boolean(info.url) || isAsyncAnimeServer);
                       return (
                         <button
@@ -3736,7 +3774,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             )}
 
-            <p className={`text-xs xl:text-sm leading-relaxed ${!effectiveInfo.url ? 'text-[#fda4af]' : 'text-[#958f93]'}`}>
+            <p
+              className={`text-xs xl:text-sm leading-relaxed ${
+                !effectiveInfo.url && !isAsyncLoadingState ? 'text-amber-200/85' : 'text-[#958f93]'
+              }`}
+            >
               {statusText}
             </p>
           </div>

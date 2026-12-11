@@ -8,6 +8,7 @@
 5. No unbounded lists or ghost keys: `watching`, `later`, `favorites`, and `history` are bounded to `<= 500` strings; `continueProgress <= 200`, `watchedEpisodes <= 300`, `titleCache <= 500`, optional `ratings <= 500`, optional `customLists <= 30` (each <= 250 title strings); `keys().hasOnly(...)` and `affectedKeys().hasOnly(...)` reject all extra fields.
 6. Visitor telemetry records at `/site_visits/{visitId}` and `/site_events/{eventId}` are write-once (`allow update: if false`), contain zero PII, strictly match `dateKey` (`^\d{4}-\d{2}-\d{2}$`), bounded string lengths, and `createdAt == request.time`; reads (`get`, `list`) and deletes are strictly restricted to `hasDashboardAccess()`.
 7. Live site configuration at `/site_config/settings` is readable only by document ID `'settings'` (`allow get` on that single non-PII doc), while `list`, `create`, `update`, and `delete` are strictly restricted to `hasDashboardAccess()`.
+8. Durable WitAnime stream/slug cache entries at `/witanime_cache/{cacheId}` contain zero PII, allow single-document `get` only for valid deterministic keys (`^(?:ep|slug)_[a-z0-9][a-z0-9_-]{0,118}$`), strictly forbid `a4u--` / `animee4up.com`, enforce bounded HTTPS iframe lists and `witanime.site` watch URLs, and allow `list`, `create`, `update`, and `delete` exclusively to `hasDashboardAccess()`.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (All Must Yield `PERMISSION_DENIED`)
 1. Unauthenticated read (`get` or `list`) of `/users/userA`.

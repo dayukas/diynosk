@@ -290,6 +290,84 @@
         "updatedBy",
         "updatedAt"
       ]
+    },
+    "WitAnimeCacheEntry": {
+      "title": "WitAnimeCacheEntry",
+      "description": "Verified owner-published genuine WitAnime slug mappings and durable HTTPS iframe mirrors shared across edge deployments.",
+      "type": "object",
+      "properties": {
+        "cacheId": {
+          "type": "string",
+          "description": "Deterministic cache document identifier matching document ID.",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^(?:ep|slug)_[a-z0-9][a-z0-9_-]{0,118}$"
+        },
+        "entryType": {
+          "type": "string",
+          "description": "Whether the entry caches a title slug mapping or an episode mirror manifest.",
+          "enum": ["episode", "slug"]
+        },
+        "slug": {
+          "type": "string",
+          "description": "Canonical WitAnime anime/movie slug.",
+          "minLength": 1,
+          "maxLength": 120,
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        "episode": {
+          "type": "number",
+          "description": "Episode number (0 for slug-only mappings, 1..5000 for episodes)."
+        },
+        "track": {
+          "type": "string",
+          "description": "Audio track variant.",
+          "enum": ["sub", "dub"]
+        },
+        "watchUrl": {
+          "type": "string",
+          "description": "Canonical witanime.site page or watch URL.",
+          "minLength": 20,
+          "maxLength": 300,
+          "pattern": "^https://witanime\\.site(/.*)?$"
+        },
+        "sources": {
+          "type": "array",
+          "description": "Bounded list of up to 6 verified permanent WitAnime HTTPS iframe sources."
+        },
+        "mirrors": {
+          "type": "array",
+          "description": "Bounded list of up to 24 WitAnime mirror options for this episode."
+        },
+        "subtitleTracks": {
+          "type": "array",
+          "description": "Bounded list of up to 8 WitAnime Arabic subtitle track descriptors."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Verified owner email that synced this cache entry.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cache entry was last synced."
+        }
+      },
+      "required": [
+        "cacheId",
+        "entryType",
+        "slug",
+        "episode",
+        "track",
+        "watchUrl",
+        "sources",
+        "mirrors",
+        "subtitleTracks",
+        "updatedBy",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -308,6 +386,10 @@
     "/site_config/{configId}": {
       "schema": { "$ref": "#/entities/SiteConfig" },
       "description": "Live site settings managed exclusively by verified site owners."
+    },
+    "/witanime_cache/{cacheId}": {
+      "schema": { "$ref": "#/entities/WitAnimeCacheEntry" },
+      "description": "Publicly gettable, owner-written durable WitAnime slug and iframe mirror cache."
     }
   }
 }

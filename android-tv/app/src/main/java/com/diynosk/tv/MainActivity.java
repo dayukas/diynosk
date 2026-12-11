@@ -495,6 +495,8 @@ public class MainActivity extends ComponentActivity {
         String lower = host.toLowerCase();
         return lower.equals("witanime.site")
                 || lower.equals("www.witanime.site")
+                || lower.equals("witanime.org")
+                || lower.equals("www.witanime.org")
                 || lower.equals("yonaplay.net")
                 || lower.endsWith(".yonaplay.net")
                 || lower.equals("yonaplay.org")

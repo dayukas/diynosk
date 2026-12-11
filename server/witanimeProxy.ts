@@ -1,4 +1,7 @@
+import { lookupSharedWitEpisode, lookupSharedWitSlugFromTitles } from './witanimeCacheStore.ts';
+
 export const WITANIME_BASE_URL = 'https://witanime.site';
+export const WITANIME_ORG_BASE_URL = 'https://witanime.org';
 
 export interface WitAnimeCatalogEntry {
   slug: string;
@@ -397,11 +400,20 @@ function stripTags(raw: string): string {
   return decodeHtmlEntities(String(raw || '').replace(/<[^>]*>/g, ' '));
 }
 
-function normalizeWitAnimeImage(raw: string): string {
-  const clean = decodeHtmlEntities(raw);
+function normalizeWitAnimeImage(raw: string, fallbackBase = WITANIME_BASE_URL): string {
+  const clean = decodeHtmlEntities(raw).trim();
+  if (!clean) return '';
   try {
-    const u = new URL(clean, WITANIME_BASE_URL);
-    if (u.protocol === 'https:' && (u.hostname === 'images.witanime.site' || u.hostname.endsWith('.witanime.site'))) {
+    const u = new URL(clean, fallbackBase);
+    if (
+      u.protocol === 'https:' &&
+      u.pathname &&
+      u.pathname !== '/' &&
+      (u.hostname === 'images.witanime.site' ||
+        u.hostname.endsWith('.witanime.site') ||
+        u.hostname === 'witanime.org' ||
+        u.hostname.endsWith('.witanime.org'))
+    ) {
       return u.href;
     }
   } catch {
@@ -459,9 +471,51 @@ function parseBrowseCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
   return out;
 }
 
-function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
+function parseClassicWitOrgCards(html: string, imageBase = WITANIME_ORG_BASE_URL): WitAnimeCatalogEntry[] {
+  const out: WitAnimeCatalogEntry[] = [];
+  const seen = new Set<string>();
+  const cardChunks = html.split(/class=["']anime-card-container["']/i).slice(1);
+  for (const chunk of cardChunks) {
+    const block = chunk.slice(0, 2600);
+    const linkMatch = block.match(/href=["'](https:\/\/witanime\.site\/(?:(anime|movie)|watch)\/([^"/?#]+)(?:\/(\d+))?)["']/i);
+    const slug = String(linkMatch?.[3] || '').trim();
+    if (!slug || seen.has(slug) || slug === 'movie') continue;
+    const isMovie = linkMatch?.[2]?.toLowerCase() === 'movie';
+    const epNum = linkMatch?.[4] ? Math.max(1, Number(linkMatch[4]) || 1) : undefined;
+    const imgMatch = block.match(/<img[^>]+src=["']([^"']+)["']/i);
+    const altMatch = block.match(/<img[^>]+alt=["']([^"']*)["']/i);
+    const h3Match = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+    const typeMatch = block.match(/class=["']anime-card-type["'][^>]*>([\s\S]*?)<\/div>/i);
+    const title = stripTags(h3Match?.[1] || '') || decodeHtmlEntities(altMatch?.[1] || '') || slug.replace(/-/g, ' ');
+    if (!title) continue;
+    const poster = normalizeWitAnimeImage(imgMatch?.[1] || '', imageBase);
+    const format = isMovie ? 'MOVIE' : normalizeAnimeFormat(typeMatch?.[1] || 'TV');
+    seen.add(slug);
+    out.push({
+      slug,
+      title,
+      poster,
+      url: `${WITANIME_BASE_URL}/${format === 'MOVIE' ? 'movie' : 'anime'}/${encodeURIComponent(slug)}`,
+      format,
+      rating: '',
+      ...(epNum ? { latestEpisode: epNum } : {}),
+    });
+  }
+  return out;
+}
+
+function parseHomepageCardsFromHtml(html: string, imageBase = WITANIME_BASE_URL): WitAnimeCatalogEntry[] {
   const out = parseBrowseCardsFromHtml(html);
   const seen = new Set(out.map((item) => item.slug));
+
+  if (imageBase === WITANIME_ORG_BASE_URL || /anime-card-container/i.test(html)) {
+    for (const entry of parseClassicWitOrgCards(html, imageBase)) {
+      if (!seen.has(entry.slug)) {
+        seen.add(entry.slug);
+        out.push(entry);
+      }
+    }
+  }
 
   const watchCardRe =
     /<a\b[^>]*href="https:\/\/witanime\.site\/watch\/([^"/?#]+)\/(\d+)"[^>]*>([\s\S]*?)<\/a>/gi;
@@ -476,7 +530,7 @@ function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
     const altMatch = inner.match(/<img[^>]+alt="([^"]*)"/i);
     const h3Match = inner.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
     const title = stripTags(h3Match?.[1] || '') || decodeHtmlEntities(altMatch?.[1] || '') || slug.replace(/-/g, ' ');
-    const poster = normalizeWitAnimeImage(imgMatch?.[1] || '');
+    const poster = normalizeWitAnimeImage(imgMatch?.[1] || '', imageBase);
     if (!poster) continue;
 
     seen.add(slug);
@@ -499,7 +553,7 @@ function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
     if (!slug || seen.has(slug)) continue;
     const block = `${m[1]}${m[4]}${m[5]}`;
     const posterMatch = block.match(/https:\/\/images\.witanime\.site\/posters\/[a-z0-9]+\.[a-z]+/i);
-    const poster = normalizeWitAnimeImage(posterMatch?.[0] || '');
+    const poster = normalizeWitAnimeImage(posterMatch?.[0] || '', imageBase);
     const title = stripTags(m[4] || '') || slug.replace(/-/g, ' ');
     if (!title) continue;
     seen.add(slug);
@@ -511,6 +565,15 @@ function parseHomepageCardsFromHtml(html: string): WitAnimeCatalogEntry[] {
       format: kind === 'movie' ? 'MOVIE' : 'TV',
       rating: '',
     });
+  }
+
+  if (out.length === 0) {
+    for (const entry of parseClassicWitOrgCards(html, imageBase)) {
+      if (!seen.has(entry.slug)) {
+        seen.add(entry.slug);
+        out.push(entry);
+      }
+    }
   }
 
   return out;
@@ -640,6 +703,24 @@ export async function fetchWitAnimeCatalog(
         }
       }
       if (fetchedOk) rateLimited = false;
+      if ((!fetchedOk || combined.length === 0)) {
+        const orgRes = await fetchWithTimeout(`${WITANIME_ORG_BASE_URL}/`, { headers: DEFAULT_HEADERS }, 6500).catch(
+          () => null
+        );
+        if (orgRes?.ok) {
+          const orgHtml = await orgRes.text();
+          for (const entry of parseHomepageCardsFromHtml(orgHtml, WITANIME_ORG_BASE_URL)) {
+            if (!seen.has(entry.slug)) {
+              seen.add(entry.slug);
+              combined.push(entry);
+            }
+          }
+          if (combined.length > 0) {
+            fetchedOk = true;
+            rateLimited = false;
+          }
+        }
+      }
       items = combined;
     } else {
       const params = new URLSearchParams({ page: String(safePage) });
@@ -1964,6 +2045,9 @@ export async function resolveWitAnimeSources(opts: {
     slug = slugRes.slug;
     slugLookupRateLimited = Boolean(slugRes.rateLimited);
     slugLookupStatus = slugRes.statusCode;
+    if (!slug) {
+      slug = await lookupSharedWitSlugFromTitles(candidateTitles, opts.format || '').catch(() => '');
+    }
   }
 
   if (!slug) {
@@ -2227,6 +2311,15 @@ export async function resolveWitAnimeSources(opts: {
           allowExpired: true,
         });
         if (staleFallback) return staleFallback;
+        const sharedHit = await lookupSharedWitEpisode({
+          slug,
+          episode,
+          track: preferredTrack,
+          prefer: preferServer,
+        }).catch(() => null);
+        if (sharedHit?.available && sharedHit.sources?.length) {
+          return sharedHit;
+        }
       }
       const failResult: WitAnimeStreamResult = {
         available: false,

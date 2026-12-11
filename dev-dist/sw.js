@@ -78,12 +78,12 @@ define(['./workbox-b1bafff1'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "/index.html",
-    "revision": "0.ulgltkibn7g"
+    "revision": "0.l13qjokbrb8"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {
     allowlist: [/^\/$/],
-    denylist: [/^\/api\//, /^\/robots\.txt$/, /^\/sitemap\.xml$/, /^\/google[a-z0-9]+\.html$/i]
+    denylist: [/^\/api\//, /^\/offline-media\//, /^\/robots\.txt$/, /^\/sitemap\.xml$/, /^\/google[a-z0-9]+\.html$/i]
   }));
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.CacheFirst({
     "cacheName": "google-fonts-cache",

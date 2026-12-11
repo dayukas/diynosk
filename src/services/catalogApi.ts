@@ -141,7 +141,9 @@ export function trustedArtworkUrl(value?: string): string {
   try {
     const url = new URL(String(value || ''));
     return url.protocol === 'https:' &&
-      ['image.tmdb.org', 's4.anilist.co', 'cdn.myanimelist.net', 'images.witanime.site'].includes(url.hostname)
+      ['image.tmdb.org', 's4.anilist.co', 'cdn.myanimelist.net', 'images.witanime.site', 'witanime.org'].includes(
+        url.hostname
+      )
       ? url.href
       : '';
   } catch {
@@ -829,10 +831,21 @@ function writePersistentWitStorage(key: string, data: unknown): void {
 
 function resolveClientWitRelayOrigin(): string {
   try {
-    const raw = String((import.meta as any)?.env?.VITE_WITANIME_RELAY_URL || '').trim();
-    if (!raw) return '';
-    const u = new URL(raw);
-    return u.protocol === 'https:' ? u.origin : '';
+    const parts = String((import.meta as any)?.env?.VITE_WITANIME_RELAY_URL || '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const raw of parts) {
+      try {
+        const u = new URL(raw);
+        if (u.protocol === 'https:' && !u.hostname.toLowerCase().endsWith('.workers.dev')) {
+          return u.origin;
+        }
+      } catch {
+        // ignore invalid relay entry
+      }
+    }
+    return '';
   } catch {
     return '';
   }
@@ -940,15 +953,27 @@ function witSourcesStorageKey(slugOrTitleKey: string, episode: number, track: 's
 
 function isContaminatedWitPayload(res: Partial<WitAnimeStreamResult> | null | undefined): boolean {
   if (!res) return false;
-  if (typeof res.slug === 'string' && res.slug.trim().toLowerCase().startsWith('a4u--')) {
+  const slugLower = typeof res.slug === 'string' ? res.slug.trim().toLowerCase() : '';
+  if (slugLower.startsWith('a4u--') || slugLower.startsWith('risto--')) {
     return true;
   }
-  if (typeof res.watchUrl === 'string' && res.watchUrl.toLowerCase().includes('animee4up.com')) {
+  const watchLower = typeof res.watchUrl === 'string' ? res.watchUrl.toLowerCase() : '';
+  if (watchLower.includes('animee4up.com') || watchLower.includes('ristoanime.cc')) {
     return true;
   }
-  const hasMegaMax = (arr?: Array<{ id?: string; label?: string }>) =>
+  const hasMegaMax = (arr?: Array<{ id?: string; label?: string; url?: string }>) =>
     Array.isArray(arr) &&
-    arr.some((item) => /^megamax/i.test(String(item?.id || item?.label || '').trim()));
+    arr.some((item) => {
+      const id = String(item?.id || '').trim().toLowerCase();
+      const label = String(item?.label || '').trim().toLowerCase();
+      const url = String(item?.url || '').trim().toLowerCase();
+      return (
+        /^megamax/.test(id) ||
+        /^megamax/.test(label) ||
+        url.includes('animee4up.com') ||
+        url.includes('ristoanime.cc')
+      );
+    });
   return hasMegaMax(res.sources) || hasMegaMax(res.mirrors);
 }
 
@@ -1079,7 +1104,7 @@ export async function fetchWitAnimeSources(
     };
   }
 
-  if (!result.available && !signal?.aborted && (result.statusCode === 403 || result.statusCode === 401 || result.statusCode === 502)) {
+  if (!result.available && !signal?.aborted && (result.statusCode === 403 || result.statusCode === 401 || result.statusCode === 429 || result.statusCode === 502)) {
     const relayOrigin = resolveClientWitRelayOrigin();
     if (relayOrigin) {
       const relayRes = await apiJSON<WitAnimeStreamResult>(
@@ -1089,6 +1114,41 @@ export async function fetchWitAnimeSources(
       ).catch(() => null);
       if (relayRes?.available && relayRes.sources?.length && !isContaminatedWitPayload(relayRes)) {
         result = relayRes;
+      } else if (
+        !result.slug &&
+        relayRes?.slug &&
+        !relayRes.slug.toLowerCase().startsWith('a4u--') &&
+        !relayRes.slug.toLowerCase().startsWith('risto--')
+      ) {
+        result = { ...result, slug: relayRes.slug };
+      }
+    }
+
+    if (!result.available && !signal?.aborted) {
+      try {
+        const { lookupSharedWitEpisode, lookupSharedWitSlugFromTitles } = await import(
+          '../../server/witanimeCacheStore'
+        );
+        let sharedSlug = result.slug || mappedSlug || cleanSlug;
+        if (!sharedSlug) {
+          const allTitles = [opts.title || '', ...(opts.titles || [])].filter(Boolean);
+          sharedSlug = await lookupSharedWitSlugFromTitles(allTitles, opts.format || '');
+        }
+        if (sharedSlug) {
+          const sharedEp = await lookupSharedWitEpisode({
+            slug: sharedSlug,
+            episode,
+            track,
+            prefer: opts.prefer || '',
+          });
+          if (sharedEp?.available && sharedEp.sources?.length && !isContaminatedWitPayload(sharedEp)) {
+            result = sharedEp;
+          } else if (!result.slug) {
+            result = { ...result, slug: sharedSlug };
+          }
+        }
+      } catch {
+        // shared Firestore cache lookup is best-effort
       }
     }
 
@@ -1097,7 +1157,10 @@ export async function fetchWitAnimeSources(
         './witanimeNativeBridge'
       );
       if (hasWitAnimeNativeBridge()) {
-        const nativeCandidateSlug = (mappedSlug || cleanSlug).startsWith('a4u--') ? '' : mappedSlug || cleanSlug;
+        const nativeCandidateSlug =
+          (mappedSlug || cleanSlug).startsWith('a4u--') || (mappedSlug || cleanSlug).startsWith('risto--')
+            ? ''
+            : mappedSlug || cleanSlug;
         const nativeRes = await resolveWitAnimeViaNativeBridge({
           slug: nativeCandidateSlug,
           title: opts.title,
@@ -1124,7 +1187,12 @@ export async function fetchWitAnimeSources(
     }
   }
 
-  if (result.slug && !result.slug.toLowerCase().startsWith('a4u--') && slugStorageKey) {
+  if (
+    result.slug &&
+    !result.slug.toLowerCase().startsWith('a4u--') &&
+    !result.slug.toLowerCase().startsWith('risto--') &&
+    slugStorageKey
+  ) {
     writePersistentWitStorage(slugStorageKey, result.slug);
   }
 
@@ -1165,6 +1233,11 @@ export async function fetchWitAnimeSources(
       if (primaryStorageKey && primaryStorageKey !== resolvedKey) {
         writePersistentWitStorage(primaryStorageKey, toPersist);
       }
+      // Best-effort publish to shared WitAnime Firestore cache when signed in as owner/helper
+      const titleList = [opts.title || '', ...(opts.titles || [])].filter(Boolean);
+      void import('./firebase')
+        .then((fb) => fb.publishWitAnimeCacheFromResult(toPersist, track, titleList, opts.format || ''))
+        .catch(() => {});
     }
   }
 
@@ -1185,10 +1258,10 @@ export async function fetchArabicAnimeSources(
 ): Promise<WitAnimeStreamResult> {
   const episode = Math.max(1, Number(opts.episode) || 1);
   const cleanSlug = String(opts.slug || '').trim();
-  const a4uSlug = cleanSlug.startsWith('a4u--') ? cleanSlug : '';
+  const arabicSlug = cleanSlug.startsWith('a4u--') || cleanSlug.startsWith('risto--') ? cleanSlug : '';
   const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
   const mappedSlug =
-    a4uSlug ||
+    arabicSlug ||
     (titleNorm
       ? readPersistentWitStorage<string>(
           `diynosk-ar-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,

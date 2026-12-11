@@ -692,3 +692,88 @@ export async function deleteOwnerSiteVisits(visitIds: string[]): Promise<number>
     handleFirestoreError(error, OperationType.DELETE, `site_visits batch(${cleanIds.length})`);
   }
 }
+
+export async function publishWitAnimeCacheFromResult(
+  result: {
+    available?: boolean;
+    slug?: string;
+    episode?: number;
+    watchUrl?: string;
+    sources?: Array<{
+      id?: string;
+      label: string;
+      url: string;
+      quality?: string;
+      mediaType?: 'iframe' | 'video';
+      referrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
+    }>;
+    mirrors?: Array<{
+      id: string;
+      label: string;
+      quality: string;
+      version: string;
+      lang: string;
+      url?: string;
+      mediaType?: 'iframe' | 'video';
+      referrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
+    }>;
+    subtitleTracks?: Array<{ label: string; url: string; lang: 'ar' }>;
+  },
+  track: 'sub' | 'dub' = 'sub',
+  titleCandidates: string[] = [],
+  format = ''
+): Promise<void> {
+  if (!hasDashboardAccess(auth.currentUser) || !auth.currentUser?.email) return;
+  const updatedBy = auth.currentUser.email.slice(0, 120);
+  const { sanitizeWitCacheWritePayload, sanitizeWitSlugCachePayload } = await import(
+    '../../server/witanimeCacheStore'
+  );
+
+  const epPayload = sanitizeWitCacheWritePayload(
+    {
+      available: Boolean(result.available),
+      slug: String(result.slug || ''),
+      episode: Number(result.episode) || 1,
+      watchUrl: String(result.watchUrl || ''),
+      sources: result.sources || [],
+      mirrors: result.mirrors || [],
+      downloads: [],
+      subtitleTracks: result.subtitleTracks || [],
+    },
+    track
+  );
+  if (!epPayload) return;
+
+  try {
+    await setDoc(doc(db, 'witanime_cache', epPayload.cacheId), {
+      ...epPayload,
+      updatedBy,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.WRITE, `witanime_cache/${epPayload.cacheId}`);
+    } catch {
+      // Best-effort community cache publish; never disrupt playback
+    }
+  }
+
+  for (const title of titleCandidates.slice(0, 2)) {
+    const slugPayload = sanitizeWitSlugCachePayload(title, epPayload.slug, format);
+    if (!slugPayload) continue;
+    try {
+      await setDoc(doc(db, 'witanime_cache', slugPayload.cacheId), {
+        ...slugPayload,
+        updatedBy,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.WRITE, `witanime_cache/${slugPayload.cacheId}`);
+      } catch {
+        // Best-effort community cache publish
+      }
+    }
+  }
+}
+

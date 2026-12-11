@@ -78,12 +78,21 @@ export function getFallbackSourceOrderForKind(
 }
 
 export function shouldAutoFallbackWitAnimeBlock(
-  res: { available?: boolean; statusCode?: number; reason?: string } | null | undefined
+  res: { available?: boolean; statusCode?: number; reason?: string; blockedByAntiBot?: boolean } | null | undefined,
+  opts?: { retried?: boolean }
 ): boolean {
   if (!res || res.available) return false;
   if (res.statusCode === 403 || res.statusCode === 401) return true;
   if (typeof res.reason === 'string' && /\bHTTP\s+(?:401|403)\b/i.test(res.reason)) return true;
+  if (opts?.retried && (res.statusCode === 429 || res.blockedByAntiBot)) return true;
   return false;
+}
+
+export function isAsyncAnimeServerForKind(
+  src: PlayerSourceId,
+  kind: CurrentPlayerTitle['kind']
+): boolean {
+  return kind === 'Anime' && (src === 'witanime' || src === 'arabic');
 }
 
 export function getNextPlayableFallbackSource(
@@ -103,7 +112,7 @@ export function getNextPlayableFallbackSource(
   );
   for (const id of candidates) {
     const info = getPlayerSourceInfo(id, currentTitle, audioTrack, options);
-    if (info.url) {
+    if (info.url || isAsyncAnimeServerForKind(id, kind)) {
       return { id, info };
     }
   }

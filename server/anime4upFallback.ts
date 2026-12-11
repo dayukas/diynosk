@@ -11,6 +11,7 @@ import {
 } from './witanimeProxy.ts';
 
 export const ANIME4UP_BASE_URL = 'https://animee4up.com';
+export const RISTOANIME_BASE_URL = 'https://ristoanime.cc';
 
 const A4U_HEADERS: Record<string, string> = {
   'User-Agent':
@@ -96,10 +97,22 @@ function safeDecodeUri(raw: string): string {
 
 function isDisallowedHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (!h || h === 'localhost' || hostIsPrivateIp(h) || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (
+    h === 'animee4up.com' ||
+    h.endsWith('.animee4up.com') ||
+    h.includes('anime4up.') ||
+    h === 'ristoanime.cc' ||
+    h.endsWith('.ristoanime.cc')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hostIsPrivateIp(h: string): boolean {
   if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h)) return true;
   if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-  if (h === 'animee4up.com' || h.endsWith('.animee4up.com') || h.includes('anime4up.')) return true;
   return false;
 }
 
@@ -764,12 +777,300 @@ export async function resolveAnime4upFallbackSources(
   };
 }
 
+function canonicalRistoHost(rawUrl: string): { id: string; hostKey: string; label: string; quality: string; priority: number } {
+  let host = '';
+  try {
+    host = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    host = '';
+  }
+  if (host.includes('mega.nz')) return { id: 'mega', hostKey: 'mega', label: 'Mega', quality: 'FHD', priority: 100 };
+  if (host.includes('vidmoly')) return { id: 'vidmoly', hostKey: 'vidmoly', label: 'Vidmoly', quality: 'FHD', priority: 90 };
+  if (host.includes('mp4upload')) return { id: 'mp4upload', hostKey: 'mp4upload', label: 'Mp4upload', quality: 'HD', priority: 86 };
+  if (host.includes('uqload')) return { id: 'uqload', hostKey: 'uqload', label: 'Uqload', quality: 'HD', priority: 84 };
+  if (host.includes('ok.ru')) return { id: 'ok', hostKey: 'ok', label: 'OK.ru', quality: 'FHD', priority: 92 };
+  if (host.includes('mail.ru')) return { id: 'mail', hostKey: 'mail', label: 'Mail.ru', quality: 'HD', priority: 94 };
+  if (host.includes('turbovid')) return { id: 'turbovid', hostKey: 'turbovid', label: 'TurboVid', quality: 'HD', priority: 78 };
+  if (host.includes('hgcloud')) return { id: 'hgcloud', hostKey: 'hgcloud', label: 'HGCloud', quality: 'HD', priority: 74 };
+  if (host.includes('streamwish')) return { id: 'streamwish', hostKey: 'streamwish', label: 'StreamWish', quality: 'HD', priority: 76 };
+  if (host.includes('filemoon')) return { id: 'filemoon', hostKey: 'filemoon', label: 'Filemoon', quality: 'HD', priority: 74 };
+  const shortHost = host.replace(/^www\./, '').split('.')[0] || 'mirror';
+  return {
+    id: shortHost.replace(/[^a-z0-9_-]/g, '') || 'mirror',
+    hostKey: shortHost.replace(/[^a-z0-9_-]/g, '') || 'mirror',
+    label: shortHost.charAt(0).toUpperCase() + shortHost.slice(1),
+    quality: 'HD',
+    priority: 65,
+  };
+}
+
+export function parseRistoSearchHtml(html: string): WitAnimeCatalogEntry[] {
+  const out: WitAnimeCatalogEntry[] = [];
+  const seen = new Set<string>();
+  const cardRe =
+    /<div\b[^>]*class=["'][^"']*\bMovieItem\b[^"']*["'][^>]*>([\s\S]{0,2200}?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = cardRe.exec(html)) !== null) {
+    const block = m[1] || '';
+    const hrefMatch = block.match(/href=["'](https:\/\/ristoanime\.cc\/(series|anime|movies?)\/([^"'?#]+)\/?)["']/i);
+    const fullUrl = hrefMatch?.[1] || '';
+    const rawSeg = String(hrefMatch?.[3] || '').replace(/\/+$/, '');
+    if (!fullUrl || !rawSeg || seen.has(rawSeg)) continue;
+    const h4Match = block.match(/<h4[^>]*>([\s\S]*?)<\/h4>/i) || block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+    const title = stripTags(h4Match?.[1] || '') || safeDecodeUri(rawSeg).replace(/-/g, ' ');
+    if (!title) continue;
+    const imgMatch = block.match(/url\((https?:\/\/[^)]+)\)|src=["'](https?:\/\/[^"']+)["']/i);
+    const poster = normalizeA4uImage(imgMatch?.[1] || imgMatch?.[2] || '');
+    const catText = stripTags(block.match(/class=["']categorySpan["'][^>]*>([\s\S]*?)<\/span>/i)?.[1] || '');
+    const format = /movie|فلم|فيلم/i.test(`${catText} ${title}`) ? 'MOVIE' : 'TV';
+    seen.add(rawSeg);
+    out.push({
+      slug: `risto--${rawSeg}`,
+      title,
+      poster,
+      url: fullUrl,
+      format,
+      rating: '',
+    });
+  }
+  return out;
+}
+
+export function parseRistoEpisodesHtml(html: string): {
+  episodes: Array<{ number: number; url: string; isMovie: boolean }>;
+  maxPage: number;
+} {
+  const epMap = new Map<string, { number: number; url: string; isMovie: boolean }>();
+  const re = /<a\b[^>]*href=["'](https:\/\/ristoanime\.cc\/([^"'?#]+)\/?)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    const url = m[1];
+    const seg = safeDecodeUri(m[2] || '');
+    const text = stripTags(m[3] || '');
+    if (
+      !seg ||
+      seg.startsWith('series/') ||
+      seg.startsWith('anime/') ||
+      seg.startsWith('wp-') ||
+      seg.startsWith('genre') ||
+      seg.startsWith('type') ||
+      seg.startsWith('status') ||
+      seg.startsWith('season') ||
+      seg.includes('/page/') ||
+      ['movies', 'time', 'views', 'filtering', 'contactus', 'dmca', 'witanime', 'anime4up'].includes(seg.toLowerCase())
+    ) {
+      continue;
+    }
+    const labelText = `${seg} ${text}`;
+    const isMovie = /(?:^|[\s-])(?:فيلم|فلم|movie|film)(?:$|[\s-])/i.test(labelText);
+    const epMatch =
+      text.match(/(?:الحلقة|حلقة|episode|ep)\s*(\d{1,4})(?!\w)/i) ||
+      seg.match(/(?:الحلقة|حلقة|episode|ep)[-_\s]*(\d{1,4})(?=$|[-_\s])/i);
+    if (!epMatch && !isMovie) continue;
+    const num = epMatch ? Number(epMatch[1]) : 1;
+    const key = url.replace(/\/+$/, '');
+    if (!epMap.has(key)) {
+      epMap.set(key, { number: num, url, isMovie });
+    }
+  }
+  let maxPage = 1;
+  const pageRe = /\/page\/(\d+)\//gi;
+  let pm: RegExpExecArray | null;
+  while ((pm = pageRe.exec(html)) !== null) {
+    const p = Number(pm[1]);
+    if (Number.isFinite(p) && p > maxPage && p <= 80) maxPage = p;
+  }
+  return { episodes: [...epMap.values()], maxPage };
+}
+
+export function parseRistoWatchServers(html: string): WitAnimeResolvedSource[] {
+  const out: WitAnimeResolvedSource[] = [];
+  const seenUrls = new Set<string>();
+  const usedIds = new Set<string>();
+  const pushUrl = (rawUrl: string) => {
+    const clean = decodeHtml(String(rawUrl || '').trim());
+    if (!clean || seenUrls.has(clean) || !isEmbeddableStreamUrl(clean)) return;
+    seenUrls.add(clean);
+    const host = canonicalRistoHost(clean);
+    let id = host.id;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${host.id}${suffix++}`;
+    }
+    usedIds.add(id);
+    out.push({
+      id,
+      label: host.label,
+      url: clean,
+      quality: host.quality,
+      mediaType: 'iframe',
+      referrerPolicy: 'no-referrer',
+    });
+  };
+
+  const watchRe = /<li\b[^>]*data-watch=["']([^"']+)["'][^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = watchRe.exec(html)) !== null) {
+    pushUrl(m[1]);
+  }
+  if (out.length === 0) {
+    const iframeRe = /<iframe\b[^>]*src=["']([^"']+)["']/gi;
+    while ((m = iframeRe.exec(html)) !== null) {
+      pushUrl(m[1]);
+    }
+  }
+  return out;
+}
+
+async function resolveRistoAnimeFallbackSources(
+  opts: {
+    slug?: string;
+    title?: string;
+    titles?: string[];
+    format?: string;
+    episode: number;
+    prefer?: string;
+  },
+  helpers: {
+    buildSearchQueries: (titles: string[]) => string[];
+    pickBestCandidate: (
+      candidates: Array<{ entry: WitAnimeCatalogEntry; queryIndex: number; rank: number }>,
+      targetTitles: string[],
+      desiredFormat?: string
+    ) => string;
+    fetchAniListAltTitles: (title: string) => Promise<string[]>;
+  }
+): Promise<WitAnimeStreamResult | null> {
+  const episode = Math.max(1, Number(opts.episode) || 1);
+  const rawSlug = String(opts.slug || '').trim();
+  const titles = [
+    ...(Array.isArray(opts.titles) ? opts.titles : []),
+    ...(opts.title ? [opts.title] : []),
+  ]
+    .map((t) => String(t || '').trim())
+    .filter(Boolean);
+
+  let ristoSeg = rawSlug.startsWith('risto--') ? rawSlug.slice(7) : '';
+
+  if (!ristoSeg && titles.length > 0) {
+    const queries = helpers.buildSearchQueries(titles);
+    const candMap = new Map<string, { entry: WitAnimeCatalogEntry; queryIndex: number; rank: number }>();
+    const addEntries = (entries: WitAnimeCatalogEntry[], qi: number) => {
+      entries.forEach((entry, rank) => {
+        if (!candMap.has(entry.slug)) {
+          candMap.set(entry.slug, { entry, queryIndex: qi, rank });
+        }
+      });
+    };
+
+    for (let qi = 0; qi < Math.min(2, queries.length); qi++) {
+      const url = `${RISTOANIME_BASE_URL}/?s=${encodeURIComponent(queries[qi])}`;
+      const res = await fetchWithTimeout(url, { headers: A4U_HEADERS }, 6500).catch(() => null);
+      if (!res || !res.ok) continue;
+      const entries = parseRistoSearchHtml(await res.text());
+      addEntries(entries, qi);
+      if (entries.length > 0) {
+        const picked = helpers.pickBestCandidate([...candMap.values()], titles, opts.format);
+        if (picked.startsWith('risto--')) {
+          ristoSeg = picked.slice(7);
+          break;
+        }
+      }
+    }
+
+    if (!ristoSeg && candMap.size === 0 && queries[0]) {
+      const aniTitles = await helpers.fetchAniListAltTitles(queries[0]).catch(() => []);
+      const extra = helpers.buildSearchQueries(aniTitles).filter(
+        (q) => !queries.some((existing) => existing.toLowerCase() === q.toLowerCase())
+      );
+      if (extra[0]) {
+        const res = await fetchWithTimeout(
+          `${RISTOANIME_BASE_URL}/?s=${encodeURIComponent(extra[0])}`,
+          { headers: A4U_HEADERS },
+          6500
+        ).catch(() => null);
+        if (res?.ok) {
+          addEntries(parseRistoSearchHtml(await res.text()), queries.length);
+          const picked = helpers.pickBestCandidate([...candMap.values()], [...titles, ...aniTitles], opts.format);
+          if (picked.startsWith('risto--')) ristoSeg = picked.slice(7);
+        }
+      }
+    }
+
+    if (!ristoSeg && candMap.size > 0) {
+      const picked = helpers.pickBestCandidate([...candMap.values()], titles, opts.format);
+      if (picked.startsWith('risto--')) ristoSeg = picked.slice(7);
+    }
+  }
+
+  if (!ristoSeg) return null;
+
+  const seriesUrl = `${RISTOANIME_BASE_URL}/series/${ristoSeg}/`;
+  const seriesRes = await fetchWithTimeout(seriesUrl, { headers: A4U_HEADERS }, 6500).catch(() => null);
+  if (!seriesRes || !seriesRes.ok) return null;
+  const p1 = parseRistoEpisodesHtml(await seriesRes.text());
+  const pickEp = (eps: Array<{ number: number; url: string; isMovie: boolean }>) =>
+    opts.format === 'MOVIE'
+      ? eps.find((e) => e.isMovie)?.url || eps.find((e) => e.number === episode)?.url || (eps.length === 1 ? eps[0].url : '')
+      : eps.find((e) => e.number === episode)?.url || '';
+
+  let epUrl = pickEp(p1.episodes);
+  if (!epUrl && p1.maxPage > 1) {
+    const pagesToCheck = Math.min(3, p1.maxPage);
+    for (let pg = 2; pg <= pagesToCheck; pg++) {
+      const pgRes = await fetchWithTimeout(`${seriesUrl}page/${pg}/`, { headers: A4U_HEADERS }, 6000).catch(() => null);
+      if (!pgRes?.ok) break;
+      epUrl = pickEp(parseRistoEpisodesHtml(await pgRes.text()).episodes);
+      if (epUrl) break;
+    }
+  }
+  if (!epUrl) return null;
+
+  const watchUrl = epUrl.includes('?') ? `${epUrl}&watch=1` : `${epUrl}?watch=1`;
+  const watchRes = await fetchWithTimeout(watchUrl, { headers: A4U_HEADERS }, 6500).catch(() => null);
+  if (!watchRes || !watchRes.ok) return null;
+  const parsedSources = parseRistoWatchServers(await watchRes.text());
+  if (parsedSources.length === 0) return null;
+
+  const preferClean = String(opts.prefer || '').trim().toLowerCase();
+  const preferred = preferClean
+    ? parsedSources.find((s) => s.id === preferClean || s.id?.startsWith(preferClean.split('_')[0] || preferClean))
+    : undefined;
+  const selectedSources = preferred ? [preferred] : parsedSources.slice(0, 2);
+
+  const mirrors: WitAnimeMirrorOption[] = parsedSources.map((s) => ({
+    id: s.id || 'mirror',
+    label: s.label,
+    quality: s.quality || 'HD',
+    version: 'sub',
+    lang: 'ar',
+    url: s.url,
+    mediaType: s.mediaType || 'iframe',
+    referrerPolicy: s.referrerPolicy || 'no-referrer',
+  }));
+
+  return {
+    available: true,
+    slug: `risto--${ristoSeg}`,
+    episode,
+    watchUrl,
+    sources: selectedSources,
+    mirrors,
+    downloads: [],
+    subtitleTracks: [],
+  };
+}
+
 function sanitizeArabicSlug(rawSlug: string): string {
   const clean = String(rawSlug || '').trim().replace(/^\/+|\/+$/g, '');
   if (!clean || clean.includes('..') || clean.includes('/') || clean.includes('\\')) return '';
   if (clean.startsWith('a4u--')) {
     const inner = clean.slice(5);
     return inner && /^[a-z0-9_-]+$/i.test(inner) ? clean : '';
+  }
+  if (clean.startsWith('risto--')) {
+    const inner = clean.slice(7);
+    return inner && /^[a-z0-9%_-]+$/i.test(inner) ? clean : '';
   }
   return '';
 }
@@ -830,22 +1131,42 @@ export async function resolveArabicAnimeSources(opts: {
   if (existingFlight) return existingFlight;
 
   const flight = (async (): Promise<WitAnimeStreamResult> => {
-    const resolved = await resolveAnime4upFallbackSources(
-      {
-        slug: cleanSlug,
-        title: opts.title,
-        titles: candidateTitles,
-        format: opts.format,
-        episode,
-        prefer: preferServer,
-        refresh: opts.refresh,
-      },
-      {
-        buildSearchQueries,
-        pickBestCandidate: pickBestWitAnimeCandidate,
-        fetchAniListAltTitles: fetchAniListAltTitlesForQuery,
-      }
-    ).catch(() => null);
+    const resolved =
+      (!cleanSlug.startsWith('risto--')
+        ? await resolveAnime4upFallbackSources(
+            {
+              slug: cleanSlug,
+              title: opts.title,
+              titles: candidateTitles,
+              format: opts.format,
+              episode,
+              prefer: preferServer,
+              refresh: opts.refresh,
+            },
+            {
+              buildSearchQueries,
+              pickBestCandidate: pickBestWitAnimeCandidate,
+              fetchAniListAltTitles: fetchAniListAltTitlesForQuery,
+            }
+          ).catch(() => null)
+        : null) ||
+      (!cleanSlug.startsWith('a4u--')
+        ? await resolveRistoAnimeFallbackSources(
+            {
+              slug: cleanSlug,
+              title: opts.title,
+              titles: candidateTitles,
+              format: opts.format,
+              episode,
+              prefer: preferServer,
+            },
+            {
+              buildSearchQueries,
+              pickBestCandidate: pickBestWitAnimeCandidate,
+              fetchAniListAltTitles: fetchAniListAltTitlesForQuery,
+            }
+          ).catch(() => null)
+        : null);
 
     if (resolved && resolved.available && resolved.sources.length > 0) {
       const exp = Date.now() + 15 * 60 * 1000;

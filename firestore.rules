@@ -345,5 +345,171 @@ service cloud.firestore {
         ]);
       allow delete: if isValidId(configId) && hasDashboardAccess();
     }
+
+    function isValidWitCacheId(cacheId) {
+      return cacheId is string &&
+        cacheId.size() >= 3 &&
+        cacheId.size() <= 128 &&
+        cacheId.matches('^(?:ep|slug)_[a-z0-9][a-z0-9_-]{0,118}$');
+    }
+
+    function isValidWitSourceList(arr) {
+      return arr is list &&
+        arr.size() <= 6 &&
+        (
+          arr.size() == 0 ||
+          (
+            arr[0] is map &&
+            arr[0].keys().hasAll(['id', 'label', 'url', 'quality', 'mediaType', 'referrerPolicy']) &&
+            arr[0].keys().hasOnly(['id', 'label', 'url', 'quality', 'mediaType', 'referrerPolicy']) &&
+            arr[0].id is string &&
+            arr[0].id.size() > 0 &&
+            arr[0].id.size() <= 32 &&
+            arr[0].label is string &&
+            arr[0].label.size() > 0 &&
+            arr[0].label.size() <= 48 &&
+            arr[0].url is string &&
+            arr[0].url.size() >= 12 &&
+            arr[0].url.size() <= 500 &&
+            arr[0].url.matches('^https://.*') &&
+            !arr[0].url.matches('.*animee4up\\.com.*') &&
+            arr[0].quality is string &&
+            arr[0].quality.size() <= 16 &&
+            arr[0].mediaType is string &&
+            arr[0].mediaType in ['iframe'] &&
+            arr[0].referrerPolicy is string &&
+            arr[0].referrerPolicy in ['no-referrer', 'origin', 'strict-origin-when-cross-origin']
+          )
+        );
+    }
+
+    function isValidWitMirrorList(arr) {
+      return arr is list &&
+        arr.size() <= 24 &&
+        (
+          arr.size() == 0 ||
+          (
+            arr[0] is map &&
+            arr[0].keys().hasAll(['id', 'label', 'quality', 'version', 'lang']) &&
+            arr[0].keys().hasOnly(['id', 'label', 'quality', 'version', 'lang', 'url', 'mediaType', 'referrerPolicy']) &&
+            arr[0].id is string &&
+            arr[0].id.size() > 0 &&
+            arr[0].id.size() <= 32 &&
+            arr[0].label is string &&
+            arr[0].label.size() > 0 &&
+            arr[0].label.size() <= 48 &&
+            arr[0].quality is string &&
+            arr[0].quality.size() <= 16 &&
+            arr[0].version is string &&
+            arr[0].version.size() <= 16 &&
+            arr[0].lang is string &&
+            arr[0].lang.size() <= 16 &&
+            (!('url' in arr[0]) || (arr[0].url is string && arr[0].url.size() <= 500 && arr[0].url.matches('^https://.*')))
+          )
+        );
+    }
+
+    function isValidWitSubtitleList(arr) {
+      return arr is list &&
+        arr.size() <= 8 &&
+        (
+          arr.size() == 0 ||
+          (
+            arr[0] is map &&
+            arr[0].keys().hasAll(['label', 'url', 'lang']) &&
+            arr[0].keys().hasOnly(['label', 'url', 'lang']) &&
+            arr[0].label is string &&
+            arr[0].label.size() > 0 &&
+            arr[0].label.size() <= 80 &&
+            arr[0].url is string &&
+            arr[0].url.size() >= 12 &&
+            arr[0].url.size() <= 500 &&
+            arr[0].url.matches('^https://.*') &&
+            arr[0].lang is string &&
+            arr[0].lang == 'ar'
+          )
+        );
+    }
+
+    function isValidWitCache(data, cacheId) {
+      return data.keys().hasAll([
+          'cacheId',
+          'entryType',
+          'slug',
+          'episode',
+          'track',
+          'watchUrl',
+          'sources',
+          'mirrors',
+          'subtitleTracks',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'cacheId',
+          'entryType',
+          'slug',
+          'episode',
+          'track',
+          'watchUrl',
+          'sources',
+          'mirrors',
+          'subtitleTracks',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.cacheId is string &&
+        data.cacheId == cacheId &&
+        isValidWitCacheId(data.cacheId) &&
+        data.entryType is string &&
+        data.entryType in ['episode', 'slug'] &&
+        data.slug is string &&
+        data.slug.size() >= 1 &&
+        data.slug.size() <= 120 &&
+        data.slug.matches('^[a-z0-9][a-z0-9-]*$') &&
+        !data.slug.matches('^a4u--.*') &&
+        data.episode is number &&
+        data.episode >= 0 &&
+        data.episode <= 5000 &&
+        data.track is string &&
+        data.track in ['sub', 'dub'] &&
+        data.watchUrl is string &&
+        data.watchUrl.size() >= 20 &&
+        data.watchUrl.size() <= 300 &&
+        data.watchUrl.matches('^https://witanime\\.site(/.*)?$') &&
+        isValidWitSourceList(data.sources) &&
+        isValidWitMirrorList(data.mirrors) &&
+        isValidWitSubtitleList(data.subtitleTracks) &&
+        data.updatedBy is string &&
+        data.updatedBy.size() > 0 &&
+        data.updatedBy.size() <= 120 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    match /witanime_cache/{cacheId} {
+      allow get: if isValidWitCacheId(cacheId);
+      allow list: if hasDashboardAccess();
+      allow create: if isValidWitCacheId(cacheId) &&
+        hasDashboardAccess() &&
+        isValidWitCache(incoming(), cacheId);
+      allow update: if isValidWitCacheId(cacheId) &&
+        hasDashboardAccess() &&
+        isValidWitCache(incoming(), cacheId) &&
+        incoming().cacheId == existing().cacheId &&
+        incoming().entryType == existing().entryType &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'slug',
+          'episode',
+          'track',
+          'watchUrl',
+          'sources',
+          'mirrors',
+          'subtitleTracks',
+          'updatedBy',
+          'updatedAt'
+        ]);
+      allow delete: if isValidWitCacheId(cacheId) && hasDashboardAccess();
+    }
   }
 }

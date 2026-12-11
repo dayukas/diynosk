@@ -3,6 +3,13 @@ import { handleDirectStreamsRequest } from './server/directProviders.ts';
 import { handleMediaProxyRequest } from './server/mediaProxy.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest, type ProxySubtitleEnv } from './server/subtitleProxy.ts';
 import {
+  isValidWitAnimeDetailBody,
+  isValidWitCatalogBody,
+  isValidWitSourcesBody,
+  resolveEdgeWitSourcesWithRelayAndSharedCache,
+  resolveRelayOrigins,
+} from './server/witanimeEdgeHelper.ts';
+import {
   handleWitAnimeAnimeRequest,
   handleWitAnimeCatalogRequest,
   handleWitAnimeSourcesRequest,
@@ -21,39 +28,16 @@ interface ExecutionContextLike {
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
-function resolveRelayOrigin(raw?: string): string {
-  const clean = String(raw || '').trim();
-  if (!clean) return '';
-  try {
-    const u = new URL(clean);
-    if (u.protocol !== 'https:') return '';
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (
-      !host ||
-      host === 'localhost' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.endsWith('.workers.dev') ||
-      /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
-      return '';
-    }
-    return u.origin;
-  } catch {
-    return '';
-  }
-}
-
 async function fetchFromWitAnimeRelayOrLocal(
   url: URL,
   env: WorkerEnv,
-  localHandler: () => Promise<Response>
+  localHandler: () => Promise<Response>,
+  validator: (bodyText: string) => boolean
 ): Promise<Response> {
-  const relayOrigin = resolveRelayOrigin(env.WITANIME_RELAY_URL);
-  if (relayOrigin) {
+  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL);
+  for (const relayOrigin of relays) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9500);
+    const timer = setTimeout(() => controller.abort(), 9000);
     try {
       const target = `${relayOrigin}${url.pathname}${url.search}`;
       const relayed = await fetch(target, {
@@ -61,11 +45,20 @@ async function fetchFromWitAnimeRelayOrLocal(
         headers: { Accept: 'application/json' },
         signal: controller.signal,
       });
-      if (relayed.ok) {
-        return relayed;
+      if (!relayed.ok) continue;
+      const bodyText = await relayed.text();
+      if (validator(bodyText)) {
+        return new Response(bodyText, {
+          status: relayed.status,
+          headers: {
+            'Content-Type': relayed.headers.get('Content-Type') || 'application/json',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        });
       }
     } catch {
-      // fall through to local Worker execution
+      // try next relay or local Worker execution
     } finally {
       clearTimeout(timer);
     }
@@ -191,21 +184,14 @@ export default {
         request,
         url,
         ctx,
-        () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeCatalogRequest(url)),
-        (res, body) => {
-          if (!res.ok) return false;
-          try {
-            const parsed = JSON.parse(body);
-            return (
-              Array.isArray(parsed?.items) &&
-              parsed.items.length > 0 &&
-              !parsed.rateLimited &&
-              !parsed.items.some((it: any) => String(it?.slug || '').startsWith('a4u--'))
-            );
-          } catch {
-            return false;
-          }
-        },
+        () =>
+          fetchFromWitAnimeRelayOrLocal(
+            url,
+            env,
+            () => handleWitAnimeCatalogRequest(url),
+            isValidWitCatalogBody
+          ),
+        (res, body) => res.ok && isValidWitCatalogBody(body),
         1800
       );
     }
@@ -215,16 +201,14 @@ export default {
         request,
         url,
         ctx,
-        () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeAnimeRequest(url)),
-        (res, body) => {
-          if (!res.ok) return false;
-          try {
-            const parsed = JSON.parse(body);
-            return Boolean(parsed?.slug && !String(parsed.slug).startsWith('a4u--'));
-          } catch {
-            return false;
-          }
-        },
+        () =>
+          fetchFromWitAnimeRelayOrLocal(
+            url,
+            env,
+            () => handleWitAnimeAnimeRequest(url),
+            isValidWitAnimeDetailBody
+          ),
+        (res, body) => res.ok && isValidWitAnimeDetailBody(body),
         21600
       );
     }
@@ -234,27 +218,13 @@ export default {
         request,
         url,
         ctx,
-        () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeSourcesRequest(url)),
-        (res, body) => {
-          if (!res.ok) return false;
-          try {
-            const parsed = JSON.parse(body);
-            if (!parsed?.available || !Array.isArray(parsed?.sources) || parsed.sources.length === 0) {
-              return false;
-            }
-            const slug = String(parsed.slug || '').toLowerCase();
-            const watchUrl = String(parsed.watchUrl || '').toLowerCase();
-            if (slug.startsWith('a4u--') || watchUrl.includes('animee4up.com')) {
-              return false;
-            }
-            const hasMegaMax = [...(parsed.sources || []), ...(parsed.mirrors || [])].some((m: any) =>
-              /^megamax/i.test(String(m?.id || m?.label || '').trim())
-            );
-            return !hasMegaMax;
-          } catch {
-            return false;
-          }
-        },
+        () =>
+          resolveEdgeWitSourcesWithRelayAndSharedCache({
+            url,
+            relayEnv: env.WITANIME_RELAY_URL,
+            localHandler: (effectiveUrl) => handleWitAnimeSourcesRequest(effectiveUrl),
+          }),
+        (res, body) => res.ok && isValidWitSourcesBody(body),
         604800
       );
     }
@@ -269,9 +239,10 @@ export default {
           if (!res.ok) return false;
           try {
             const parsed = JSON.parse(body);
+            const slug = String(parsed?.slug || '');
             return Boolean(
               parsed?.available &&
-                String(parsed?.slug || '').startsWith('a4u--') &&
+                (slug.startsWith('a4u--') || slug.startsWith('risto--')) &&
                 Array.isArray(parsed?.sources) &&
                 parsed.sources.length > 0
             );

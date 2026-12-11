@@ -61,7 +61,7 @@ test('Fallback order and disabled filter preserve canonical best-to-worst rankin
   assert.equal(PLAYER_SOURCE_ORDER[3], 'vidrift');
 });
 
-test('shouldAutoFallbackWitAnimeBlock only triggers for unrecoverable 403/401 edge blocks', () => {
+test('shouldAutoFallbackWitAnimeBlock triggers on 403/401 immediately and on blocked 429 after retry', () => {
   assert.equal(shouldAutoFallbackWitAnimeBlock({ available: false, statusCode: 403 }), true);
   assert.equal(shouldAutoFallbackWitAnimeBlock({ available: false, statusCode: 401 }), true);
   assert.equal(
@@ -69,11 +69,16 @@ test('shouldAutoFallbackWitAnimeBlock only triggers for unrecoverable 403/401 ed
     true
   );
   assert.equal(shouldAutoFallbackWitAnimeBlock({ available: false, statusCode: 429 }), false);
+  assert.equal(
+    shouldAutoFallbackWitAnimeBlock({ available: false, statusCode: 429, blockedByAntiBot: true }, { retried: true }),
+    true
+  );
   assert.equal(shouldAutoFallbackWitAnimeBlock({ available: false, statusCode: 404 }), false);
+  assert.equal(shouldAutoFallbackWitAnimeBlock({ available: false, statusCode: 404 }, { retried: true }), false);
   assert.equal(shouldAutoFallbackWitAnimeBlock({ available: true, statusCode: 200 }), false);
 });
 
-test('getNextPlayableFallbackSource skips unresolved async Arabic server and picks Vidy, or picks Arabic when URL is ready', () => {
+test('getNextPlayableFallbackSource selects async Arabic server after WitAnime instead of skipping to Vidy', () => {
   const sampleAnime: CurrentPlayerTitle = {
     title: 'One Piece',
     kind: 'Anime',
@@ -98,8 +103,7 @@ test('getNextPlayableFallbackSource skips unresolved async Arabic server and pic
   };
 
   const first = getNextPlayableFallbackSource('Anime', 'witanime', [], sampleAnime, 'sub');
-  assert.equal(first?.id, 'vidy');
-  assert.ok(first?.info.url.includes('vidy.st/anime/21/1'));
+  assert.equal(first?.id, 'arabic');
 
   const withArabicReady = getNextPlayableFallbackSource('Anime', 'witanime', [], sampleAnime, 'sub', {
     arabicEmbedUrl: 'https://megamax.me/iframe/TestDemo',
@@ -107,7 +111,18 @@ test('getNextPlayableFallbackSource skips unresolved async Arabic server and pic
   assert.equal(withArabicReady?.id, 'arabic');
   assert.equal(withArabicReady?.info.url, 'https://megamax.me/iframe/TestDemo');
 
-  const withVidyDisabled = getNextPlayableFallbackSource('Anime', 'witanime', ['vidy'], sampleAnime, 'sub');
-  assert.equal(withVidyDisabled?.id, 'vidrift');
-  assert.ok(withVidyDisabled?.info.url.includes('vidrift.net/embed/anilist/21/1'));
+  const withArabicDisabled = getNextPlayableFallbackSource('Anime', 'witanime', ['arabic'], sampleAnime, 'sub');
+  assert.equal(withArabicDisabled?.id, 'vidy');
+  assert.ok(withArabicDisabled?.info.url.includes('vidy.st/anime/21/1'));
+
+  const withArabicAndVidyDisabled = getNextPlayableFallbackSource(
+    'Anime',
+    'witanime',
+    ['arabic', 'vidy'],
+    sampleAnime,
+    'sub'
+  );
+  assert.equal(withArabicAndVidyDisabled?.id, 'vidrift');
+  assert.ok(withArabicAndVidyDisabled?.info.url.includes('vidrift.net/embed/anilist/21/1'));
 });
+

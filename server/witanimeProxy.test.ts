@@ -754,3 +754,321 @@ test('mediaProxy blocks private IPs and rewrites extensionless fmt=hls playlists
   }
 });
 
+test('witanimeCacheStore sanitizes embeds, strips direct mp4s, blocks contaminated sources, and honors prefer server on decode', async () => {
+  const {
+    buildWitEpisodeCacheDocId,
+    buildWitSlugCacheDocId,
+    decodeFirestoreWitDocument,
+    isContaminatedWitStreamData,
+    sanitizeWitCacheWritePayload,
+    sanitizeWitSlugCachePayload,
+  } = await import('./witanimeCacheStore');
+
+  assert.equal(buildWitSlugCacheDocId('One Piece', 'TV'), 'slug_one-piece_tv');
+  assert.equal(buildWitEpisodeCacheDocId('one-piece', 12, 'sub'), 'ep_one-piece__12__sub');
+  assert.equal(buildWitEpisodeCacheDocId('a4u--one-piece', 1, 'sub'), '');
+  assert.equal(buildWitEpisodeCacheDocId('risto--one-piece', 1, 'sub'), '');
+
+  assert.equal(sanitizeWitSlugCachePayload('One Piece', 'risto--one-piece', 'TV'), null);
+  assert.equal(sanitizeWitSlugCachePayload('One Piece', 'one-piece', 'TV')?.cacheId, 'slug_one-piece_tv');
+
+  assert.equal(
+    isContaminatedWitStreamData({
+      slug: 'risto--one-piece',
+      sources: [],
+      mirrors: [],
+    }),
+    true
+  );
+
+  const sanitized = sanitizeWitCacheWritePayload(
+    {
+      available: true,
+      slug: 'one-piece',
+      episode: 1,
+      watchUrl: 'https://witanime.site/watch/one-piece/1',
+      sources: [
+        { id: 'direct_exp', label: 'Direct MP4', url: 'https://cdn.example.com/ep1.mp4', mediaType: 'video' },
+        { id: 'mega', label: 'Mega', url: 'https://mega.nz/embed/onepiece1', quality: 'FHD', mediaType: 'iframe' },
+        { id: 'google', label: 'Google Drive', url: 'https://drive.google.com/file/d/op1/preview', quality: 'HD', mediaType: 'iframe' },
+      ],
+      mirrors: [
+        { id: 'mega', label: 'Mega', quality: 'FHD', version: 'sub', lang: 'jp', url: 'https://mega.nz/embed/onepiece1' },
+        { id: 'google', label: 'Google Drive', quality: 'HD', version: 'sub', lang: 'jp', url: 'https://drive.google.com/file/d/op1/preview' },
+      ],
+      downloads: [],
+      subtitleTracks: [{ label: 'Arabic', url: 'https://subs.example.com/op1.vtt', lang: 'ar' }],
+    },
+    'sub'
+  );
+
+  assert.ok(sanitized);
+  assert.equal(sanitized.cacheId, 'ep_one-piece__1__sub');
+  assert.equal(sanitized.sources.length, 2);
+  assert.ok(!sanitized.sources.some((s) => s.url.endsWith('.mp4')));
+
+  const firestoreDoc = {
+    fields: {
+      entryType: { stringValue: 'episode' },
+      slug: { stringValue: 'one-piece' },
+      episode: { integerValue: '1' },
+      watchUrl: { stringValue: 'https://witanime.site/watch/one-piece/1' },
+      sources: {
+        arrayValue: {
+          values: sanitized.sources.map((s) => ({
+            mapValue: {
+              fields: {
+                id: { stringValue: s.id },
+                label: { stringValue: s.label },
+                url: { stringValue: s.url },
+                quality: { stringValue: s.quality || 'HD' },
+                mediaType: { stringValue: 'iframe' },
+                referrerPolicy: { stringValue: 'no-referrer' },
+              },
+            },
+          })),
+        },
+      },
+      mirrors: {
+        arrayValue: {
+          values: sanitized.mirrors.map((m) => ({
+            mapValue: {
+              fields: {
+                id: { stringValue: m.id },
+                label: { stringValue: m.label },
+                quality: { stringValue: m.quality },
+                version: { stringValue: m.version },
+                lang: { stringValue: m.lang },
+                ...(m.url ? { url: { stringValue: m.url } } : {}),
+              },
+            },
+          })),
+        },
+      },
+      subtitleTracks: { arrayValue: { values: [] } },
+    },
+  };
+
+  const decodedDefault = decodeFirestoreWitDocument(firestoreDoc);
+  assert.equal(decodedDefault?.result?.sources[0]?.id, 'mega');
+
+  const decodedPreferGoogle = decodeFirestoreWitDocument(firestoreDoc, 'google');
+  assert.equal(decodedPreferGoogle?.result?.sources.length, 1);
+  assert.equal(decodedPreferGoogle?.result?.sources[0]?.id, 'google');
+  assert.equal(decodedPreferGoogle?.result?.sources[0]?.url, 'https://drive.google.com/file/d/op1/preview');
+});
+
+test('witanimeEdgeHelper ignores .workers.dev relays, harvests slug from 403 relay failure, and serves Firestore episode cache', async () => {
+  const { resolveEdgeWitSourcesWithRelayAndSharedCache, resolveRelayOrigins } = await import('./witanimeEdgeHelper');
+
+  const relays = resolveRelayOrigins('https://diynosk.ds-yukas.workers.dev, https://diynosk.vercel.app/, http://insecure.example.com');
+  assert.deepEqual(relays, ['https://diynosk.vercel.app']);
+
+  const fetchedUrls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    fetchedUrls.push(u);
+
+    if (u.includes('/documents/witanime_cache/slug_')) {
+      return new Response('Not found', { status: 404 });
+    }
+    if (u.startsWith('https://diynosk.vercel.app/api/witanime/sources')) {
+      // Relay could resolve slug from browse/search, then hit 403 on /watch/*
+      return Response.json({
+        available: false,
+        slug: 'one-piece',
+        episode: 1,
+        watchUrl: 'https://witanime.site/watch/one-piece/1',
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        statusCode: 403,
+        blockedByAntiBot: true,
+        reason: 'WitAnime blocked the edge server request (HTTP 403).',
+      });
+    }
+    if (u.includes('/documents/witanime_cache/ep_one-piece__1__sub')) {
+      return Response.json({
+        fields: {
+          entryType: { stringValue: 'episode' },
+          slug: { stringValue: 'one-piece' },
+          episode: { integerValue: '1' },
+          watchUrl: { stringValue: 'https://witanime.site/watch/one-piece/1' },
+          sources: {
+            arrayValue: {
+              values: [
+                {
+                  mapValue: {
+                    fields: {
+                      id: { stringValue: 'mega' },
+                      label: { stringValue: 'Mega' },
+                      url: { stringValue: 'https://mega.nz/embed/cachedHarvest1' },
+                      quality: { stringValue: 'FHD' },
+                      mediaType: { stringValue: 'iframe' },
+                      referrerPolicy: { stringValue: 'no-referrer' },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          mirrors: { arrayValue: { values: [] } },
+          subtitleTracks: { arrayValue: { values: [] } },
+        },
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  let localCalled = false;
+  const resp = await resolveEdgeWitSourcesWithRelayAndSharedCache({
+    url: new URL('https://diynosk.ds-yukas.workers.dev/api/witanime/sources?title=One+Piece&format=TV&episode=1'),
+    relayEnv: 'https://diynosk.ds-yukas.workers.dev, https://diynosk.vercel.app',
+    fetchFn: mockFetch,
+    localHandler: async () => {
+      localCalled = true;
+      return Response.json({ available: false }, { status: 200 });
+    },
+  });
+
+  assert.equal(resp.status, 200);
+  const body = (await resp.json()) as { available: boolean; slug: string; sources: Array<{ url: string }> };
+  assert.equal(body.available, true);
+  assert.equal(body.slug, 'one-piece');
+  assert.equal(body.sources[0]?.url, 'https://mega.nz/embed/cachedHarvest1');
+  assert.equal(localCalled, false);
+  assert.ok(fetchedUrls.some((u) => u.includes('ep_one-piece__1__sub')));
+});
+
+test('WitAnime homepage catalog falls back to witanime.org classic cards when witanime.site returns 403', async () => {
+  const {
+    fetchWitAnimeCatalog,
+    resetWitAnimeMemoryCachesForTests,
+    setWitAnimeCacheFileForTests,
+  } = await import('./witanimeProxy');
+
+  const prevFetch = globalThis.fetch;
+  resetWitAnimeMemoryCachesForTests();
+  setWitAnimeCacheFileForTests('off');
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://witanime.site/')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (url === 'https://witanime.org/') {
+      return new Response(
+        `<div class="anime-card-container">
+          <div class="anime-card-poster">
+            <img src="assets/site-content/posters/test-op.jpg" alt="One Piece" />
+          </div>
+          <div class="anime-card-type"><a>TV</a></div>
+          <div class="anime-card-title"><h3><a href="https://witanime.site/watch/one-piece/1122">One Piece</a></h3></div>
+        </div>`,
+        { status: 200 }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const catalog = await fetchWitAnimeCatalog('', 1, { refresh: true });
+    assert.equal(catalog.items.length, 1);
+    assert.equal(catalog.items[0]?.slug, 'one-piece');
+    assert.equal(catalog.items[0]?.title, 'One Piece');
+    assert.equal(catalog.items[0]?.poster, 'https://witanime.org/assets/site-content/posters/test-op.jpg');
+    assert.equal(catalog.items[0]?.latestEpisode, 1122);
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetWitAnimeMemoryCachesForTests();
+    setWitAnimeCacheFileForTests(null);
+  }
+});
+
+test('Arabic AR seamlessly falls back to standalone ristoanime.cc when animee4up.com returns empty or 403', async () => {
+  const {
+    parseRistoEpisodesHtml,
+    parseRistoSearchHtml,
+    parseRistoWatchServers,
+    resetAnime4upMemoryCachesForTests,
+    resolveArabicAnimeSources,
+  } = await import('./anime4upFallback');
+
+  const ristoSearchHtml = `
+    <div class="MovieItem">
+      <a href="https://ristoanime.cc/series/one-piece-ar/">
+        <span class="categorySpan">TV</span>
+        <h4>One Piece</h4>
+      </a>
+    </div>
+  `;
+  const rSearch = parseRistoSearchHtml(ristoSearchHtml);
+  assert.equal(rSearch.length, 1);
+  assert.equal(rSearch[0]?.slug, 'risto--one-piece-ar');
+
+  const rEps = parseRistoEpisodesHtml(
+    `<a href="https://ristoanime.cc/one-piece-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-1/">الحلقة 1</a>`
+  );
+  assert.equal(rEps.episodes.length, 1);
+  assert.equal(rEps.episodes[0]?.number, 1);
+
+  const rServers = parseRistoWatchServers(
+    `<li data-watch="https://mega.nz/embed/ristoMega1"></li><li data-watch="https://vidmoly.org/embed-risto2.html"></li>`
+  );
+  assert.equal(rServers.length, 2);
+  assert.equal(rServers[0]?.id, 'mega');
+  assert.equal(rServers[1]?.id, 'vidmoly');
+
+  const prevFetch = globalThis.fetch;
+  resetAnime4upMemoryCachesForTests();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://animee4up.com')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (url.startsWith('https://ristoanime.cc/?s=')) {
+      return new Response(ristoSearchHtml, { status: 200 });
+    }
+    if (url === 'https://ristoanime.cc/series/one-piece-ar/') {
+      return new Response(
+        `<a href="https://ristoanime.cc/one-piece-ep-1/">الحلقة 1</a>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://ristoanime.cc/one-piece-ep-1/?watch=1') {
+      return new Response(
+        `<ul><li data-watch="https://mega.nz/embed/ristoEp1"></li><li data-watch="https://uqload.vc/embed-op1.html"></li></ul>`,
+        { status: 200 }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await resolveArabicAnimeSources({
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(res.available, true);
+    assert.equal(res.slug, 'risto--one-piece-ar');
+    assert.equal(res.sources[0]?.url, 'https://mega.nz/embed/ristoEp1');
+    assert.equal(res.mirrors?.length, 2);
+
+    const switched = await resolveArabicAnimeSources({
+      slug: res.slug,
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+      prefer: 'uqload',
+    });
+    assert.equal(switched.available, true);
+    assert.equal(switched.sources[0]?.url, 'https://uqload.vc/embed-op1.html');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+
+
