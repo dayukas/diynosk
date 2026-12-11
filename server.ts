@@ -3,6 +3,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import dotenv from 'dotenv';
+import { handleArabicAnimeSourcesRequest } from './server/anime4upFallback.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
 import {
   handleWitAnimeAnimeRequest,
@@ -117,6 +118,20 @@ app.get('/api/witanime/sources', async (req, res) => {
     await sendWebResponse(res, webRes);
   } catch {
     res.status(500).json({ available: false, reason: 'Failed to resolve WitAnime sources.' });
+  }
+});
+
+app.get('/api/arabic/sources', async (req, res) => {
+  const url = parseLocalRequestUrl(req);
+  if (!url) {
+    res.status(400).json({ error: 'Malformed request URL.' });
+    return;
+  }
+  try {
+    const webRes = await handleArabicAnimeSourcesRequest(url);
+    await sendWebResponse(res, webRes);
+  } catch {
+    res.status(500).json({ available: false, reason: 'Failed to resolve Arabic sources.' });
   }
 });
 

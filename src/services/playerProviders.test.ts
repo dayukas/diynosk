@@ -9,10 +9,11 @@ import {
 } from './playerProviders';
 import type { CurrentPlayerTitle } from '../types/media';
 
-test('Anime server list places WitAnime 1st, Vidy 2nd, VidRift 3rd, and orders best to worst', () => {
+test('Anime server list places WitAnime 1st, Arabic 2nd, Vidy 3rd, VidRift 4th, and orders best to worst', () => {
   const animeOrder = getOrderedSourcesForKind('Anime');
   assert.deepEqual(animeOrder, [
     'witanime',
+    'arabic',
     'vidy',
     'vidrift',
     'vidlink',
@@ -23,11 +24,12 @@ test('Anime server list places WitAnime 1st, Vidy 2nd, VidRift 3rd, and orders b
     'vidsrc',
   ]);
   assert.equal(animeOrder[0], 'witanime');
-  assert.equal(animeOrder[1], 'vidy');
-  assert.equal(animeOrder[2], 'vidrift');
+  assert.equal(animeOrder[1], 'arabic');
+  assert.equal(animeOrder[2], 'vidy');
+  assert.equal(animeOrder[3], 'vidrift');
 });
 
-test('Movies (Film) and Series server lists use best-to-worst order starting with Vidy then VidRift', () => {
+test('Movies (Film) and Series server lists use best-to-worst order without anime-only servers', () => {
   const expectedFilmSeries = [
     'vidy',
     'vidrift',
@@ -47,15 +49,16 @@ test('Movies (Film) and Series server lists use best-to-worst order starting wit
 test('Fallback order and disabled filter preserve canonical best-to-worst ranking', () => {
   assert.deepEqual(
     getFallbackSourceOrderForKind('Anime', 'witanime').slice(0, 4),
-    ['vidy', 'vidrift', 'vidlink', 'vidsrcsu']
+    ['arabic', 'vidy', 'vidrift', 'vidlink']
   );
   assert.deepEqual(
     getOrderedSourcesForKind('Film', ['vidy', 'vidfast']).slice(0, 3),
     ['vidrift', 'vidlink', 'vidsrcsu']
   );
   assert.equal(PLAYER_SOURCE_ORDER[0], 'witanime');
-  assert.equal(PLAYER_SOURCE_ORDER[1], 'vidy');
-  assert.equal(PLAYER_SOURCE_ORDER[2], 'vidrift');
+  assert.equal(PLAYER_SOURCE_ORDER[1], 'arabic');
+  assert.equal(PLAYER_SOURCE_ORDER[2], 'vidy');
+  assert.equal(PLAYER_SOURCE_ORDER[3], 'vidrift');
 });
 
 test('shouldAutoFallbackWitAnimeBlock only triggers for unrecoverable 403/401 edge blocks', () => {
@@ -70,7 +73,7 @@ test('shouldAutoFallbackWitAnimeBlock only triggers for unrecoverable 403/401 ed
   assert.equal(shouldAutoFallbackWitAnimeBlock({ available: true, statusCode: 200 }), false);
 });
 
-test('getNextPlayableFallbackSource picks Vidy then VidRift for Anime and honors disabled servers', () => {
+test('getNextPlayableFallbackSource skips unresolved async Arabic server and picks Vidy, or picks Arabic when URL is ready', () => {
   const sampleAnime: CurrentPlayerTitle = {
     title: 'One Piece',
     kind: 'Anime',
@@ -97,6 +100,12 @@ test('getNextPlayableFallbackSource picks Vidy then VidRift for Anime and honors
   const first = getNextPlayableFallbackSource('Anime', 'witanime', [], sampleAnime, 'sub');
   assert.equal(first?.id, 'vidy');
   assert.ok(first?.info.url.includes('vidy.st/anime/21/1'));
+
+  const withArabicReady = getNextPlayableFallbackSource('Anime', 'witanime', [], sampleAnime, 'sub', {
+    arabicEmbedUrl: 'https://megamax.me/iframe/TestDemo',
+  });
+  assert.equal(withArabicReady?.id, 'arabic');
+  assert.equal(withArabicReady?.info.url, 'https://megamax.me/iframe/TestDemo');
 
   const withVidyDisabled = getNextPlayableFallbackSource('Anime', 'witanime', ['vidy'], sampleAnime, 'sub');
   assert.equal(withVidyDisabled?.id, 'vidrift');

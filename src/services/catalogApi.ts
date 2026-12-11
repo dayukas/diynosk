@@ -1129,6 +1129,145 @@ export async function fetchWitAnimeSources(
   return result;
 }
 
+export async function fetchArabicAnimeSources(
+  opts: {
+    slug?: string;
+    title?: string;
+    titles?: string[];
+    format?: string;
+    episode?: number;
+    prefer?: string;
+    refresh?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<WitAnimeStreamResult> {
+  const episode = Math.max(1, Number(opts.episode) || 1);
+  const cleanSlug = String(opts.slug || '').trim();
+  const a4uSlug = cleanSlug.startsWith('a4u--') ? cleanSlug : '';
+  const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
+  const mappedSlug =
+    a4uSlug ||
+    (titleNorm
+      ? readPersistentWitStorage<string>(
+          `diynosk-ar-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
+          1000 * 60 * 60 * 24 * 30
+        ) || ''
+      : '');
+
+  const primaryStorageKey = mappedSlug
+    ? `diynosk-ar-src-v1:slug:${mappedSlug}::${episode}`
+    : titleNorm
+      ? `diynosk-ar-src-v1:title:${titleNorm}::${episode}`
+      : '';
+
+  if (!opts.refresh && primaryStorageKey) {
+    const stored = readPersistentWitStorage<WitAnimeStreamResult>(
+      primaryStorageKey,
+      1000 * 60 * 60 * 24 * 7
+    );
+    if (stored && stored.available && Array.isArray(stored.sources) && stored.sources.length > 0) {
+      if (!opts.prefer) {
+        return stored;
+      }
+      const prefKey = opts.prefer.trim().toLowerCase();
+      const prefBase = prefKey.split('_')[0] || prefKey;
+      const matchedMirror = stored.mirrors?.find(
+        (m) => m.url && (m.id === prefKey || m.id.split('_')[0] === prefBase)
+      );
+      if (matchedMirror?.url) {
+        return {
+          ...stored,
+          sources: [
+            {
+              id: matchedMirror.id,
+              label: matchedMirror.label,
+              url: matchedMirror.url,
+              quality: matchedMirror.quality,
+              mediaType: matchedMirror.mediaType || 'iframe',
+              referrerPolicy: matchedMirror.referrerPolicy || 'no-referrer',
+            },
+          ],
+        };
+      }
+    }
+  }
+
+  const params = new URLSearchParams();
+  if (mappedSlug) params.set('slug', mappedSlug);
+  if (opts.title) params.set('title', opts.title);
+  if (Array.isArray(opts.titles)) {
+    for (const t of opts.titles.slice(0, 6)) {
+      if (t) params.append('titles', t);
+    }
+  }
+  if (opts.format) params.set('format', opts.format);
+  params.set('episode', String(episode));
+  if (opts.prefer) params.set('prefer', opts.prefer);
+  if (opts.refresh) params.set('refresh', '1');
+
+  let result: WitAnimeStreamResult;
+  try {
+    result = await apiJSON<WitAnimeStreamResult>(`/api/arabic/sources?${params.toString()}`, {}, signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    result = {
+      available: false,
+      slug: mappedSlug,
+      episode,
+      watchUrl: 'https://animee4up.com',
+      sources: [],
+      mirrors: [],
+      downloads: [],
+      subtitleTracks: [],
+      statusCode: 502,
+      reason: 'Could not reach Arabic stream resolver.',
+    };
+  }
+
+  if (result.slug && titleNorm) {
+    writePersistentWitStorage(
+      `diynosk-ar-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
+      result.slug
+    );
+  }
+
+  if (result.available && Array.isArray(result.sources) && result.sources.length > 0) {
+    const resolvedKey = result.slug
+      ? `diynosk-ar-src-v1:slug:${result.slug}::${episode}`
+      : primaryStorageKey;
+    if (resolvedKey) {
+      const prev = opts.refresh
+        ? null
+        : readPersistentWitStorage<WitAnimeStreamResult>(resolvedKey, 1000 * 60 * 60 * 24 * 30);
+      const mergedMirrors = (result.mirrors || prev?.mirrors || []).map((m) => {
+        if (m.url) return m;
+        const fromSource = result.sources.find((s) => s.id === m.id && s.url);
+        if (fromSource) {
+          return {
+            ...m,
+            url: fromSource.url,
+            mediaType: fromSource.mediaType || 'iframe',
+            referrerPolicy: fromSource.referrerPolicy || 'no-referrer',
+          };
+        }
+        const fromPrev = prev?.mirrors?.find((pm) => pm.id === m.id && pm.url);
+        return fromPrev ? { ...m, url: fromPrev.url, mediaType: fromPrev.mediaType, referrerPolicy: fromPrev.referrerPolicy } : m;
+      });
+      const toPersist: WitAnimeStreamResult = {
+        ...result,
+        mirrors: mergedMirrors,
+        sources: opts.prefer && prev?.sources?.length ? prev.sources : result.sources,
+      };
+      writePersistentWitStorage(resolvedKey, toPersist);
+      if (primaryStorageKey && primaryStorageKey !== resolvedKey) {
+        writePersistentWitStorage(primaryStorageKey, toPersist);
+      }
+    }
+  }
+
+  return result;
+}
+
 export async function resolveAniListForTitle(
   title: string,
   signal?: AbortSignal

@@ -1,10 +1,13 @@
-import type {
-  WitAnimeCatalogEntry,
-  WitAnimeDetail,
-  WitAnimeEpisodeLink,
-  WitAnimeMirrorOption,
-  WitAnimeResolvedSource,
-  WitAnimeStreamResult,
+import {
+  buildSearchQueries,
+  fetchAniListAltTitlesForQuery,
+  pickBestWitAnimeCandidate,
+  type WitAnimeCatalogEntry,
+  type WitAnimeDetail,
+  type WitAnimeEpisodeLink,
+  type WitAnimeMirrorOption,
+  type WitAnimeResolvedSource,
+  type WitAnimeStreamResult,
 } from './witanimeProxy.ts';
 
 export const ANIME4UP_BASE_URL = 'https://animee4up.com';
@@ -21,6 +24,8 @@ const slugCache = new Map<string, { expiresAt: number; slug: string }>();
 const detailCache = new Map<string, { expiresAt: number; detail: WitAnimeDetail }>();
 const episodeHtmlCache = new Map<string, { expiresAt: number; html: string; epUrl: string }>();
 const resolvedMirrorCache = new Map<string, { expiresAt: number; source: WitAnimeResolvedSource }>();
+const arabicResultCache = new Map<string, { expiresAt: number; result: WitAnimeStreamResult }>();
+const inFlightArabicSources = new Map<string, Promise<WitAnimeStreamResult>>();
 
 export function resetAnime4upMemoryCachesForTests(): void {
   searchCache.clear();
@@ -28,6 +33,7 @@ export function resetAnime4upMemoryCachesForTests(): void {
   detailCache.clear();
   episodeHtmlCache.clear();
   resolvedMirrorCache.clear();
+  arabicResultCache.clear();
 }
 
 function pruneCache<T extends { expiresAt: number }>(map: Map<string, T>, maxEntries: number): void {
@@ -718,3 +724,164 @@ export async function resolveAnime4upFallbackSources(
     subtitleTracks: [],
   };
 }
+
+function sanitizeArabicSlug(rawSlug: string): string {
+  const clean = String(rawSlug || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!clean || clean.includes('..') || clean.includes('/') || clean.includes('\\')) return '';
+  if (clean.startsWith('a4u--')) {
+    const inner = clean.slice(5);
+    return inner && /^[a-z0-9_-]+$/i.test(inner) ? clean : '';
+  }
+  return '';
+}
+
+export async function resolveArabicAnimeSources(opts: {
+  slug?: string;
+  title?: string;
+  titles?: string[];
+  format?: string;
+  episode?: number;
+  prefer?: string;
+  refresh?: boolean;
+}): Promise<WitAnimeStreamResult> {
+  const episode = Math.max(1, Number(opts.episode) || 1);
+  const cleanSlug = sanitizeArabicSlug(opts.slug || '');
+  const preferServer = String(opts.prefer || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '');
+  const candidateTitles = [
+    ...(Array.isArray(opts.titles) ? opts.titles : []),
+    ...(opts.title ? [opts.title] : []),
+  ]
+    .map((t) => String(t || '').trim())
+    .filter(Boolean);
+
+  if (!cleanSlug && candidateTitles.length === 0) {
+    return {
+      available: false,
+      slug: '',
+      episode,
+      watchUrl: ANIME4UP_BASE_URL,
+      sources: [],
+      mirrors: [],
+      downloads: [],
+      subtitleTracks: [],
+      reason: 'Anime title is required for Arabic streams.',
+    };
+  }
+
+  const cacheKey = cleanSlug
+    ? `${cleanSlug}::${episode}::${preferServer || 'auto'}`
+    : `${candidateTitles[0].toLowerCase()}::${String(opts.format || '').toUpperCase()}::${episode}::${preferServer || 'auto'}`;
+
+  if (!opts.refresh) {
+    const cached = arabicResultCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.result.available) {
+      return cached.result;
+    }
+  } else {
+    const slugInner = cleanSlug.replace(/^a4u--/, '');
+    if (slugInner) {
+      episodeHtmlCache.delete(`${slugInner}::${episode}::${opts.format || ''}`);
+    }
+  }
+
+  const existingFlight = inFlightArabicSources.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  const flight = (async (): Promise<WitAnimeStreamResult> => {
+    const resolved = await resolveAnime4upFallbackSources(
+      {
+        slug: cleanSlug,
+        title: opts.title,
+        titles: candidateTitles,
+        format: opts.format,
+        episode,
+        prefer: preferServer,
+      },
+      {
+        buildSearchQueries,
+        pickBestCandidate: pickBestWitAnimeCandidate,
+        fetchAniListAltTitles: fetchAniListAltTitlesForQuery,
+      }
+    ).catch(() => null);
+
+    if (resolved && resolved.available && resolved.sources.length > 0) {
+      const exp = Date.now() + 15 * 60 * 1000;
+      arabicResultCache.set(cacheKey, { expiresAt: exp, result: resolved });
+      if (resolved.slug) {
+        arabicResultCache.set(
+          `${resolved.slug}::${episode}::${preferServer || 'auto'}`,
+          { expiresAt: exp, result: resolved }
+        );
+      }
+      pruneCache(arabicResultCache, 160);
+      return resolved;
+    }
+
+    return {
+      available: false,
+      slug: cleanSlug,
+      episode,
+      watchUrl: ANIME4UP_BASE_URL,
+      sources: [],
+      mirrors: [],
+      downloads: [],
+      subtitleTracks: [],
+      reason: preferServer
+        ? `Requested Arabic mirror (${preferServer}) is unavailable for episode ${episode}.`
+        : `Arabic hardsub mirrors are not available yet for episode ${episode}.`,
+    };
+  })();
+
+  inFlightArabicSources.set(cacheKey, flight);
+  try {
+    return await flight;
+  } finally {
+    inFlightArabicSources.delete(cacheKey);
+  }
+}
+
+const ARABIC_CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+};
+
+export async function handleArabicAnimeSourcesRequest(url: URL): Promise<Response> {
+  const slug = String(url.searchParams.get('slug') || '').trim();
+  const title = String(url.searchParams.get('title') || '').trim().slice(0, 200);
+  const titlesParam = url.searchParams
+    .getAll('titles')
+    .map((t) => String(t || '').trim().slice(0, 200))
+    .filter(Boolean);
+  const format = String(url.searchParams.get('format') || '').trim().toUpperCase();
+  const prefer = String(url.searchParams.get('prefer') || '').trim().slice(0, 32);
+  const episode = Math.max(1, Math.min(5000, Number(url.searchParams.get('episode')) || 1));
+  const refresh = url.searchParams.get('refresh') === '1';
+
+  if (!slug && !title && !titlesParam.length) {
+    return Response.json(
+      { error: 'slug or title parameter is required.' },
+      { status: 400, headers: ARABIC_CORS_HEADERS }
+    );
+  }
+
+  const result = await resolveArabicAnimeSources({
+    slug,
+    title,
+    titles: titlesParam.slice(0, 6),
+    format,
+    episode,
+    prefer,
+    refresh,
+  });
+
+  return Response.json(result, {
+    headers: {
+      ...ARABIC_CORS_HEADERS,
+      'Cache-Control': result.available ? 'public, max-age=600' : 'no-store',
+    },
+  });
+}
+

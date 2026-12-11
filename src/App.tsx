@@ -3921,7 +3921,7 @@ export default function App() {
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-white/[0.05]">
               <p className="text-[11px] text-[#6d686a]">
-                Live catalogue powered by TMDB, AniList & WitAnime · Players: WitAnime, Vidy, VidRift, VidLink, VidSrc.su, VidFast, VidNest, VidCloud, AnimePahe, VidRock, VidSrc, VidZee, VidPrime
+                Live catalogue powered by TMDB, AniList & WitAnime · Players: WitAnime, Arabic, Vidy, VidRift, VidLink, VidSrc.su, VidFast, VidNest, VidCloud, AnimePahe, VidRock, VidSrc, VidZee, VidPrime
               </p>
 
               <div className="group/sig inline-flex items-center gap-2.5 self-start sm:self-auto shrink-0 select-none">

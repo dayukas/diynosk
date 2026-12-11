@@ -27,6 +27,7 @@ import {
 import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId, TMDBEpisode, TMDBSeason } from '../types/media';
 import {
   fetchAnimeReleasedCount,
+  fetchArabicAnimeSources,
   fetchTMDBSeasonEpisodes,
   fetchTMDBSeasons,
   fetchWitAnimeSources,
@@ -169,6 +170,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const witResolvedSlugRef = useRef('');
   const witAutoFallbackKeyRef = useRef('');
   const [witPendingBlockFallbackKey, setWitPendingBlockFallbackKey] = useState('');
+  const [arabicEmbedUrl, setArabicEmbedUrl] = useState('');
+  const [arabicError, setArabicError] = useState('');
+  const [arabicMediaType, setArabicMediaType] = useState<'iframe' | 'video'>('iframe');
+  const [arabicReferrerPolicy, setArabicReferrerPolicy] = useState<
+    'no-referrer' | 'origin' | 'strict-origin-when-cross-origin'
+  >('no-referrer');
+  const [arabicMirrors, setArabicMirrors] = useState<WitAnimeMirrorOption[]>([]);
+  const [arabicActiveMirror, setArabicActiveMirror] = useState('');
+  const [arabicActiveMirrorId, setArabicActiveMirrorId] = useState('');
+  const [arabicSwitchingId, setArabicSwitchingId] = useState('');
+  const [arabicQualityFilter, setArabicQualityFilter] = useState('ALL');
+  const [arabicUnavailableIds, setArabicUnavailableIds] = useState<string[]>([]);
+  const [arabicRefreshNonce, setArabicRefreshNonce] = useState(0);
+  const arabicForceRefreshRef = useRef(false);
+  const arabicMirrorSwitchRef = useRef<AbortController | null>(null);
+  const arabicResolvedSlugRef = useRef('');
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -225,6 +242,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const witanimeEmbedUrlRef = useRef(witanimeEmbedUrl);
   witanimeEmbedUrlRef.current = witanimeEmbedUrl;
   const witResolvedRef = useRef<{ sig: string; slug: string }>({ sig: '', slug: '' });
+  const arabicEmbedUrlRef = useRef(arabicEmbedUrl);
+  arabicEmbedUrlRef.current = arabicEmbedUrl;
+  const arabicResolvedRef = useRef<{ sig: string; slug: string }>({ sig: '', slug: '' });
   const initialSeekAppliedRef = useRef('');
 
   const isAnimeMovie = currentTitle.kind === 'Anime' && currentTitle.format === 'MOVIE';
@@ -502,6 +522,18 @@ export const WatchView: React.FC<WatchViewProps> = ({
           shouldAutoFallbackWitAnimeBlock(res) &&
           witAutoFallbackKeyRef.current !== episodeFallbackKey
         ) {
+          if (!disabledServerSetRef.current.has('arabic')) {
+            witAutoFallbackKeyRef.current = episodeFallbackKey;
+            setWitPendingBlockFallbackKey('');
+            setWitanimeEmbedUrl('');
+            setWitanimeError('');
+            setActiveSource('arabic');
+            setEmbedded(true);
+            setStallPromptDismissed(false);
+            onUpdateTitleStateRef.current((prev) => ({ ...prev, sourceProvider: 'arabic' }));
+            onShowToastRef.current('WitAnime blocked on this edge host · Switched to Arabic');
+            return;
+          }
           const fallback = getNextPlayableFallbackSource(
             currentTitle.kind,
             'witanime',
@@ -722,6 +754,281 @@ export const WatchView: React.FC<WatchViewProps> = ({
     ]
   );
 
+  // Resolve standalone Arabic anime servers directly inside DIYNOSK when Arabic is active
+  useEffect(() => {
+    if (currentTitle.kind !== 'Anime' || activeSource !== 'arabic') {
+      arabicMirrorSwitchRef.current?.abort();
+      arabicResolvedRef.current = { sig: '', slug: '' };
+      arabicResolvedSlugRef.current = '';
+      setArabicEmbedUrl('');
+      setArabicError('');
+      setArabicMirrors([]);
+      setArabicActiveMirror('');
+      setArabicActiveMirrorId('');
+      setArabicSwitchingId('');
+      setArabicQualityFilter('ALL');
+      setArabicUnavailableIds([]);
+      return;
+    }
+
+    const forceRefresh = arabicForceRefreshRef.current;
+    arabicForceRefreshRef.current = false;
+
+    const incomingArabicSlug =
+      currentTitle.witanimeSlug && currentTitle.witanimeSlug.startsWith('a4u--')
+        ? currentTitle.witanimeSlug
+        : '';
+    const requestSig = [
+      currentTitle.kind,
+      currentTitle.title,
+      altTitlesKey,
+      currentTitle.format,
+      currentTitle.season,
+      currentTitle.episode,
+      activeSource,
+    ].join('::');
+
+    if (
+      !forceRefresh &&
+      arabicResolvedRef.current.sig === requestSig &&
+      arabicEmbedUrlRef.current
+    ) {
+      return;
+    }
+
+    arabicMirrorSwitchRef.current?.abort();
+    const controller = new AbortController();
+    let cancelled = false;
+    setArabicEmbedUrl('');
+    setArabicError('Loading Arabic anime servers…');
+    setArabicSwitchingId('');
+    setArabicQualityFilter('ALL');
+    setArabicUnavailableIds([]);
+
+    const seasonCandidate =
+      currentTitle.source === 'TMDB' &&
+      Number(currentTitle.season) >= 2 &&
+      !/\bseason\b/i.test(currentTitle.title)
+        ? `${currentTitle.title} Season ${currentTitle.season}`
+        : '';
+    const titleCandidates = Array.from(
+      new Set(
+        [seasonCandidate, currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+          .map((t) => String(t || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const requestArabicSources = (refresh = false) =>
+      fetchArabicAnimeSources(
+        {
+          slug: incomingArabicSlug,
+          title: currentTitle.title,
+          titles: titleCandidates,
+          format: currentTitle.format,
+          episode: currentTitle.episode,
+          refresh,
+        },
+        controller.signal
+      );
+
+    requestArabicSources(forceRefresh)
+      .then(async (firstRes) => {
+        if (cancelled) return;
+        let res = firstRes;
+        if (
+          !res.available &&
+          (res.statusCode === 419 || res.statusCode === 429 || (res.statusCode && res.statusCode >= 500))
+        ) {
+          await new Promise((ok) => setTimeout(ok, res.statusCode === 429 ? 1600 : 1000));
+          if (cancelled || controller.signal.aborted) return;
+          res = await requestArabicSources(false).catch(() => firstRes);
+          if (cancelled) return;
+        }
+
+        const resolvedSlug = res.slug || incomingArabicSlug;
+        arabicResolvedSlugRef.current = resolvedSlug;
+        if (res.available && res.sources?.length) {
+          arabicResolvedRef.current = { sig: requestSig, slug: resolvedSlug };
+        } else {
+          arabicResolvedRef.current = { sig: '', slug: '' };
+        }
+
+        const list = Array.isArray(res.mirrors) ? res.mirrors : [];
+        setArabicMirrors(list);
+
+        if (res.available && res.sources?.length) {
+          const primary = res.sources[0];
+          const primaryId =
+            primary.id ||
+            list.find((m) => m.url === primary.url)?.id ||
+            list[0]?.id ||
+            '';
+          setArabicEmbedUrl(primary.url);
+          setArabicMediaType(primary.mediaType === 'video' ? 'video' : 'iframe');
+          setArabicReferrerPolicy(primary.referrerPolicy || 'no-referrer');
+          setArabicActiveMirror(
+            `${primary.label || ''}${primary.quality ? ` · ${primary.quality}` : ''}`
+          );
+          setArabicActiveMirrorId(primaryId);
+          setArabicError('');
+          return;
+        }
+
+        setArabicEmbedUrl('');
+        setArabicError(res.reason || 'Arabic stream is unavailable for this episode.');
+      })
+      .catch(() => {
+        if (!cancelled) {
+          arabicResolvedRef.current = { sig: '', slug: '' };
+          setArabicEmbedUrl('');
+          setArabicError('Could not reach Arabic stream resolver.');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    currentTitle.kind,
+    currentTitle.witanimeSlug,
+    currentTitle.title,
+    altTitlesKey,
+    currentTitle.format,
+    currentTitle.season,
+    currentTitle.episode,
+    activeSource,
+    arabicRefreshNonce,
+  ]);
+
+  const handleSelectArabicMirror = useCallback(
+    (mirror: WitAnimeMirrorOption) => {
+      if (!mirror || !mirror.id) return;
+      if (mirror.id === arabicActiveMirrorId && arabicEmbedUrlRef.current) {
+        setEmbedded(true);
+        return;
+      }
+
+      if (mirror.url) {
+        arabicMirrorSwitchRef.current?.abort();
+        setArabicSwitchingId('');
+        setArabicUnavailableIds((prev) => prev.filter((id) => id !== mirror.id));
+        setArabicEmbedUrl(mirror.url);
+        setArabicMediaType(mirror.mediaType === 'video' ? 'video' : 'iframe');
+        setArabicReferrerPolicy(mirror.referrerPolicy || 'no-referrer');
+        setArabicActiveMirrorId(mirror.id);
+        setArabicActiveMirror(`${mirror.label}${mirror.quality ? ` · ${mirror.quality}` : ''}`);
+        setArabicError('');
+        setEmbedded(true);
+        onShowToastRef.current(`Arabic · ${mirror.label} (${mirror.quality})`);
+        return;
+      }
+
+      arabicMirrorSwitchRef.current?.abort();
+      const controller = new AbortController();
+      arabicMirrorSwitchRef.current = controller;
+      setArabicSwitchingId(mirror.id);
+      const slug = arabicResolvedSlugRef.current;
+      const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+        .map((t) => String(t || '').trim())
+        .filter(Boolean);
+
+      const requestMirror = () =>
+        fetchArabicAnimeSources(
+          {
+            slug,
+            title: currentTitle.title,
+            titles: titleCandidates,
+            format: currentTitle.format,
+            episode: currentTitle.episode,
+            prefer: mirror.id,
+          },
+          controller.signal
+        );
+
+      requestMirror()
+        .then(async (firstRes) => {
+          if (controller.signal.aborted) return;
+          let res = firstRes;
+          if (
+            !res.available &&
+            (res.statusCode === 419 || (res.statusCode && res.statusCode >= 500))
+          ) {
+            await new Promise((ok) => setTimeout(ok, 1000));
+            if (controller.signal.aborted) return;
+            res = await requestMirror().catch(() => firstRes);
+            if (controller.signal.aborted) return;
+          }
+
+          setArabicSwitchingId('');
+          const nextMirrors = Array.isArray(res.mirrors) ? res.mirrors : [];
+          const picked =
+            res.sources?.find((s) => s.id === mirror.id) ||
+            (res.available ? res.sources?.[0] : undefined);
+
+          if (nextMirrors.length || picked?.url) {
+            setArabicMirrors((prev) => {
+              const base = nextMirrors.length ? nextMirrors : prev;
+              return base.map((nm) => {
+                if (picked?.url && nm.id === (picked.id || mirror.id)) {
+                  return {
+                    ...nm,
+                    url: picked.url,
+                    mediaType: picked.mediaType || 'iframe',
+                    referrerPolicy: picked.referrerPolicy || 'no-referrer',
+                  };
+                }
+                const old = prev.find((p) => p.id === nm.id);
+                return nm.url
+                  ? nm
+                  : old?.url
+                    ? { ...nm, url: old.url, mediaType: old.mediaType, referrerPolicy: old.referrerPolicy }
+                    : nm;
+              });
+            });
+          }
+
+          if (res.available && picked?.url && (picked.id === mirror.id || !picked.id)) {
+            setArabicUnavailableIds((prev) => prev.filter((id) => id !== mirror.id));
+            setArabicEmbedUrl(picked.url);
+            setArabicMediaType(picked.mediaType === 'video' ? 'video' : 'iframe');
+            setArabicReferrerPolicy(picked.referrerPolicy || 'no-referrer');
+            setArabicActiveMirrorId(picked.id || mirror.id);
+            setArabicActiveMirror(
+              `${picked.label || mirror.label}${picked.quality || mirror.quality ? ` · ${picked.quality || mirror.quality}` : ''}`
+            );
+            setArabicError('');
+            setEmbedded(true);
+            onShowToastRef.current(
+              `Arabic · ${picked.label || mirror.label} (${picked.quality || mirror.quality})`
+            );
+          } else {
+            const isTempBusy = Boolean(res.blockedByAntiBot || res.statusCode === 429);
+            if (!isTempBusy) {
+              setArabicUnavailableIds((prev) => (prev.includes(mirror.id) ? prev : [...prev, mirror.id]));
+            }
+            onShowToastRef.current(
+              res.reason || `${mirror.label} could not load — keeping ${arabicActiveMirror || 'current server'}`
+            );
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setArabicSwitchingId('');
+            onShowToastRef.current(`${mirror.label} timed out — keeping ${arabicActiveMirror || 'current server'}`);
+          }
+        });
+    },
+    [
+      arabicActiveMirrorId,
+      arabicActiveMirror,
+      currentTitle.title,
+      currentTitle.format,
+      currentTitle.episode,
+    ]
+  );
+
   // Attach synced Arabic WebVTT URL natively to VidLink before playback begins
   const vidlinkArabicSubUrl = useMemo(() => {
     if (!arSubEnabled || typeof window === 'undefined') return '';
@@ -744,27 +1051,44 @@ export const WatchView: React.FC<WatchViewProps> = ({
       witanimeError: witanimeError || undefined,
       witanimeMediaType,
       witanimeReferrerPolicy,
+      arabicEmbedUrl: arabicEmbedUrl || undefined,
+      arabicError: arabicError || undefined,
+      arabicMediaType,
+      arabicReferrerPolicy,
     }),
-    [vidlinkSubLockRef.current.url, witanimeEmbedUrl, witanimeError, witanimeMediaType, witanimeReferrerPolicy]
+    [
+      vidlinkSubLockRef.current.url,
+      witanimeEmbedUrl,
+      witanimeError,
+      witanimeMediaType,
+      witanimeReferrerPolicy,
+      arabicEmbedUrl,
+      arabicError,
+      arabicMediaType,
+      arabicReferrerPolicy,
+    ]
   );
 
   // Resolve compatible source whenever title/episode changes without reloading on progress ticks
   const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack, sourceOpts);
   const activeDisabled = disabledServerSet.has(activeSource);
-  const keepExplicitWitAnime = !activeDisabled && activeSource === 'witanime' && currentTitle.kind === 'Anime';
+  const keepExplicitSpecialSource =
+    !activeDisabled &&
+    currentTitle.kind === 'Anime' &&
+    (activeSource === 'witanime' || activeSource === 'arabic');
   const keepPendingTmdbAnime =
     !activeDisabled &&
     currentTitle.kind === 'Anime' &&
     !currentTitle.tmdbId &&
     (activeSource === 'vidlink' || activeSource === 'vidsrcsu' || activeSource === 'vidsrc');
   const effectiveSource: PlayerSourceId | null =
-    !activeDisabled && (sourceInfo.url || keepExplicitWitAnime || keepPendingTmdbAnime)
+    !activeDisabled && (sourceInfo.url || keepExplicitSpecialSource || keepPendingTmdbAnime)
       ? activeSource
       : enabledSources.find(
           (s) =>
             isSourceVisibleForKind(s, currentTitle.kind) &&
             (Boolean(getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack, sourceOpts).url) ||
-              (s === 'witanime' && currentTitle.kind === 'Anime'))
+              ((s === 'witanime' || s === 'arabic') && currentTitle.kind === 'Anime'))
         ) || null;
   const effectiveInfo = effectiveSource
     ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack, sourceOpts)
@@ -2372,6 +2696,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         handleSelectWitAnimeMirror(fallbackMirror);
                         return;
                       }
+                    } else if (effectiveSource === 'arabic') {
+                      const failedId = arabicActiveMirrorId;
+                      const nextUnavailable = failedId && !arabicUnavailableIds.includes(failedId)
+                        ? [...arabicUnavailableIds, failedId]
+                        : arabicUnavailableIds;
+                      if (failedId && nextUnavailable !== arabicUnavailableIds) {
+                        setArabicUnavailableIds(nextUnavailable);
+                      }
+                      const fallbackMirror = arabicMirrors.find(
+                        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
+                      );
+                      if (fallbackMirror) {
+                        onShowToastRef.current(`${arabicActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
+                        handleSelectArabicMirror(fallbackMirror);
+                        return;
+                      }
                     }
                     setShowStallHint(true);
                   }}
@@ -2406,52 +2746,67 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   className="absolute inset-0 z-10 h-full w-full border-0 bg-black"
                 />
               )
-            ) : effectiveSource === 'witanime' && !effectiveInfo.url ? (
-              <div className="relative z-10 flex flex-col items-center gap-3 text-center px-4 max-w-md">
-                {/loading|checking/i.test(witanimeError) ? (
-                  <>
-                    <div className="grid h-14 w-14 place-items-center rounded-full border border-white/15 bg-[#171720] text-[#fb7185]">
-                      <RotateCw className="h-6 w-6 animate-spin" />
-                    </div>
-                    <span className="text-xs font-bold tracking-[0.14em] uppercase text-white">
-                      WitAnime Arabic Servers
-                    </span>
-                    <span className="text-xs text-[#b5afb2]">{witanimeError}</span>
-                  </>
-                ) : (
-                  <>
-                    <div className="grid h-14 w-14 place-items-center rounded-full border border-white/15 bg-[#171720] text-[#fb7185]">
-                      <AlertCircle className="h-6 w-6" />
-                    </div>
-                    <span className="text-sm font-bold text-white">WitAnime Stream Needed Attention</span>
-                    <span className="text-xs text-[#b5afb2] leading-relaxed">{effectiveInfo.reason}</span>
-                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          witanimeForceRefreshRef.current = true;
-                          setEmbedded(true);
-                          setWitanimeRefreshNonce((n) => n + 1);
-                        }}
-                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
-                      >
-                        <RotateCw className="h-3.5 w-3.5" />
-                        <span>Retry WitAnime</span>
-                      </button>
-                      {nextAvailableServer && (
-                        <button
-                          type="button"
-                          onClick={handleTryNextServer}
-                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
-                        >
-                          <SkipForward className="h-3.5 w-3.5" />
-                          <span>Play via {nextAvailableServer.label}</span>
-                        </button>
-                      )}
-                    </div>
-                  </>
-                )}
-              </div>
+            ) : (effectiveSource === 'witanime' || effectiveSource === 'arabic') && !effectiveInfo.url ? (
+              (() => {
+                const isArabicSrv = effectiveSource === 'arabic';
+                const statusMsg = isArabicSrv ? arabicError : witanimeError;
+                const isLoadingState = /loading|checking/i.test(statusMsg);
+                return (
+                  <div className="relative z-10 flex flex-col items-center gap-3 text-center px-4 max-w-md">
+                    {isLoadingState ? (
+                      <>
+                        <div className="grid h-14 w-14 place-items-center rounded-full border border-white/15 bg-[#171720] text-[#fb7185]">
+                          <RotateCw className="h-6 w-6 animate-spin" />
+                        </div>
+                        <span className="text-xs font-bold tracking-[0.14em] uppercase text-white">
+                          {isArabicSrv ? 'Arabic Stream Servers' : 'WitAnime Arabic Servers'}
+                        </span>
+                        <span className="text-xs text-[#b5afb2]">{statusMsg}</span>
+                      </>
+                    ) : (
+                      <>
+                        <div className="grid h-14 w-14 place-items-center rounded-full border border-white/15 bg-[#171720] text-[#fb7185]">
+                          <AlertCircle className="h-6 w-6" />
+                        </div>
+                        <span className="text-sm font-bold text-white">
+                          {isArabicSrv ? 'Arabic Stream Needed Attention' : 'WitAnime Stream Needed Attention'}
+                        </span>
+                        <span className="text-xs text-[#b5afb2] leading-relaxed">{effectiveInfo.reason}</span>
+                        <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isArabicSrv) {
+                                arabicForceRefreshRef.current = true;
+                                setEmbedded(true);
+                                setArabicRefreshNonce((n) => n + 1);
+                              } else {
+                                witanimeForceRefreshRef.current = true;
+                                setEmbedded(true);
+                                setWitanimeRefreshNonce((n) => n + 1);
+                              }
+                            }}
+                            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                          >
+                            <RotateCw className="h-3.5 w-3.5" />
+                            <span>{isArabicSrv ? 'Retry Arabic' : 'Retry WitAnime'}</span>
+                          </button>
+                          {nextAvailableServer && (
+                            <button
+                              type="button"
+                              onClick={handleTryNextServer}
+                              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                            >
+                              <SkipForward className="h-3.5 w-3.5" />
+                              <span>Play via {nextAvailableServer.label}</span>
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()
             ) : (
               <div className="relative z-10 flex flex-col items-center gap-3 text-center px-4">
                 <button
@@ -2567,7 +2922,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           {/* Stream Troubleshooting & One-Tap Server Fallback Helper */}
           {(showStallHint ||
             streamHelpOpen ||
-            (!effectiveInfo.url && effectiveSource !== 'witanime')) && (
+            (!effectiveInfo.url && effectiveSource !== 'witanime' && effectiveSource !== 'arabic')) && (
             <div
               role="status"
               className="mt-3 rounded-xl border border-amber-500/30 bg-[#17130d] px-4 py-3 text-xs xl:text-sm text-amber-100 space-y-2.5"
@@ -2677,17 +3032,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     enabledSources.map((src) => {
                       if (!isSourceVisibleForKind(src, currentTitle.kind)) return null;
                       const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts);
-                      const selected = effectiveSource === src && (Boolean(info.url) || src === 'witanime');
-                      const isWitButton = src === 'witanime';
+                      const isAsyncAnimeServer = src === 'witanime' || src === 'arabic';
+                      const selected = effectiveSource === src && (Boolean(info.url) || isAsyncAnimeServer);
                       return (
                         <button
                           key={src}
                           type="button"
                           data-tv-initial={isFilmMode && selected ? 'true' : undefined}
-                          disabled={!info.url && !isWitButton}
+                          disabled={!info.url && !isAsyncAnimeServer}
                           aria-pressed={selected}
                           title={
-                            info.subtitleMode === 'arabic_auto' || isWitButton
+                            info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer
                               ? `${info.label} · Arabic subtitles supported`
                               : info.label
                           }
@@ -2700,6 +3055,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                               witAutoFallbackKeyRef.current = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
                               witanimeForceRefreshRef.current = true;
                               setWitanimeRefreshNonce((n) => n + 1);
+                            } else if (src === 'arabic' && activeSource === 'arabic') {
+                              arabicForceRefreshRef.current = true;
+                              setArabicRefreshNonce((n) => n + 1);
                             }
                             setActiveSource(src);
                             setEmbedded(true);
@@ -2712,7 +3070,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           }`}
                         >
                           <span>{info.label}</span>
-                          {(info.subtitleMode === 'arabic_auto' || isWitButton) && (
+                          {(info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer) && (
                             <span
                               className={`text-[10px] font-bold uppercase tracking-wide ${
                                 selected ? 'text-white/85' : 'text-[#fb7185]'
@@ -2815,35 +3173,45 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             </div>
 
-            {effectiveSource === 'witanime' && witanimeMirrors.length > 0 && (() => {
+            {(effectiveSource === 'witanime' || effectiveSource === 'arabic') && (() => {
+              const isArabicSrv = effectiveSource === 'arabic';
+              const serverMirrors = isArabicSrv ? arabicMirrors : witanimeMirrors;
+              if (!serverMirrors.length) return null;
+              const serverActiveMirror = isArabicSrv ? arabicActiveMirror : witanimeActiveMirror;
+              const serverActiveMirrorId = isArabicSrv ? arabicActiveMirrorId : witanimeActiveMirrorId;
+              const serverSwitchingId = isArabicSrv ? arabicSwitchingId : witanimeSwitchingId;
+              const serverQualityFilter = isArabicSrv ? arabicQualityFilter : witanimeQualityFilter;
+              const serverUnavailableIds = isArabicSrv ? arabicUnavailableIds : witanimeUnavailableIds;
+              const serverTitle = isArabicSrv ? 'Arabic Servers' : 'WitAnime Servers';
+
               const qualRank: Record<string, number> = { '4K': 0, FHD: 1, HD: 2, SD: 3 };
               const qualities = Array.from(
-                new Set(witanimeMirrors.map((m) => String(m.quality || 'HD').toUpperCase()))
+                new Set(serverMirrors.map((m) => String(m.quality || 'HD').toUpperCase()))
               ).sort((a, b) => (qualRank[a] ?? 9) - (qualRank[b] ?? 9));
               const activeQualFilter =
-                witanimeQualityFilter !== 'ALL' && qualities.includes(witanimeQualityFilter)
-                  ? witanimeQualityFilter
+                serverQualityFilter !== 'ALL' && qualities.includes(serverQualityFilter)
+                  ? serverQualityFilter
                   : 'ALL';
               const visibleMirrors =
                 activeQualFilter === 'ALL'
-                  ? witanimeMirrors
-                  : witanimeMirrors.filter(
+                  ? serverMirrors
+                  : serverMirrors.filter(
                       (m) => String(m.quality || 'HD').toUpperCase() === activeQualFilter
                     );
 
               return (
                 <div
                   role="region"
-                  aria-label="WitAnime multi-server selector"
+                  aria-label={`${serverTitle} multi-server selector`}
                   className="flex flex-col gap-2 rounded-xl border border-white/[0.08] bg-[#14141b] px-3 py-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-[#b9b3b6]">
-                      WitAnime Servers{witanimeActiveMirror ? ` · ${witanimeActiveMirror}` : ''}
+                      {serverTitle}{serverActiveMirror ? ` · ${serverActiveMirror}` : ''}
                     </span>
                     <div className="flex items-center gap-2">
                       {qualities.length > 1 && (
-                        <div role="group" aria-label="WitAnime quality tiers" className="inline-flex items-center gap-1">
+                        <div role="group" aria-label={`${serverTitle} quality tiers`} className="inline-flex items-center gap-1">
                           {(['ALL', ...qualities] as string[]).map((q) => {
                             const qActive = activeQualFilter === q;
                             return (
@@ -2851,7 +3219,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                                 key={q}
                                 type="button"
                                 aria-pressed={qActive}
-                                onClick={() => setWitanimeQualityFilter(q)}
+                                onClick={() =>
+                                  isArabicSrv ? setArabicQualityFilter(q) : setWitanimeQualityFilter(q)
+                                }
                                 className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
                                   qActive
                                     ? 'bg-[#e11d48] text-white'
@@ -2867,12 +3237,18 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          witanimeForceRefreshRef.current = true;
-                          setWitanimeRefreshNonce((n) => n + 1);
-                          onShowToast('Refreshing WitAnime servers…');
+                          if (isArabicSrv) {
+                            arabicForceRefreshRef.current = true;
+                            setArabicRefreshNonce((n) => n + 1);
+                            onShowToast('Refreshing Arabic servers…');
+                          } else {
+                            witanimeForceRefreshRef.current = true;
+                            setWitanimeRefreshNonce((n) => n + 1);
+                            onShowToast('Refreshing WitAnime servers…');
+                          }
                         }}
-                        title="Refresh WitAnime servers"
-                        aria-label="Refresh WitAnime servers"
+                        title={`Refresh ${serverTitle}`}
+                        aria-label={`Refresh ${serverTitle}`}
                         className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-[#c8c2c5] hover:border-white/25 hover:text-white transition-colors cursor-pointer"
                       >
                         <RotateCw className="h-3 w-3" aria-hidden="true" />
@@ -2882,17 +3258,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </div>
                   <div className="inline-flex flex-wrap items-center gap-1.5">
                     {visibleMirrors.map((mirror) => {
-                      const isActiveMirror = witanimeActiveMirrorId === mirror.id;
-                      const isLoadingMirror = witanimeSwitchingId === mirror.id;
+                      const isActiveMirror = serverActiveMirrorId === mirror.id;
+                      const isLoadingMirror = serverSwitchingId === mirror.id;
                       const isReady = Boolean(mirror.url);
-                      const isUnavailable = witanimeUnavailableIds.includes(mirror.id);
+                      const isUnavailable = serverUnavailableIds.includes(mirror.id);
                       return (
                         <button
                           key={mirror.id}
                           type="button"
                           aria-pressed={isActiveMirror}
-                          disabled={Boolean(witanimeSwitchingId) && !isReady}
-                          onClick={() => handleSelectWitAnimeMirror(mirror)}
+                          disabled={Boolean(serverSwitchingId) && !isReady}
+                          onClick={() =>
+                            isArabicSrv ? handleSelectArabicMirror(mirror) : handleSelectWitAnimeMirror(mirror)
+                          }
                           title={
                             isUnavailable
                               ? `${mirror.label} (${mirror.quality}) failed earlier — click to retry`

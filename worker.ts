@@ -1,3 +1,4 @@
+import { handleArabicAnimeSourcesRequest } from './server/anime4upFallback.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest, type ProxySubtitleEnv } from './server/subtitleProxy.ts';
 import {
   handleWitAnimeAnimeRequest,
@@ -190,6 +191,25 @@ export default {
         url,
         ctx,
         () => fetchFromWitAnimeRelayOrLocal(url, env, () => handleWitAnimeSourcesRequest(url)),
+        (res, body) => {
+          if (!res.ok) return false;
+          try {
+            const parsed = JSON.parse(body);
+            return Boolean(parsed?.available && Array.isArray(parsed?.sources) && parsed.sources.length > 0);
+          } catch {
+            return false;
+          }
+        },
+        604800
+      );
+    }
+
+    if (url.pathname === '/api/arabic/sources' && request.method === 'GET') {
+      return handleWithEdgeCache(
+        request,
+        url,
+        ctx,
+        () => handleArabicAnimeSourcesRequest(url),
         (res, body) => {
           if (!res.ok) return false;
           try {

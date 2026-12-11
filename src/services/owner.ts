@@ -20,6 +20,7 @@ export const ALL_PLAYER_SERVERS: ReadonlyArray<{
   scope: 'all' | 'film_series' | 'anime';
 }> = [
   { id: 'witanime', label: 'WitAnime', scope: 'anime' },
+  { id: 'arabic', label: 'Arabic', scope: 'anime' },
   { id: 'vidy', label: 'Vidy', scope: 'all' },
   { id: 'vidrift', label: 'VidRift', scope: 'all' },
   { id: 'vidlink', label: 'VidLink', scope: 'all' },

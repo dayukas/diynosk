@@ -305,15 +305,21 @@ test('Anime4up fallback parsers extract search cards, Arabic episode pagination,
   assert.equal(parsedServers.servers[3].id, 'uqload');
 });
 
-test('resolveWitAnimeSources fails over cleanly from WitAnime HTTP 403 to Arabic backup mirrors and supports mirror switching', async () => {
+test('WitAnime stays strictly on WitAnime HTTP 403 while standalone Arabic resolver serves independent Arabic mirrors', async () => {
   const {
     resetWitAnimeMemoryCachesForTests,
     resolveWitAnimeSources,
     setWitAnimeCacheFileForTests,
   } = await import('./witanimeProxy');
+  const {
+    handleArabicAnimeSourcesRequest,
+    resetAnime4upMemoryCachesForTests,
+    resolveArabicAnimeSources,
+  } = await import('./anime4upFallback');
 
   const prevFetch = globalThis.fetch;
   resetWitAnimeMemoryCachesForTests();
+  resetAnime4upMemoryCachesForTests();
   setWitAnimeCacheFileForTests('off');
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -367,33 +373,52 @@ test('resolveWitAnimeSources fails over cleanly from WitAnime HTTP 403 to Arabic
   }) as typeof fetch;
 
   try {
-    const primary = await resolveWitAnimeSources({
+    const witBlocked = await resolveWitAnimeSources({
       title: 'One Piece',
       format: 'TV',
       episode: 1,
     });
-    assert.equal(primary.available, true);
-    assert.equal(primary.slug, 'a4u--one-piece-gfjgfh');
-    assert.equal(primary.sources.length, 2);
-    assert.equal(primary.sources[0].id, 'megamax');
-    assert.equal(primary.sources[0].url, 'https://megamax.me/iframe/TestEmbed123');
-    assert.equal(primary.sources[1].id, 'mp4upload');
-    assert.equal(primary.sources[1].url, 'https://mp4upload.com/embed-test456.html');
-    assert.ok(primary.mirrors?.some((m) => m.id === 'uqload' && !m.url));
+    assert.equal(witBlocked.available, false);
+    assert.equal(witBlocked.blockedByAntiBot, true);
+    assert.equal(witBlocked.statusCode, 403);
+    assert.equal(witBlocked.sources.length, 0);
 
-    const switched = await resolveWitAnimeSources({
-      slug: primary.slug,
+    const arabicPrimary = await resolveArabicAnimeSources({
+      title: 'One Piece',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(arabicPrimary.available, true);
+    assert.equal(arabicPrimary.slug, 'a4u--one-piece-gfjgfh');
+    assert.equal(arabicPrimary.sources.length, 2);
+    assert.equal(arabicPrimary.sources[0].id, 'megamax');
+    assert.equal(arabicPrimary.sources[0].url, 'https://megamax.me/iframe/TestEmbed123');
+    assert.equal(arabicPrimary.sources[1].id, 'mp4upload');
+    assert.equal(arabicPrimary.sources[1].url, 'https://mp4upload.com/embed-test456.html');
+    assert.ok(arabicPrimary.mirrors?.some((m) => m.id === 'uqload' && !m.url));
+
+    const arabicSwitched = await resolveArabicAnimeSources({
+      slug: arabicPrimary.slug,
       title: 'One Piece',
       format: 'TV',
       episode: 1,
       prefer: 'uqload',
     });
-    assert.equal(switched.available, true);
-    assert.equal(switched.sources[0].id, 'uqload');
-    assert.equal(switched.sources[0].url, 'https://uqload.is/e/test789');
+    assert.equal(arabicSwitched.available, true);
+    assert.equal(arabicSwitched.sources[0].id, 'uqload');
+    assert.equal(arabicSwitched.sources[0].url, 'https://uqload.is/e/test789');
+
+    const httpResp = await handleArabicAnimeSourcesRequest(
+      new URL('https://example.com/api/arabic/sources?title=One+Piece&format=TV&episode=1')
+    );
+    assert.equal(httpResp.status, 200);
+    const json = await httpResp.json() as { available: boolean; sources: Array<{ id: string }> };
+    assert.equal(json.available, true);
+    assert.equal(json.sources[0]?.id, 'megamax');
   } finally {
     globalThis.fetch = prevFetch;
     resetWitAnimeMemoryCachesForTests();
+    resetAnime4upMemoryCachesForTests();
     setWitAnimeCacheFileForTests(null);
   }
 });

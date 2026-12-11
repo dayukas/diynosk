@@ -1,6 +1,7 @@
 export type MediaKind = 'Film' | 'Series' | 'Anime';
 export type MediaSource = 'TMDB' | 'AniList' | 'Jikan' | 'WitAnime' | '';
 export type PlayerSourceId =
+  | 'arabic'
   | 'vidrift'
   | 'vidlink'
   | 'vidfast'

@@ -17,10 +17,15 @@ export interface PlayerSourceOptions {
   witanimeError?: string;
   witanimeMediaType?: 'iframe' | 'video';
   witanimeReferrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
+  arabicEmbedUrl?: string;
+  arabicError?: string;
+  arabicMediaType?: 'iframe' | 'video';
+  arabicReferrerPolicy?: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin';
 }
 
 export const PLAYER_SOURCE_ORDER: readonly PlayerSourceId[] = [
   'witanime',
+  'arabic',
   'vidy',
   'vidrift',
   'vidlink',
@@ -45,6 +50,7 @@ export function isSourceVisibleForKind(
     src === 'vidcloud' ||
     src === 'animepahe' ||
     src === 'witanime' ||
+    src === 'arabic' ||
     src === 'animeembed' ||
     src === 'megavid';
   if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
@@ -590,6 +596,28 @@ export function getPlayerSourceInfo(
       label: 'WitAnime',
       url: '',
       reason: options?.witanimeError || 'Checking WitAnime Arabic stream sources…',
+    };
+  }
+
+  if (provider === 'arabic') {
+    if (currentTitle.kind !== 'Anime') {
+      return { label: 'Arabic', url: '', reason: 'Arabic stream server is available for anime only.' };
+    }
+    const embedUrl = String(options?.arabicEmbedUrl || '').trim();
+    if (embedUrl) {
+      return {
+        label: 'Arabic',
+        url: embedUrl,
+        subtitleMode: 'arabic_auto',
+        mediaType: options?.arabicMediaType || 'iframe',
+        referrerPolicy: options?.arabicReferrerPolicy || 'no-referrer',
+      };
+    }
+    return {
+      label: 'Arabic',
+      url: '',
+      subtitleMode: 'arabic_auto',
+      reason: options?.arabicError || 'Loading Arabic anime stream sources…',
     };
   }
 
