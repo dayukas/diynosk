@@ -725,41 +725,42 @@ export async function publishWitAnimeCacheFromResult(
 ): Promise<void> {
   if (!hasDashboardAccess(auth.currentUser) || !auth.currentUser?.email) return;
   const updatedBy = auth.currentUser.email.slice(0, 120);
-  const { sanitizeWitCacheWritePayload, sanitizeWitSlugCachePayload } = await import(
-    '../../server/witanimeCacheStore'
-  );
+  const { isContaminatedWitStreamData, sanitizeWitCacheWritePayload, sanitizeWitSlugCachePayload } =
+    await import('../../server/witanimeCacheStore');
 
-  const epPayload = sanitizeWitCacheWritePayload(
-    {
-      available: Boolean(result.available),
-      slug: String(result.slug || ''),
-      episode: Number(result.episode) || 1,
-      watchUrl: String(result.watchUrl || ''),
-      sources: result.sources || [],
-      mirrors: result.mirrors || [],
-      downloads: [],
-      subtitleTracks: result.subtitleTracks || [],
-    },
-    track
-  );
-  if (!epPayload) return;
+  const safeResult = {
+    available: Boolean(result.available),
+    slug: String(result.slug || ''),
+    episode: Number(result.episode) || 1,
+    watchUrl: String(result.watchUrl || ''),
+    sources: result.sources || [],
+    mirrors: result.mirrors || [],
+    downloads: [],
+    subtitleTracks: result.subtitleTracks || [],
+  };
+  if (!safeResult.available || isContaminatedWitStreamData(safeResult)) return;
 
-  try {
-    await setDoc(doc(db, 'witanime_cache', epPayload.cacheId), {
-      ...epPayload,
-      updatedBy,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
+  const epPayload = sanitizeWitCacheWritePayload(safeResult, track);
+
+  if (epPayload) {
     try {
-      handleFirestoreError(error, OperationType.WRITE, `witanime_cache/${epPayload.cacheId}`);
-    } catch {
-      // Best-effort community cache publish; never disrupt playback
+      await setDoc(doc(db, 'witanime_cache', epPayload.cacheId), {
+        ...epPayload,
+        updatedBy,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.WRITE, `witanime_cache/${epPayload.cacheId}`);
+      } catch {
+        // Best-effort community cache publish; never disrupt playback
+      }
     }
   }
 
+  const verifiedSlug = epPayload?.slug || safeResult.slug.trim().toLowerCase();
   for (const title of titleCandidates.slice(0, 2)) {
-    const slugPayload = sanitizeWitSlugCachePayload(title, epPayload.slug, format);
+    const slugPayload = sanitizeWitSlugCachePayload(title, verifiedSlug, format);
     if (!slugPayload) continue;
     try {
       await setDoc(doc(db, 'witanime_cache', slugPayload.cacheId), {

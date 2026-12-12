@@ -205,6 +205,7 @@ export async function hydrateWitAnimeStore(): Promise<void> {
             v &&
             v.slug &&
             !String(v.slug).startsWith('a4u--') &&
+            !String(v.slug).startsWith('risto--') &&
             Number(v.expiresAt) > now &&
             !slugCache.has(k)
           ) {
@@ -218,7 +219,9 @@ export async function hydrateWitAnimeStore(): Promise<void> {
             v &&
             v.detail &&
             !k.startsWith('a4u--') &&
+            !k.startsWith('risto--') &&
             !String(v.detail.slug || '').startsWith('a4u--') &&
+            !String(v.detail.slug || '').startsWith('risto--') &&
             !detailCache.has(k)
           ) {
             detailCache.set(k, v);
@@ -228,7 +231,12 @@ export async function hydrateWitAnimeStore(): Promise<void> {
       if (parsed.catalogs && typeof parsed.catalogs === 'object') {
         for (const [k, v] of Object.entries(parsed.catalogs)) {
           if (v && Array.isArray(v.items) && v.items.length > 0 && !catalogCache.has(k)) {
-            const cleanItems = v.items.filter((item) => item?.slug && !String(item.slug).startsWith('a4u--'));
+            const cleanItems = v.items.filter(
+              (item) =>
+                item?.slug &&
+                !String(item.slug).startsWith('a4u--') &&
+                !String(item.slug).startsWith('risto--')
+            );
             if (cleanItems.length > 0) {
               catalogCache.set(k, { ...v, items: cleanItems });
             }
@@ -241,7 +249,9 @@ export async function hydrateWitAnimeStore(): Promise<void> {
             v &&
             v.watchUrl &&
             !k.startsWith('a4u--') &&
+            !k.startsWith('risto--') &&
             !String(v.watchUrl).includes('animee4up.com') &&
+            !String(v.watchUrl).includes('ristoanime.cc') &&
             !persistedEpisodes.has(k)
           ) {
             persistedEpisodes.set(k, v);
@@ -610,8 +620,16 @@ export async function fetchWitAnimeCatalog(
   const fetchSearchQuery = async (targetUrl: string): Promise<{ entries: WitAnimeCatalogEntry[]; ok: boolean; status: number }> => {
     let res = await fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS });
     if (res.status === 429) {
-      await sleep(950);
-      res = await fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS });
+      const retrySec = parseRetryAfterSeconds(res.headers.get('retry-after'));
+      if (retrySec > 0 && retrySec <= 3) {
+        await sleep(retrySec * 1000 + 100);
+        res = await fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS });
+      } else if (retrySec === 0) {
+        await sleep(950);
+        res = await fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS });
+      } else {
+        watchCooldownUntil = Math.max(watchCooldownUntil, Date.now() + Math.min(30000, retrySec * 1000));
+      }
     }
     if (res.ok) {
       const html = await res.text();
@@ -953,6 +971,22 @@ function formatCookieJar(jar: Map<string, string>): string {
   return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
+function parseRetryAfterSeconds(rawHeader: string | string[] | null | undefined): number {
+  const raw = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 0;
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return Math.ceil(asNum);
+  }
+  const asDate = Date.parse(trimmed);
+  if (Number.isFinite(asDate)) {
+    const diffSec = Math.ceil((asDate - Date.now()) / 1000);
+    return diffSec > 0 ? diffSec : 0;
+  }
+  return 0;
+}
+
 interface WitHttpSession {
   request: (
     method: 'GET' | 'POST',
@@ -962,6 +996,7 @@ interface WitHttpSession {
   ) => Promise<{
     status: number;
     location: string;
+    retryAfterSec: number;
     body: string;
   }>;
   getCookies: () => string;
@@ -1012,6 +1047,7 @@ async function createWitAnimeSession(
             const req = client.request(h2Headers);
             let resStatus = 0;
             let resLocation = '';
+            let resRetryAfter = 0;
             const chunks: Buffer[] = [];
             let settled = false;
 
@@ -1030,6 +1066,7 @@ async function createWitAnimeSession(
             req.on('response', (resHeaders) => {
               resStatus = Number(resHeaders[':status'] || 0);
               resLocation = String(resHeaders['location'] || '');
+              resRetryAfter = parseRetryAfterSeconds(resHeaders['retry-after']);
               updateCookieJar(jar, resHeaders['set-cookie']);
             });
             req.on('data', (chunk: Buffer) => {
@@ -1042,6 +1079,7 @@ async function createWitAnimeSession(
               resolve({
                 status: resStatus,
                 location: resLocation,
+                retryAfterSec: resRetryAfter,
                 body: Buffer.concat(chunks).toString('utf8'),
               });
             });
@@ -1088,6 +1126,7 @@ async function createWitAnimeSession(
       return {
         status: res.status,
         location: res.headers.get('location') || '',
+        retryAfterSec: parseRetryAfterSeconds(res.headers.get('retry-after')),
         body,
       };
     },
@@ -1595,15 +1634,91 @@ async function resolveWitAnimeSlugFromTitles(
   const slugCacheKey = `${queries.map((q) => q.toLowerCase()).join('|')}::${String(desiredFormat || '').toUpperCase()}`;
   if (!refresh) {
     const cachedSlug = slugCache.get(slugCacheKey);
-    if (cachedSlug && cachedSlug.expiresAt > Date.now() && !cachedSlug.slug.startsWith('a4u--')) {
+    if (
+      cachedSlug &&
+      cachedSlug.expiresAt > Date.now() &&
+      !cachedSlug.slug.startsWith('a4u--') &&
+      !cachedSlug.slug.startsWith('risto--')
+    ) {
       return { slug: cachedSlug.slug };
     }
   }
   const singleTitleKey = `${queries[0].toLowerCase()}::${String(desiredFormat || '').toUpperCase()}`;
   if (!refresh) {
     const cachedSingle = slugCache.get(singleTitleKey);
-    if (cachedSingle && cachedSingle.expiresAt > Date.now() && !cachedSingle.slug.startsWith('a4u--')) {
+    if (
+      cachedSingle &&
+      cachedSingle.expiresAt > Date.now() &&
+      !cachedSingle.slug.startsWith('a4u--') &&
+      !cachedSingle.slug.startsWith('risto--')
+    ) {
       return { slug: cachedSingle.slug };
+    }
+
+    // Zero-HTTP fast-path: match against hydrated detailCache & catalogCache before touching WitAnime search
+    const localMatchPool = new Map<string, WitAnimeCatalogEntry>();
+    for (const d of detailCache.values()) {
+      const det = d?.detail;
+      if (!det?.slug || det.slug.startsWith('a4u--') || det.slug.startsWith('risto--')) continue;
+      localMatchPool.set(det.slug, {
+        slug: det.slug,
+        title: det.title,
+        poster: det.poster,
+        url: `${WITANIME_BASE_URL}/${det.format === 'MOVIE' ? 'movie' : 'anime'}/${encodeURIComponent(det.slug)}`,
+        format: det.format || 'TV',
+        rating: '',
+      });
+      if (det.altTitle) {
+        const altScore = scoreCandidateTitle(
+          {
+            slug: det.slug,
+            title: det.altTitle,
+            poster: det.poster,
+            url: '',
+            format: det.format || 'TV',
+            rating: '',
+          },
+          titles,
+          desiredFormat
+        );
+        if (altScore >= 320) {
+          const exp = Date.now() + PERSIST_SLUGS_TTL_MS;
+          slugCache.set(slugCacheKey, { expiresAt: exp, slug: det.slug });
+          slugCache.set(singleTitleKey, { expiresAt: exp, slug: det.slug });
+          schedulePersistStore();
+          return { slug: det.slug };
+        }
+      }
+    }
+    for (const c of catalogCache.values()) {
+      for (const entry of c?.items || []) {
+        if (
+          entry?.slug &&
+          !entry.slug.startsWith('a4u--') &&
+          !entry.slug.startsWith('risto--') &&
+          !localMatchPool.has(entry.slug)
+        ) {
+          localMatchPool.set(entry.slug, entry);
+        }
+      }
+    }
+    if (localMatchPool.size > 0) {
+      let bestLocalSlug = '';
+      let bestLocalScore = 0;
+      for (const entry of localMatchPool.values()) {
+        const s = scoreCandidateTitle(entry, titles, desiredFormat);
+        if (s > bestLocalScore) {
+          bestLocalScore = s;
+          bestLocalSlug = entry.slug;
+        }
+      }
+      if (bestLocalSlug && bestLocalScore >= 320) {
+        const exp = Date.now() + PERSIST_SLUGS_TTL_MS;
+        slugCache.set(slugCacheKey, { expiresAt: exp, slug: bestLocalSlug });
+        slugCache.set(singleTitleKey, { expiresAt: exp, slug: bestLocalSlug });
+        schedulePersistStore();
+        return { slug: bestLocalSlug };
+      }
     }
   }
 
@@ -2158,12 +2273,22 @@ export async function resolveWitAnimeSources(opts: {
           watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
         }
         if (watchRes.status === 429) {
-          await sleep(1250);
-          watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
+          const waitMs =
+            watchRes.retryAfterSec > 0
+              ? Math.min(2500, watchRes.retryAfterSec * 1000)
+              : 1250;
+          if (watchRes.retryAfterSec <= 3) {
+            await sleep(waitMs);
+            watchRes = await session.request('GET', watchPath, DEFAULT_HEADERS, 7000);
+          }
         }
         if (watchRes.status < 200 || watchRes.status >= 300) {
           if (watchRes.status === 429) {
-            watchCooldownUntil = Date.now() + 3500;
+            const cooldownMs =
+              watchRes.retryAfterSec > 0
+                ? Math.min(30000, Math.max(2500, watchRes.retryAfterSec * 1000))
+                : 3500;
+            watchCooldownUntil = Date.now() + cooldownMs;
           }
           const blocked =
             watchRes.status === 401 ||
@@ -2204,13 +2329,17 @@ export async function resolveWitAnimeSources(opts: {
         if (csrfToken) manifestApiHeaders['X-CSRF-TOKEN'] = csrfToken;
 
         let sourcesRes = await session.request('POST', sourcesPath, manifestApiHeaders, 7000);
-        if (sourcesRes.status === 429) {
-          await sleep(1400);
+        if (sourcesRes.status === 429 && sourcesRes.retryAfterSec <= 3) {
+          await sleep(sourcesRes.retryAfterSec > 0 ? Math.min(2500, sourcesRes.retryAfterSec * 1000) : 1400);
           sourcesRes = await session.request('POST', sourcesPath, manifestApiHeaders, 7000);
         }
         if (sourcesRes.status < 200 || sourcesRes.status >= 300) {
           if (sourcesRes.status === 429) {
-            watchCooldownUntil = Date.now() + 3500;
+            const cooldownMs =
+              sourcesRes.retryAfterSec > 0
+                ? Math.min(30000, Math.max(2500, sourcesRes.retryAfterSec * 1000))
+                : 3500;
+            watchCooldownUntil = Date.now() + cooldownMs;
           }
           const blocked =
             sourcesRes.status === 401 ||
@@ -2408,9 +2537,9 @@ export async function resolveWitAnimeSources(opts: {
         : [...uniquePlayers];
 
       const sources: WitAnimeResolvedSource[] = [];
-      // Resolve top 2 mirrors immediately on initial load so a working backup mirror is ready at 0ms latency
-      // without triggering aggressive 429s; additional mirrors remain lazy-resolvable on click.
-      const resolveLimit = exactPreferred ? 1 : 2;
+      // Resolve only the highest-priority working mirror on initial load so upstream stream-gate traffic
+      // is cut in half (preventing 429 lockouts); additional mirrors remain lazy-resolvable on click.
+      const resolveLimit = 1;
       let resolvedCount = 0;
       let hitRateLimit = false;
       let hitEdgeBlockStatus: number | undefined;
@@ -2438,8 +2567,8 @@ export async function resolveWitAnimeSources(opts: {
           apiHeaders,
           5500
         );
-        if (streamMetaRes.status === 429) {
-          await sleep(1400);
+        if (streamMetaRes.status === 429 && streamMetaRes.retryAfterSec <= 3) {
+          await sleep(streamMetaRes.retryAfterSec > 0 ? Math.min(2500, streamMetaRes.retryAfterSec * 1000) : 1400);
           streamMetaRes = await session.request(
             'POST',
             `/watch/stream-source/${encodeURIComponent(candidate.token)}`,
@@ -2452,6 +2581,12 @@ export async function resolveWitAnimeSources(opts: {
           break;
         }
         if (streamMetaRes.status === 429) {
+          if (streamMetaRes.retryAfterSec > 0) {
+            watchCooldownUntil = Math.max(
+              watchCooldownUntil,
+              Date.now() + Math.min(30000, Math.max(2500, streamMetaRes.retryAfterSec * 1000))
+            );
+          }
           hitRateLimit = true;
           break;
         }
@@ -2488,8 +2623,8 @@ export async function resolveWitAnimeSources(opts: {
           gateHeaders,
           6000
         );
-        if (gateRes.status === 429) {
-          await sleep(1400);
+        if (gateRes.status === 429 && gateRes.retryAfterSec <= 3) {
+          await sleep(gateRes.retryAfterSec > 0 ? Math.min(2500, gateRes.retryAfterSec * 1000) : 1400);
           gateRes = await session.request(
             'GET',
             `/watch/stream-gate/${encodeURIComponent(candidate.token)}`,
@@ -2502,6 +2637,12 @@ export async function resolveWitAnimeSources(opts: {
           break;
         }
         if (gateRes.status === 429) {
+          if (gateRes.retryAfterSec > 0) {
+            watchCooldownUntil = Math.max(
+              watchCooldownUntil,
+              Date.now() + Math.min(30000, Math.max(2500, gateRes.retryAfterSec * 1000))
+            );
+          }
           hitRateLimit = true;
           break;
         }

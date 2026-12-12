@@ -179,79 +179,123 @@ export default {
       }
     }
 
-    if (url.pathname === '/api/witanime/catalog' && request.method === 'GET') {
-      return handleWithEdgeCache(
-        request,
-        url,
-        ctx,
-        () =>
-          fetchFromWitAnimeRelayOrLocal(
-            url,
-            env,
-            () => handleWitAnimeCatalogRequest(url),
-            isValidWitCatalogBody
-          ),
-        (res, body) => res.ok && isValidWitCatalogBody(body),
-        1800
-      );
+    if (url.pathname === '/api/witanime/catalog') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return handleWithEdgeCache(
+          request,
+          url,
+          ctx,
+          () =>
+            fetchFromWitAnimeRelayOrLocal(
+              url,
+              env,
+              () => handleWitAnimeCatalogRequest(url),
+              isValidWitCatalogBody
+            ),
+          (res, body) => res.ok && isValidWitCatalogBody(body),
+          1800
+        );
+      }
     }
 
-    if (url.pathname === '/api/witanime/anime' && request.method === 'GET') {
-      return handleWithEdgeCache(
-        request,
-        url,
-        ctx,
-        () =>
-          fetchFromWitAnimeRelayOrLocal(
-            url,
-            env,
-            () => handleWitAnimeAnimeRequest(url),
-            isValidWitAnimeDetailBody
-          ),
-        (res, body) => res.ok && isValidWitAnimeDetailBody(body),
-        21600
-      );
+    if (url.pathname === '/api/witanime/anime') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return handleWithEdgeCache(
+          request,
+          url,
+          ctx,
+          () =>
+            fetchFromWitAnimeRelayOrLocal(
+              url,
+              env,
+              () => handleWitAnimeAnimeRequest(url),
+              isValidWitAnimeDetailBody
+            ),
+          (res, body) => res.ok && isValidWitAnimeDetailBody(body),
+          21600
+        );
+      }
     }
 
-    if (url.pathname === '/api/witanime/sources' && request.method === 'GET') {
-      return handleWithEdgeCache(
-        request,
-        url,
-        ctx,
-        () =>
-          resolveEdgeWitSourcesWithRelayAndSharedCache({
-            url,
-            relayEnv: env.WITANIME_RELAY_URL,
-            localHandler: (effectiveUrl) => handleWitAnimeSourcesRequest(effectiveUrl),
-          }),
-        (res, body) => res.ok && isValidWitSourcesBody(body),
-        604800
-      );
+    if (url.pathname === '/api/witanime/sources') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return handleWithEdgeCache(
+          request,
+          url,
+          ctx,
+          () =>
+            resolveEdgeWitSourcesWithRelayAndSharedCache({
+              url,
+              relayEnv: env.WITANIME_RELAY_URL,
+              localHandler: (effectiveUrl) => handleWitAnimeSourcesRequest(effectiveUrl),
+            }),
+          (res, body) => res.ok && isValidWitSourcesBody(body),
+          604800
+        );
+      }
     }
 
-    if (url.pathname === '/api/arabic/sources' && request.method === 'GET') {
-      return handleWithEdgeCache(
-        request,
-        url,
-        ctx,
-        () => handleArabicAnimeSourcesRequest(url),
-        (res, body) => {
-          if (!res.ok) return false;
-          try {
-            const parsed = JSON.parse(body);
-            const slug = String(parsed?.slug || '');
-            return Boolean(
-              parsed?.available &&
-                (slug.startsWith('a4u--') || slug.startsWith('risto--')) &&
-                Array.isArray(parsed?.sources) &&
-                parsed.sources.length > 0
-            );
-          } catch {
-            return false;
-          }
-        },
-        604800
-      );
+    if (url.pathname === '/api/arabic/sources') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return handleWithEdgeCache(
+          request,
+          url,
+          ctx,
+          () => handleArabicAnimeSourcesRequest(url),
+          (res, body) => {
+            if (!res.ok) return false;
+            try {
+              const parsed = JSON.parse(body);
+              const slug = String(parsed?.slug || '');
+              return Boolean(
+                parsed?.available &&
+                  (slug.startsWith('a4u--') || slug.startsWith('risto--')) &&
+                  Array.isArray(parsed?.sources) &&
+                  parsed.sources.length > 0
+              );
+            } catch {
+              return false;
+            }
+          },
+          604800
+        );
+      }
     }
 
     return env.ASSETS.fetch(request);

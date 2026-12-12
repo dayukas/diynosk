@@ -372,7 +372,7 @@ service cloud.firestore {
             arr[0].url.size() >= 12 &&
             arr[0].url.size() <= 500 &&
             arr[0].url.matches('^https://.*') &&
-            !arr[0].url.matches('.*animee4up\\.com.*') &&
+            !arr[0].url.matches('.*(animee4up\\.com|ristoanime\\.cc|megamax\\.).*') &&
             arr[0].quality is string &&
             arr[0].quality.size() <= 16 &&
             arr[0].mediaType is string &&
@@ -404,7 +404,7 @@ service cloud.firestore {
             arr[0].version.size() <= 16 &&
             arr[0].lang is string &&
             arr[0].lang.size() <= 16 &&
-            (!('url' in arr[0]) || (arr[0].url is string && arr[0].url.size() <= 500 && arr[0].url.matches('^https://.*')))
+            (!('url' in arr[0]) || (arr[0].url is string && arr[0].url.size() <= 500 && arr[0].url.matches('^https://.*') && !arr[0].url.matches('.*(animee4up\\.com|ristoanime\\.cc|megamax\\.).*')))
           )
         );
     }
@@ -467,7 +467,7 @@ service cloud.firestore {
         data.slug.size() >= 1 &&
         data.slug.size() <= 120 &&
         data.slug.matches('^[a-z0-9][a-z0-9-]*$') &&
-        !data.slug.matches('^a4u--.*') &&
+        !data.slug.matches('^(a4u|risto)--.*') &&
         data.episode is number &&
         data.episode >= 0 &&
         data.episode <= 5000 &&

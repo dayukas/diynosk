@@ -993,7 +993,11 @@ export async function fetchWitAnimeSources(
   const episode = Math.max(1, Number(opts.episode) || 1);
   const track = opts.track === 'dub' ? 'dub' : 'sub';
   const rawIncomingSlug = String(opts.slug || '').trim();
-  const cleanSlug = rawIncomingSlug.toLowerCase().startsWith('a4u--') ? '' : rawIncomingSlug;
+  const isForeignArabicSlug = (s: string) => {
+    const low = s.toLowerCase();
+    return low.startsWith('a4u--') || low.startsWith('risto--');
+  };
+  const cleanSlug = isForeignArabicSlug(rawIncomingSlug) ? '' : rawIncomingSlug;
   const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
   const slugStorageKey = titleNorm
     ? `diynosk-wit-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`
@@ -1002,8 +1006,7 @@ export async function fetchWitAnimeSources(
     ? readPersistentWitStorage<string>(slugStorageKey, 1000 * 60 * 60 * 24 * 30) || ''
     : '';
   const mappedSlug =
-    cleanSlug ||
-    (cachedMappedSlug && !cachedMappedSlug.toLowerCase().startsWith('a4u--') ? cachedMappedSlug : '');
+    cleanSlug || (cachedMappedSlug && !isForeignArabicSlug(cachedMappedSlug) ? cachedMappedSlug : '');
 
   const primaryStorageKey = mappedSlug
     ? witSourcesStorageKey(`slug:${mappedSlug}`, episode, track)

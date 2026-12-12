@@ -44,6 +44,18 @@ app.use((req, res, next) => {
     res.status(400).json({ error: 'Malformed API request URL.' });
     return;
   }
+  if (req.method === 'OPTIONS' && raw.startsWith('/api/')) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      raw.startsWith('/api/media/proxy') ? 'GET, HEAD, OPTIONS' : 'GET, OPTIONS'
+    );
+    if (raw.startsWith('/api/media/proxy')) {
+      res.setHeader('Access-Control-Allow-Headers', 'Range');
+    }
+    res.status(204).end();
+    return;
+  }
   next();
 });
 

@@ -193,3 +193,31 @@ export function detectVisitorDeviceType(): VisitorDeviceType {
   if (width < 1024) return 'tablet';
   return 'desktop';
 }
+
+export function normalizeWitCacheKeyPart(raw: string): string {
+  return String(raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+}
+
+export function buildWitAnimeCacheDocId(
+  kind: 'slug' | 'title',
+  rawKey: string,
+  episode: number,
+  track: 'sub' | 'dub'
+): string {
+  const rawLower = String(rawKey || '').trim().toLowerCase();
+  if (!rawLower || rawLower.startsWith('a4u--')) return '';
+  const part = normalizeWitCacheKeyPart(rawLower);
+  if (!part || part.startsWith('a4u-')) return '';
+  const safeEp = Math.max(1, Math.min(5000, Math.floor(Number(episode) || 1)));
+  const safeTrack = track === 'dub' ? 'dub' : 'sub';
+  const prefix = kind === 'slug' ? 's' : 't';
+  const id = `${prefix}_${part}__e${safeEp}__${safeTrack}`;
+  return id.length <= 128 && /^(s|t)_[a-z0-9-]+__e\d+__(sub|dub)$/.test(id) ? id : '';
+}

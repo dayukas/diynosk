@@ -408,7 +408,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
     witanimeForceRefreshRef.current = false;
 
     const incomingSlug =
-      currentTitle.witanimeSlug && !currentTitle.witanimeSlug.startsWith('a4u--')
+      currentTitle.witanimeSlug &&
+      !currentTitle.witanimeSlug.startsWith('a4u--') &&
+      !currentTitle.witanimeSlug.startsWith('risto--')
         ? currentTitle.witanimeSlug
         : '';
     const requestSig = [
@@ -662,7 +664,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       witMirrorSwitchRef.current = controller;
       setWitanimeSwitchingId(mirror.id);
       const rawWitSlug = witResolvedSlugRef.current || currentTitle.witanimeSlug || '';
-      const slug = rawWitSlug.startsWith('a4u--') ? '' : rawWitSlug;
+      const slug = rawWitSlug.startsWith('a4u--') || rawWitSlug.startsWith('risto--') ? '' : rawWitSlug;
       const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
         .map((t) => String(t || '').trim())
         .filter(Boolean);
@@ -780,7 +782,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
     arabicForceRefreshRef.current = false;
 
     const incomingArabicSlug =
-      currentTitle.witanimeSlug && currentTitle.witanimeSlug.startsWith('a4u--')
+      currentTitle.witanimeSlug &&
+      (currentTitle.witanimeSlug.startsWith('a4u--') || currentTitle.witanimeSlug.startsWith('risto--'))
         ? currentTitle.witanimeSlug
         : '';
     const requestSig = [
