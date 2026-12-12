@@ -28,13 +28,15 @@ interface ExecutionContextLike {
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
+const DEFAULT_VERCEL_FALLBACK_RELAY = 'https://diynosk.vercel.app';
+
 async function fetchFromWitAnimeRelayOrLocal(
   url: URL,
   env: WorkerEnv,
   localHandler: () => Promise<Response>,
   validator: (bodyText: string) => boolean
 ): Promise<Response> {
-  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL);
+  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL || DEFAULT_VERCEL_FALLBACK_RELAY);
   for (const relayOrigin of relays) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 9000);
@@ -253,7 +255,7 @@ export default {
           () =>
             resolveEdgeWitSourcesWithRelayAndSharedCache({
               url,
-              relayEnv: env.WITANIME_RELAY_URL,
+              relayEnv: env.WITANIME_RELAY_URL || DEFAULT_VERCEL_FALLBACK_RELAY,
               localHandler: (effectiveUrl) => handleWitAnimeSourcesRequest(effectiveUrl),
             }),
           (res, body) => res.ok && isValidWitSourcesBody(body),
