@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: diynosk-witanime-relay
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "8080"

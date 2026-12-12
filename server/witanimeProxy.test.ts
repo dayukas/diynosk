@@ -1173,5 +1173,87 @@ test('witanimeEdgeHelper falls back to shared Firestore cache on HTTP 403 even w
   assert.equal(body.sources[0]?.url, 'https://mega.nz/embed/refreshFallback1');
 });
 
+test('witanimeEdgeHelper grants cold-start timeouts for free Render relays and iterates multi-origin relays safely', async () => {
+  const {
+    resolveRelayOrigins,
+    resolveRelayTimeoutMs,
+    resolveEdgeWitSourcesWithRelayAndSharedCache,
+  } = await import('./witanimeEdgeHelper');
+
+  assert.equal(resolveRelayTimeoutMs('https://diynosk-witanime-relay.onrender.com'), 26000);
+  assert.equal(resolveRelayTimeoutMs('https://user-space.hf.space'), 26000);
+  assert.equal(resolveRelayTimeoutMs('https://diynosk.vercel.app'), 9000);
+
+  assert.deepEqual(
+    resolveRelayOrigins(
+      'https://diynosk.ds-yukas.workers.dev, http://insecure.example.com, https://diynosk-witanime-relay.onrender.com, https://diynosk.vercel.app, https://diynosk.vercel.app/'
+    ),
+    ['https://diynosk-witanime-relay.onrender.com', 'https://diynosk.vercel.app']
+  );
+
+  const requestedUrls: string[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    requestedUrls.push(u);
+    if (u.startsWith('https://diynosk.vercel.app/')) {
+      return Response.json({
+        available: false,
+        slug: 'one-piece',
+        episode: 2,
+        watchUrl: 'https://witanime.site/watch/one-piece/2',
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        blockedByAntiBot: true,
+        statusCode: 403,
+      });
+    }
+    if (u.startsWith('https://diynosk-witanime-relay.onrender.com/')) {
+      return Response.json({
+        available: true,
+        slug: 'one-piece',
+        episode: 2,
+        watchUrl: 'https://witanime.site/watch/one-piece/2',
+        sources: [{ id: 'mega', label: 'Mega', url: 'https://mega.nz/embed/renderEp2', quality: 'FHD', mediaType: 'iframe' }],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  const resp = await resolveEdgeWitSourcesWithRelayAndSharedCache({
+    url: new URL('https://diynosk.ds-yukas.workers.dev/api/witanime/sources?title=One+Piece&format=TV&episode=2'),
+    relayEnv: 'https://diynosk.vercel.app, https://diynosk-witanime-relay.onrender.com',
+    fetchFn: mockFetch,
+    localHandler: async () =>
+      Response.json({
+        available: false,
+        slug: '',
+        episode: 2,
+        watchUrl: 'https://witanime.site',
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        blockedByAntiBot: true,
+        statusCode: 403,
+      }),
+  });
+
+  assert.equal(resp.status, 200);
+  const body = (await resp.json()) as { available: boolean; slug: string; sources: Array<{ url: string }> };
+  assert.equal(body.available, true);
+  assert.equal(body.slug, 'one-piece');
+  assert.equal(body.sources[0]?.url, 'https://mega.nz/embed/renderEp2');
+  assert.ok(requestedUrls.some((u) => u.startsWith('https://diynosk.vercel.app/')));
+  assert.ok(requestedUrls.some((u) => u.startsWith('https://diynosk-witanime-relay.onrender.com/')));
+  // Ensures slug harvested from failed first relay was forwarded to second relay
+  const renderCall = requestedUrls.find((u) => u.startsWith('https://diynosk-witanime-relay.onrender.com/'));
+  assert.ok(renderCall?.includes('slug=one-piece'));
+});
+
 
 

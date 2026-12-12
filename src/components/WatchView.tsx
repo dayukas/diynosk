@@ -187,6 +187,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const arabicForceRefreshRef = useRef(false);
   const arabicMirrorSwitchRef = useRef<AbortController | null>(null);
   const arabicResolvedSlugRef = useRef('');
+  const arabicAutoEnteredKeyRef = useRef('');
+  const arabicAutoSteppedKeyRef = useRef('');
+  const [arabicPendingFallbackKey, setArabicPendingFallbackKey] = useState('');
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -530,6 +533,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         ) {
           if (!disabledServerSetRef.current.has('arabic')) {
             witAutoFallbackKeyRef.current = episodeFallbackKey;
+            arabicAutoEnteredKeyRef.current = episodeFallbackKey;
             setWitPendingBlockFallbackKey('');
             setWitanimeEmbedUrl('');
             setWitanimeError('');
@@ -767,6 +771,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       arabicMirrorSwitchRef.current?.abort();
       arabicResolvedRef.current = { sig: '', slug: '' };
       arabicResolvedSlugRef.current = '';
+      setArabicPendingFallbackKey('');
       setArabicEmbedUrl('');
       setArabicError('');
       setArabicMirrors([]);
@@ -780,6 +785,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
     const forceRefresh = arabicForceRefreshRef.current;
     arabicForceRefreshRef.current = false;
+    const episodeFallbackKey = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+    const wasAutoEnteredFromWit =
+      !forceRefresh && arabicAutoEnteredKeyRef.current === episodeFallbackKey;
+    if (forceRefresh) {
+      arabicAutoEnteredKeyRef.current = '';
+      setArabicPendingFallbackKey('');
+    }
 
     const incomingArabicSlug =
       currentTitle.witanimeSlug &&
@@ -880,7 +892,33 @@ export const WatchView: React.FC<WatchViewProps> = ({
           );
           setArabicActiveMirrorId(primaryId);
           setArabicError('');
+          arabicAutoEnteredKeyRef.current = '';
+          setArabicPendingFallbackKey('');
           return;
+        }
+
+        if (wasAutoEnteredFromWit && arabicAutoSteppedKeyRef.current !== episodeFallbackKey) {
+          arabicAutoEnteredKeyRef.current = '';
+          const fallback = getNextPlayableFallbackSource(
+            currentTitle.kind,
+            'arabic',
+            [...disabledServerSetRef.current],
+            lockedTitleForUrlRef.current,
+            audioTrack
+          );
+          if (fallback) {
+            arabicAutoSteppedKeyRef.current = episodeFallbackKey;
+            setArabicPendingFallbackKey('');
+            setArabicEmbedUrl('');
+            setArabicError('');
+            setActiveSource(fallback.id);
+            setEmbedded(true);
+            setStallPromptDismissed(false);
+            onUpdateTitleStateRef.current((prev) => ({ ...prev, sourceProvider: fallback.id }));
+            onShowToastRef.current(`Arabic unavailable · Playing via ${fallback.info.label}`);
+            return;
+          }
+          setArabicPendingFallbackKey(episodeFallbackKey);
         }
 
         setArabicEmbedUrl('');
@@ -889,6 +927,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
       .catch(() => {
         if (!cancelled) {
           arabicResolvedRef.current = { sig: '', slug: '' };
+          if (wasAutoEnteredFromWit && arabicAutoSteppedKeyRef.current !== episodeFallbackKey) {
+            arabicAutoEnteredKeyRef.current = '';
+            const fallback = getNextPlayableFallbackSource(
+              currentTitle.kind,
+              'arabic',
+              [...disabledServerSetRef.current],
+              lockedTitleForUrlRef.current,
+              audioTrack
+            );
+            if (fallback) {
+              arabicAutoSteppedKeyRef.current = episodeFallbackKey;
+              setArabicPendingFallbackKey('');
+              setArabicEmbedUrl('');
+              setArabicError('');
+              setActiveSource(fallback.id);
+              setEmbedded(true);
+              setStallPromptDismissed(false);
+              onUpdateTitleStateRef.current((prev) => ({ ...prev, sourceProvider: fallback.id }));
+              onShowToastRef.current(`Arabic unavailable · Playing via ${fallback.info.label}`);
+              return;
+            }
+            setArabicPendingFallbackKey(episodeFallbackKey);
+          }
           setArabicEmbedUrl('');
           setArabicError('Could not reach Arabic stream resolver.');
         }
@@ -907,7 +968,47 @@ export const WatchView: React.FC<WatchViewProps> = ({
     currentTitle.season,
     currentTitle.episode,
     activeSource,
+    audioTrack,
+    titleIdentity,
     arabicRefreshNonce,
+  ]);
+
+  useEffect(() => {
+    const episodeFallbackKey = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+    if (
+      activeSource !== 'arabic' ||
+      arabicPendingFallbackKey !== episodeFallbackKey ||
+      arabicAutoSteppedKeyRef.current === episodeFallbackKey
+    ) {
+      return;
+    }
+    const fallback = getNextPlayableFallbackSource(
+      currentTitle.kind,
+      'arabic',
+      [...disabledServerSetRef.current],
+      lockedTitleForUrlRef.current,
+      audioTrack
+    );
+    if (!fallback) return;
+    arabicAutoSteppedKeyRef.current = episodeFallbackKey;
+    setArabicPendingFallbackKey('');
+    setArabicEmbedUrl('');
+    setArabicError('');
+    setActiveSource(fallback.id);
+    setEmbedded(true);
+    setStallPromptDismissed(false);
+    onUpdateTitleStateRef.current((prev) => ({ ...prev, sourceProvider: fallback.id }));
+    onShowToastRef.current(`Arabic unavailable · Playing via ${fallback.info.label}`);
+  }, [
+    activeSource,
+    arabicPendingFallbackKey,
+    titleIdentity,
+    currentTitle.kind,
+    currentTitle.anilistId,
+    currentTitle.tmdbId,
+    currentTitle.season,
+    currentTitle.episode,
+    audioTrack,
   ]);
 
   const handleSelectArabicMirror = useCallback(
@@ -3100,9 +3201,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
                               witAutoFallbackKeyRef.current = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
                               witanimeForceRefreshRef.current = true;
                               setWitanimeRefreshNonce((n) => n + 1);
-                            } else if (src === 'arabic' && activeSource === 'arabic') {
-                              arabicForceRefreshRef.current = true;
-                              setArabicRefreshNonce((n) => n + 1);
+                            } else if (src === 'arabic') {
+                              arabicAutoEnteredKeyRef.current = '';
+                              setArabicPendingFallbackKey('');
+                              if (activeSource === 'arabic') {
+                                arabicForceRefreshRef.current = true;
+                                setArabicRefreshNonce((n) => n + 1);
+                              }
                             }
                             setActiveSource(src);
                             setEmbedded(true);

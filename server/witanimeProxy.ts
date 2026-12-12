@@ -74,12 +74,12 @@ export interface WitAnimeStreamResult {
 }
 
 const BROWSER_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
 const COMMON_SEC_HEADERS: Record<string, string> = {
   'User-Agent': BROWSER_UA,
   'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
-  'Sec-Ch-Ua': '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
+  'Sec-Ch-Ua': '"Not:A-Brand";v="24", "Chromium";v="134", "Google Chrome";v="134"',
   'Sec-Ch-Ua-Mobile': '?0',
   'Sec-Ch-Ua-Platform': '"Windows"',
 };

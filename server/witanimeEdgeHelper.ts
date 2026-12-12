@@ -5,6 +5,22 @@ import {
 } from './witanimeCacheStore.ts';
 import type { WitAnimeStreamResult } from './witanimeProxy.ts';
 
+export function resolveRelayTimeoutMs(relayOrigin: string): number {
+  try {
+    const host = new URL(relayOrigin).hostname.toLowerCase();
+    if (
+      host.endsWith('.onrender.com') ||
+      host.endsWith('.hf.space') ||
+      host.endsWith('.leapcell.dev')
+    ) {
+      return 26000;
+    }
+  } catch {
+    // fallback to default timeout
+  }
+  return 9000;
+}
+
 export function resolveRelayOrigins(raw?: string): string[] {
   const parts = String(raw || '')
     .split(/[\s,;]+/)
@@ -144,7 +160,7 @@ export async function resolveEdgeWitSourcesWithRelayAndSharedCache(opts: {
 
   for (const relayOrigin of relays) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), resolveRelayTimeoutMs(relayOrigin));
     try {
       const relayUrl = new URL(`${relayOrigin}${url.pathname}${url.search}`);
       if (discoveredSlug && !relayUrl.searchParams.get('slug')) {

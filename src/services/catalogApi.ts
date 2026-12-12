@@ -829,25 +829,96 @@ function writePersistentWitStorage(key: string, data: unknown): void {
   }
 }
 
-function resolveClientWitRelayOrigin(): string {
+const prewarmedRelayAt = new Map<string, number>();
+
+function resolveClientWitRelayOrigins(): string[] {
   try {
     const parts = String((import.meta as any)?.env?.VITE_WITANIME_RELAY_URL || '')
       .split(/[\s,;]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const out: string[] = [];
+    const seen = new Set<string>();
     for (const raw of parts) {
       try {
         const u = new URL(raw);
-        if (u.protocol === 'https:' && !u.hostname.toLowerCase().endsWith('.workers.dev')) {
-          return u.origin;
+        if (u.protocol !== 'https:') continue;
+        const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (
+          !host ||
+          host === 'localhost' ||
+          host.endsWith('.local') ||
+          host.endsWith('.internal') ||
+          host.endsWith('.workers.dev') ||
+          /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+        ) {
+          continue;
+        }
+        if (!seen.has(u.origin)) {
+          seen.add(u.origin);
+          out.push(u.origin);
         }
       } catch {
         // ignore invalid relay entry
       }
     }
-    return '';
+    return out;
   } catch {
-    return '';
+    return [];
+  }
+}
+
+function resolveClientRelayTimeoutMs(relayOrigin: string): number {
+  try {
+    const host = new URL(relayOrigin).hostname.toLowerCase();
+    if (
+      host.endsWith('.onrender.com') ||
+      host.endsWith('.hf.space') ||
+      host.endsWith('.leapcell.dev')
+    ) {
+      return 38000;
+    }
+  } catch {
+    // fallback to default timeout
+  }
+  return 9500;
+}
+
+function prewarmWitAnimeRelays(): void {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+  const now = Date.now();
+  for (const origin of resolveClientWitRelayOrigins()) {
+    const lastWarm = prewarmedRelayAt.get(origin) || 0;
+    if (now - lastWarm < 8 * 60 * 1000) continue;
+    prewarmedRelayAt.set(origin, now);
+    void fetch(`${origin}/api/health`, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+    }).catch(() => {});
+  }
+}
+
+async function fetchRelayJsonWithTimeout<T = any>(
+  url: string,
+  origin: string,
+  signal?: AbortSignal
+): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), resolveClientRelayTimeoutMs(origin));
+  try {
+    return await apiJSON<T>(url, {}, controller.signal);
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', onParentAbort);
+    }
   }
 }
 
@@ -863,6 +934,8 @@ export async function fetchWitAnimeCatalog(
     cacheKey
   );
   if (cached && cached.items?.length) return cached;
+
+  prewarmWitAnimeRelays();
 
   const params = new URLSearchParams();
   if (cleanQuery) params.set('q', cleanQuery);
@@ -885,12 +958,17 @@ export async function fetchWitAnimeCatalog(
 
   let items = Array.isArray(data?.items) ? data.items : [];
   if (items.length === 0 && (data?.rateLimited || data?.statusCode === 403 || data?.statusCode === 401)) {
-    const relayOrigin = resolveClientWitRelayOrigin();
-    if (relayOrigin && !signal?.aborted) {
-      const relayData = await apiJSON<typeof data>(`${relayOrigin}/api/witanime/catalog${qs}`, {}, signal).catch(
-        () => null
-      );
-      if (relayData?.items?.length) items = relayData.items;
+    for (const relayOrigin of resolveClientWitRelayOrigins()) {
+      if (signal?.aborted) break;
+      const relayData = await fetchRelayJsonWithTimeout<typeof data>(
+        `${relayOrigin}/api/witanime/catalog${qs}`,
+        relayOrigin,
+        signal
+      ).catch(() => null);
+      if (relayData?.items?.length) {
+        items = relayData.items;
+        break;
+      }
     }
     if (items.length === 0 && !signal?.aborted) {
       const { fetchWitAnimeCatalogViaNativeBridge, hasWitAnimeNativeBridge } = await import(
@@ -1089,6 +1167,8 @@ export async function fetchWitAnimeSources(
     }
   }
 
+  prewarmWitAnimeRelays();
+
   const params = new URLSearchParams();
   if (mappedSlug || cleanSlug) params.set('slug', mappedSlug || cleanSlug);
   if (opts.title) params.set('title', opts.title);
@@ -1139,16 +1219,22 @@ export async function fetchWitAnimeSources(
   }
 
   if (!result.available && !signal?.aborted && (result.statusCode === 403 || result.statusCode === 401 || result.statusCode === 429 || result.statusCode === 502)) {
-    const relayOrigin = resolveClientWitRelayOrigin();
-    if (relayOrigin) {
-      const relayRes = await apiJSON<WitAnimeStreamResult>(
-        `${relayOrigin}/api/witanime/sources?${params.toString()}`,
-        {},
+    for (const relayOrigin of resolveClientWitRelayOrigins()) {
+      if (signal?.aborted) break;
+      const relayParams = new URLSearchParams(params);
+      if (result.slug && !relayParams.get('slug')) {
+        relayParams.set('slug', result.slug);
+      }
+      const relayRes = await fetchRelayJsonWithTimeout<WitAnimeStreamResult>(
+        `${relayOrigin}/api/witanime/sources?${relayParams.toString()}`,
+        relayOrigin,
         signal
       ).catch(() => null);
       if (relayRes?.available && relayRes.sources?.length && !isContaminatedWitPayload(relayRes)) {
         result = relayRes;
-      } else if (
+        break;
+      }
+      if (
         !result.slug &&
         relayRes?.slug &&
         !relayRes.slug.toLowerCase().startsWith('a4u--') &&

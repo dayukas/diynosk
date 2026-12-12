@@ -8,6 +8,7 @@ import {
   isValidWitSourcesBody,
   resolveEdgeWitSourcesWithRelayAndSharedCache,
   resolveRelayOrigins,
+  resolveRelayTimeoutMs,
 } from './server/witanimeEdgeHelper.ts';
 import {
   handleWitAnimeAnimeRequest,
@@ -39,7 +40,7 @@ async function fetchFromWitAnimeRelayOrLocal(
   const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL || DEFAULT_VERCEL_FALLBACK_RELAY);
   for (const relayOrigin of relays) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), resolveRelayTimeoutMs(relayOrigin));
     try {
       const target = `${relayOrigin}${url.pathname}${url.search}`;
       const relayed = await fetch(target, {
