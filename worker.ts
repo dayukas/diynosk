@@ -298,6 +298,19 @@ export default {
       }
     }
 
+    if (url.pathname.startsWith('/api/')) {
+      return Response.json(
+        { error: 'Method or API endpoint not supported.' },
+        {
+          status: request.method === 'GET' || request.method === 'OPTIONS' ? 404 : 405,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          },
+        }
+      );
+    }
+
     return env.ASSETS.fetch(request);
   },
 };

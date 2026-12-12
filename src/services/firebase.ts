@@ -759,9 +759,12 @@ export async function publishWitAnimeCacheFromResult(
   }
 
   const verifiedSlug = epPayload?.slug || safeResult.slug.trim().toLowerCase();
-  for (const title of titleCandidates.slice(0, 2)) {
+  const writtenSlugIds = new Set<string>();
+  for (const title of titleCandidates.slice(0, 4)) {
+    if (writtenSlugIds.size >= 3) break;
     const slugPayload = sanitizeWitSlugCachePayload(title, verifiedSlug, format);
-    if (!slugPayload) continue;
+    if (!slugPayload || writtenSlugIds.has(slugPayload.cacheId)) continue;
+    writtenSlugIds.add(slugPayload.cacheId);
     try {
       await setDoc(doc(db, 'witanime_cache', slugPayload.cacheId), {
         ...slugPayload,

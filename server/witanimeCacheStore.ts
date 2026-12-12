@@ -36,7 +36,7 @@ export function buildWitSlugCacheDocId(title: string, format = ''): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '');
   const raw = fmt ? `slug_${normTitle}_${fmt}` : `slug_${normTitle}`;
-  return raw.slice(0, 120);
+  return raw.slice(0, 124);
 }
 
 export function buildWitEpisodeCacheDocId(
@@ -53,11 +53,11 @@ export function buildWitEpisodeCacheDocId(
   if (!cleanSlug || cleanSlug.startsWith('a4u--') || cleanSlug.startsWith('risto--')) return '';
   const ep = Math.max(1, Math.min(5000, Math.floor(Number(episode) || 1)));
   const cleanTrack = track === 'dub' ? 'dub' : 'sub';
-  return `ep_${cleanSlug}__${ep}__${cleanTrack}`.slice(0, 128);
+  return `ep_${cleanSlug}__${ep}__${cleanTrack}`.slice(0, 124);
 }
 
 export function isValidWitCacheDocId(id: string): boolean {
-  return /^(?:ep|slug)_[a-z0-9][a-z0-9_-]{0,118}$/.test(String(id || '')) && id.length <= 128;
+  return /^(?:ep|slug)_[a-z0-9][a-z0-9_-]{0,118}$/.test(String(id || '')) && id.length <= 124;
 }
 
 export function isContaminatedWitStreamData(res: Partial<WitAnimeStreamResult> | null | undefined): boolean {
@@ -128,7 +128,9 @@ export function sanitizeWitCacheWritePayload(
 ): SanitizedWitCachePayload | null {
   if (!res || !res.available || isContaminatedWitStreamData(res)) return null;
   const slug = String(res.slug || '').trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]{0,119}$/.test(slug) || slug.startsWith('a4u--')) return null;
+  if (!/^[a-z0-9][a-z0-9-]{0,119}$/.test(slug) || slug.startsWith('a4u--') || slug.startsWith('risto--')) {
+    return null;
+  }
   const episode = Math.max(1, Math.min(5000, Math.floor(Number(res.episode) || 1)));
   const cleanTrack = track === 'dub' ? 'dub' : 'sub';
   const cacheId = buildWitEpisodeCacheDocId(slug, episode, cleanTrack);

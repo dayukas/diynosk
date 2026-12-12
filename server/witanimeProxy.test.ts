@@ -1071,4 +1071,107 @@ test('Arabic AR seamlessly falls back to standalone ristoanime.cc when animee4up
   }
 });
 
+test('witanimeEdgeHelper falls back to shared Firestore cache on HTTP 403 even when refresh=1, and doc IDs match 124-char rules limit', async () => {
+  const { resolveEdgeWitSourcesWithRelayAndSharedCache } = await import('./witanimeEdgeHelper');
+  const {
+    buildWitEpisodeCacheDocId,
+    buildWitSlugCacheDocId,
+    isValidWitCacheDocId,
+    sanitizeWitCacheWritePayload,
+  } = await import('./witanimeCacheStore');
+
+  const longEpId = buildWitEpisodeCacheDocId('a'.repeat(120), 4500, 'sub');
+  assert.ok(longEpId.length <= 124);
+  assert.equal(isValidWitCacheDocId(longEpId), true);
+
+  const longSlugId = buildWitSlugCacheDocId('Very Long Anime Title '.repeat(8), 'MOVIE');
+  assert.ok(longSlugId.length <= 124);
+  assert.equal(isValidWitCacheDocId(longSlugId), true);
+
+  assert.equal(
+    sanitizeWitCacheWritePayload(
+      {
+        available: true,
+        slug: 'risto--bad-slug',
+        episode: 1,
+        watchUrl: 'https://witanime.site/watch/risto--bad-slug/1',
+        sources: [{ id: 'mega', label: 'Mega', url: 'https://mega.nz/embed/abc', mediaType: 'iframe' }],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+      },
+      'sub'
+    ),
+    null
+  );
+
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (u.includes('/documents/witanime_cache/slug_one-piece_tv')) {
+      return Response.json({
+        fields: {
+          entryType: { stringValue: 'slug' },
+          slug: { stringValue: 'one-piece' },
+        },
+      });
+    }
+    if (u.includes('/documents/witanime_cache/ep_one-piece__1__sub')) {
+      return Response.json({
+        fields: {
+          entryType: { stringValue: 'episode' },
+          slug: { stringValue: 'one-piece' },
+          episode: { integerValue: '1' },
+          watchUrl: { stringValue: 'https://witanime.site/watch/one-piece/1' },
+          sources: {
+            arrayValue: {
+              values: [
+                {
+                  mapValue: {
+                    fields: {
+                      id: { stringValue: 'mega' },
+                      label: { stringValue: 'Mega' },
+                      url: { stringValue: 'https://mega.nz/embed/refreshFallback1' },
+                      quality: { stringValue: 'FHD' },
+                      mediaType: { stringValue: 'iframe' },
+                      referrerPolicy: { stringValue: 'no-referrer' },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          mirrors: { arrayValue: { values: [] } },
+          subtitleTracks: { arrayValue: { values: [] } },
+        },
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  const resp = await resolveEdgeWitSourcesWithRelayAndSharedCache({
+    url: new URL('https://diynosk.ds-yukas.workers.dev/api/witanime/sources?title=One+Piece&format=TV&episode=1&refresh=1'),
+    fetchFn: mockFetch,
+    localHandler: async () =>
+      Response.json({
+        available: false,
+        slug: '',
+        episode: 1,
+        watchUrl: 'https://witanime.site',
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        blockedByAntiBot: true,
+        statusCode: 403,
+      }),
+  });
+
+  assert.equal(resp.status, 200);
+  const body = (await resp.json()) as { available: boolean; slug: string; sources: Array<{ url: string }> };
+  assert.equal(body.available, true);
+  assert.equal(body.slug, 'one-piece');
+  assert.equal(body.sources[0]?.url, 'https://mega.nz/embed/refreshFallback1');
+});
+
+
 

@@ -665,7 +665,7 @@ public class MainActivity extends ComponentActivity {
                         ByteArrayOutputStream baos = new ByteArrayOutputStream();
                         byte[] buf = new byte[8192];
                         int total = 0;
-                        int maxBytes = 1048576;
+                        int maxBytes = 4194304;
                         int n;
                         while ((n = is.read(buf)) != -1) {
                             int remaining = maxBytes - total;

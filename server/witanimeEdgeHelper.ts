@@ -231,6 +231,36 @@ export async function resolveEdgeWitSourcesWithRelayAndSharedCache(opts: {
     return localRes;
   }
 
+  // 5. Even on explicit refresh=1, if live relays & local edge were blocked/unavailable,
+  // serve a verified shared Firestore entry rather than stranding the user on HTTP 403.
+  if (refresh) {
+    if (!discoveredSlug && titles.length > 0) {
+      discoveredSlug = await lookupSharedWitSlugFromTitles(titles, format, fetchFn);
+    }
+    if (discoveredSlug) {
+      const sharedFallback = await lookupSharedWitEpisode({
+        slug: discoveredSlug,
+        episode,
+        track,
+        prefer,
+        fetchFn,
+      });
+      if (
+        sharedFallback &&
+        sharedFallback.available &&
+        sharedFallback.sources.length > 0 &&
+        !isContaminatedWitStreamData(sharedFallback)
+      ) {
+        return Response.json(sharedFallback, {
+          headers: {
+            ...EDGE_CORS_HEADERS,
+            'Cache-Control': 'public, max-age=600',
+          },
+        });
+      }
+    }
+  }
+
   // If local execution also failed (e.g., Workers got 403 before even resolving slug)
   // and relay already gave us the canonical slug + detailed status, return that enriched failure
   if (lastRelayedFailure && discoveredSlug) {

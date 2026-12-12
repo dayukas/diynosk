@@ -390,7 +390,10 @@ export async function resolveWitAnimeViaNativeBridge(opts: {
   let slug = String(opts.slug || '')
     .trim()
     .replace(/^\/+|\/+$/g, '');
-  if (slug.startsWith('a4u--') || !/^[a-z0-9][a-z0-9-]*$/i.test(slug)) slug = '';
+  const slugLower = slug.toLowerCase();
+  if (slugLower.startsWith('a4u--') || slugLower.startsWith('risto--') || !/^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
+    slug = '';
+  }
 
   if (!slug && titles.length > 0) {
     for (const q of titles.slice(0, 3)) {

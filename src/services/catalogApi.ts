@@ -1134,7 +1134,15 @@ export async function fetchWitAnimeSources(
         );
         let sharedSlug = result.slug || mappedSlug || cleanSlug;
         if (!sharedSlug) {
-          const allTitles = [opts.title || '', ...(opts.titles || [])].filter(Boolean);
+          const seenTitleNorms = new Set<string>();
+          const allTitles = [opts.title || '', ...(opts.titles || [])]
+            .map((t) => String(t || '').trim())
+            .filter((t) => {
+              const norm = witTitleCacheKey(t);
+              if (!norm || seenTitleNorms.has(norm)) return false;
+              seenTitleNorms.add(norm);
+              return true;
+            });
           sharedSlug = await lookupSharedWitSlugFromTitles(allTitles, opts.format || '');
         }
         if (sharedSlug) {
@@ -1237,7 +1245,15 @@ export async function fetchWitAnimeSources(
         writePersistentWitStorage(primaryStorageKey, toPersist);
       }
       // Best-effort publish to shared WitAnime Firestore cache when signed in as owner/helper
-      const titleList = [opts.title || '', ...(opts.titles || [])].filter(Boolean);
+      const seenTitleNorms = new Set<string>();
+      const titleList = [opts.title || '', ...(opts.titles || [])]
+        .map((t) => String(t || '').trim())
+        .filter((t) => {
+          const norm = witTitleCacheKey(t);
+          if (!norm || seenTitleNorms.has(norm)) return false;
+          seenTitleNorms.add(norm);
+          return true;
+        });
       void import('./firebase')
         .then((fb) => fb.publishWitAnimeCacheFromResult(toPersist, track, titleList, opts.format || ''))
         .catch(() => {});
