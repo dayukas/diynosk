@@ -1381,36 +1381,49 @@ export async function fetchArabicAnimeSources(
     slug?: string;
     title?: string;
     titles?: string[];
+    kind?: MediaKind;
     format?: string;
+    season?: number;
     episode?: number;
+    year?: string;
     prefer?: string;
     refresh?: boolean;
   },
   signal?: AbortSignal
 ): Promise<WitAnimeStreamResult> {
+  const kind: MediaKind = opts.kind === 'Film' || opts.kind === 'Series' ? opts.kind : 'Anime';
+  const season = Math.max(1, Number(opts.season) || 1);
   const episode = Math.max(1, Number(opts.episode) || 1);
   const cleanSlug = String(opts.slug || '').trim();
-  const arabicSlug = cleanSlug.startsWith('a4u--') || cleanSlug.startsWith('risto--') ? cleanSlug : '';
+  const arabicSlug =
+    cleanSlug.startsWith('a4u--') || cleanSlug.startsWith('risto--') || cleanSlug.startsWith('myseed--')
+      ? cleanSlug
+      : '';
   const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
   const mappedSlug =
     arabicSlug ||
     (titleNorm
       ? readPersistentWitStorage<string>(
-          `diynosk-ar-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
+          `diynosk-ar-slug-v1:${kind}:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
           1000 * 60 * 60 * 24 * 30
         ) || ''
       : '');
 
+  const epKeyPart = kind === 'Series' ? `${season}x${episode}` : String(episode);
   const primaryStorageKey = mappedSlug
-    ? `diynosk-ar-src-v1:slug:${mappedSlug}::${episode}`
+    ? `diynosk-ar-src-v1:${kind}:slug:${mappedSlug}::${epKeyPart}`
     : titleNorm
-      ? `diynosk-ar-src-v1:title:${titleNorm}::${episode}`
+      ? `diynosk-ar-src-v1:${kind}:title:${titleNorm}::${epKeyPart}`
       : '';
+  const cacheMaxAgeMs =
+    kind === 'Film' || kind === 'Series' || mappedSlug.startsWith('myseed--')
+      ? 1000 * 60 * 8
+      : 1000 * 60 * 60 * 24 * 7;
 
   if (!opts.refresh && primaryStorageKey) {
     const stored = readPersistentWitStorage<WitAnimeStreamResult>(
       primaryStorageKey,
-      1000 * 60 * 60 * 24 * 7
+      cacheMaxAgeMs
     );
     if (stored && stored.available && Array.isArray(stored.sources) && stored.sources.length > 0) {
       if (!opts.prefer) {
@@ -1447,7 +1460,10 @@ export async function fetchArabicAnimeSources(
       if (t) params.append('titles', t);
     }
   }
+  params.set('kind', kind);
   if (opts.format) params.set('format', opts.format);
+  if (opts.year) params.set('year', opts.year);
+  if (kind === 'Series') params.set('season', String(season));
   params.set('episode', String(episode));
   if (opts.prefer) params.set('prefer', opts.prefer);
   if (opts.refresh) params.set('refresh', '1');
@@ -1461,7 +1477,7 @@ export async function fetchArabicAnimeSources(
       available: false,
       slug: mappedSlug,
       episode,
-      watchUrl: 'https://animee4up.com',
+      watchUrl: kind === 'Anime' ? 'https://animee4up.com' : 'https://myseed.sbs',
       sources: [],
       mirrors: [],
       downloads: [],
@@ -1473,19 +1489,19 @@ export async function fetchArabicAnimeSources(
 
   if (result.slug && titleNorm) {
     writePersistentWitStorage(
-      `diynosk-ar-slug-v1:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
+      `diynosk-ar-slug-v1:${kind}:${titleNorm}:${String(opts.format || '').toUpperCase()}`,
       result.slug
     );
   }
 
   if (result.available && Array.isArray(result.sources) && result.sources.length > 0) {
     const resolvedKey = result.slug
-      ? `diynosk-ar-src-v1:slug:${result.slug}::${episode}`
+      ? `diynosk-ar-src-v1:${kind}:slug:${result.slug}::${epKeyPart}`
       : primaryStorageKey;
     if (resolvedKey) {
       const prev = opts.refresh
         ? null
-        : readPersistentWitStorage<WitAnimeStreamResult>(resolvedKey, 1000 * 60 * 60 * 24 * 30);
+        : readPersistentWitStorage<WitAnimeStreamResult>(resolvedKey, cacheMaxAgeMs);
       const mergedMirrors = (result.mirrors || prev?.mirrors || []).map((m) => {
         if (m.url) return m;
         const fromSource = result.sources.find((s) => s.id === m.id && s.url);
@@ -1547,11 +1563,13 @@ export async function resolveAniListForTitle(
 export async function searchCatalog(
   query: string,
   filter: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { includeWitAnime?: boolean }
 ): Promise<{ items: MediaItem[]; warnings: string; providerSummary: string }> {
   const typeFilter = ['Film', 'Series', 'Anime'].includes(filter) ? filter : 'All';
   const wantsTMDB = typeFilter !== 'Anime';
   const wantsAnime = typeFilter === 'All' || typeFilter === 'Anime';
+  const includeWitAnime = options?.includeWitAnime !== false;
 
   const tmdbPromise = wantsTMDB
     ? searchTMDB(query, typeFilter, signal)
@@ -1568,7 +1586,7 @@ export async function searchCatalog(
       }))
     : Promise.resolve({ items: [] as MediaItem[], source: '', aniError: '', jikanError: '' });
 
-  const witanimePromise = wantsAnime
+  const witanimePromise = wantsAnime && includeWitAnime
     ? fetchWitAnimeCatalog(query, 1, signal)
         .then((res) => (res.items || []).map(normalizeWitAnimeCatalogEntry))
         .catch(() => [] as MediaItem[])
@@ -1623,10 +1641,14 @@ export async function searchCatalog(
   const providerSummary = finalItems.length
     ? foundSources.join(' + ')
     : typeFilter === 'Anime'
-      ? 'AniList + WitAnime'
+      ? includeWitAnime
+        ? 'AniList + WitAnime'
+        : 'AniList'
       : typeFilter === 'Film' || typeFilter === 'Series'
         ? 'TMDB'
-        : 'TMDB + AniList + WitAnime';
+        : includeWitAnime
+          ? 'TMDB + AniList + WitAnime'
+          : 'TMDB + AniList';
 
   return { items: finalItems, warnings: errors.join(' '), providerSummary };
 }

@@ -283,6 +283,7 @@ export default function App() {
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [siteConfig, setSiteConfig] = useState<SiteConfigSettings>(() => loadCachedSiteConfig() || DEFAULT_SITE_CONFIG);
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+  const isWitAnimeEnabled = !(siteConfig.disabledServers || []).includes('witanime');
   const isOwner = useMemo(() => hasDashboardAccess(user), [user]);
   const dashboardMeta = useMemo(() => getDashboardMeta(user), [user]);
   const isOwnerRef = useRef(isOwner);
@@ -560,15 +561,21 @@ export default function App() {
     setSearchHasWarning(false);
     setSearchStatusMsg(
       searchType === 'Anime'
-        ? 'Searching AniList & WitAnime…'
+        ? isWitAnimeEnabled
+          ? 'Searching AniList & WitAnime…'
+          : 'Searching AniList…'
         : searchType === 'Film' || searchType === 'Series'
           ? 'Searching TMDB…'
-          : 'Searching TMDB, AniList & WitAnime…'
+          : isWitAnimeEnabled
+            ? 'Searching TMDB, AniList & WitAnime…'
+            : 'Searching TMDB & AniList…'
     );
 
     const timer = window.setTimeout(async () => {
       try {
-        const { items, warnings, providerSummary } = await searchCatalog(query, searchType, controller.signal);
+        const { items, warnings, providerSummary } = await searchCatalog(query, searchType, controller.signal, {
+          includeWitAnime: isWitAnimeEnabled,
+        });
         if (controller.signal.aborted) return;
         rememberTitles(items);
         setSearchItems(items);
@@ -592,7 +599,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery, searchType, rememberTitles]);
+  }, [searchQuery, searchType, rememberTitles, isWitAnimeEnabled]);
 
   // Featured carousel queue (mix of Trending, Top Rated, Airing Now, and Coming Soon)
   const featuredItems = useMemo(() => {
@@ -1650,7 +1657,7 @@ export default function App() {
       const disabled = new Set(siteConfig.disabledServers || []);
       const preferredDefault: PlayerSourceId =
         item.kind === 'Anime'
-          ? siteConfig.defaultAnimeServer || 'witanime'
+          ? siteConfig.defaultAnimeServer || 'arabic'
           : siteConfig.defaultFilmServer || 'vidy';
       const savedProvider = saved?.provider && !disabled.has(saved.provider as PlayerSourceId)
         ? (saved.provider as PlayerSourceId)
@@ -3961,7 +3968,16 @@ export default function App() {
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-white/[0.05]">
               <p className="text-[11px] text-[#6d686a]">
-                Live catalogue powered by TMDB, AniList & WitAnime · Players: WitAnime, Arabic, Vidy, VidRift, VidLink, VidSrc.su, VidFast, VidNest, VidCloud, AnimePahe, VidRock, VidSrc, VidZee, VidPrime
+                Live catalogue powered by {isWitAnimeEnabled ? 'TMDB, AniList & WitAnime' : 'TMDB & AniList'} · Players:{' '}
+                {ALL_PLAYER_SERVERS.filter(
+                  (srv) =>
+                    !(siteConfig.disabledServers || []).includes(srv.id) &&
+                    srv.id !== 'direct' &&
+                    srv.id !== 'animeembed' &&
+                    srv.id !== 'megavid'
+                )
+                  .map((srv) => srv.label)
+                  .join(', ')}
               </p>
 
               <div className="group/sig inline-flex items-center gap-2.5 self-start sm:self-auto shrink-0 select-none">

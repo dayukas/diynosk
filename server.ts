@@ -2,6 +2,8 @@ import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import dotenv from 'dotenv';
 import { handleArabicAnimeSourcesRequest } from './server/anime4upFallback.ts';
 import { handleDirectStreamsRequest } from './server/directProviders.ts';
@@ -22,10 +24,31 @@ const httpServer = http.createServer(app);
 async function sendWebResponse(res: express.Response, webRes: Response) {
   res.status(webRes.status);
   webRes.headers.forEach((value, key) => {
+    // Strip hop-by-hop headers when re-streaming via Node/Express
+    const lower = key.toLowerCase();
+    if (lower === 'transfer-encoding' || lower === 'connection') return;
     res.setHeader(key, value);
   });
-  const buf = Buffer.from(await webRes.arrayBuffer());
-  res.send(buf);
+  if (!webRes.body) {
+    res.end();
+    return;
+  }
+  const nodeStream = Readable.fromWeb(webRes.body as unknown as NodeWebReadableStream);
+  const cleanup = () => {
+    if (!res.writableEnded) {
+      nodeStream.destroy();
+      void webRes.body?.cancel().catch(() => {});
+    }
+  };
+  res.once('close', cleanup);
+  nodeStream.once('error', () => {
+    if (!res.headersSent) {
+      res.status(502);
+    }
+    res.end();
+  });
+  res.flushHeaders();
+  nodeStream.pipe(res);
 }
 
 function parseLocalRequestUrl(req: express.Request): URL | null {

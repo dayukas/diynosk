@@ -30,11 +30,14 @@ export const PLAYER_SOURCE_ORDER: readonly PlayerSourceId[] = [
   'vidrift',
   'vidlink',
   'vidsrcsu',
+  'vidcore',
+  'cinesrc',
   'vidfast',
   'vidnest',
   'vidcloud',
   'animepahe',
   'vidrock',
+  'twoembed',
   'vidsrc',
   'vidzee',
   'vidprime',
@@ -45,12 +48,15 @@ export function isSourceVisibleForKind(
   kind: CurrentPlayerTitle['kind']
 ): boolean {
   const filmSeriesOnly =
-    src === 'vidfast' || src === 'vidzee' || src === 'vidrock' || src === 'vidprime';
+    src === 'vidfast' ||
+    src === 'vidzee' ||
+    src === 'vidrock' ||
+    src === 'vidprime' ||
+    src === 'twoembed';
   const animeOnly =
     src === 'vidcloud' ||
     src === 'animepahe' ||
     src === 'witanime' ||
-    src === 'arabic' ||
     src === 'animeembed' ||
     src === 'megavid';
   if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
@@ -92,7 +98,7 @@ export function isAsyncAnimeServerForKind(
   src: PlayerSourceId,
   kind: CurrentPlayerTitle['kind']
 ): boolean {
-  return kind === 'Anime' && (src === 'witanime' || src === 'arabic');
+  return src === 'arabic' || (kind === 'Anime' && src === 'witanime');
 }
 
 export function getNextPlayableFallbackSource(
@@ -608,10 +614,117 @@ export function getPlayerSourceInfo(
     };
   }
 
-  if (provider === 'arabic') {
-    if (currentTitle.kind !== 'Anime') {
-      return { label: 'Arabic', url: '', reason: 'Arabic stream server is available for anime only.' };
+  if (provider === 'vidcore') {
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidCore',
+            url: `https://vidcore.org/embed/movie/${apiId}?theme=E11D48&autoplay=false`,
+          }
+        : { label: 'VidCore', url: '', reason: 'VidCore requires a TMDB movie ID.' };
     }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'VidCore',
+            url: `https://vidcore.org/embed/tv/${apiId}/${season}/${episode}?theme=E11D48&autoplay=false`,
+          }
+        : { label: 'VidCore', url: '', reason: 'VidCore requires a TMDB series ID.' };
+    }
+    if (currentTitle.kind === 'Anime') {
+      const tmdbId = String(currentTitle.tmdbId || '').trim();
+      if (!numeric(tmdbId)) {
+        return {
+          label: 'VidCore',
+          url: '',
+          reason: 'Matching TMDB entry for VidCore…',
+        };
+      }
+      const isTmdbMovie =
+        currentTitle.tmdbMediaType === 'movie' || currentTitle.format === 'MOVIE';
+      if (isTmdbMovie) {
+        return {
+          label: 'VidCore',
+          url: `https://vidcore.org/embed/movie/${tmdbId}?theme=E11D48&autoplay=false`,
+        };
+      }
+      const mappedSeason = String(Math.max(1, Number(currentTitle.tmdbSeason) || 1));
+      const mappedEp = String(
+        Math.max(1, Number(episode) + (Number(currentTitle.tmdbEpisodeOffset) || 0))
+      );
+      return {
+        label: 'VidCore',
+        url: `https://vidcore.org/embed/tv/${tmdbId}/${mappedSeason}/${mappedEp}?theme=E11D48&autoplay=false`,
+      };
+    }
+  }
+
+  if (provider === 'cinesrc') {
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'CineSrc',
+            url: `https://cinesrc.st/embed/movie/${apiId}`,
+          }
+        : { label: 'CineSrc', url: '', reason: 'CineSrc requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: 'CineSrc',
+            url: `https://cinesrc.st/embed/tv/${apiId}?s=${season}&e=${episode}`,
+          }
+        : { label: 'CineSrc', url: '', reason: 'CineSrc requires a TMDB series ID.' };
+    }
+    if (currentTitle.kind === 'Anime') {
+      const tmdbId = String(currentTitle.tmdbId || '').trim();
+      if (!numeric(tmdbId)) {
+        return {
+          label: 'CineSrc',
+          url: '',
+          reason: 'Matching TMDB entry for CineSrc…',
+        };
+      }
+      const isTmdbMovie =
+        currentTitle.tmdbMediaType === 'movie' || currentTitle.format === 'MOVIE';
+      if (isTmdbMovie) {
+        return {
+          label: 'CineSrc',
+          url: `https://cinesrc.st/embed/movie/${tmdbId}`,
+        };
+      }
+      const mappedSeason = String(Math.max(1, Number(currentTitle.tmdbSeason) || 1));
+      const mappedEp = String(
+        Math.max(1, Number(episode) + (Number(currentTitle.tmdbEpisodeOffset) || 0))
+      );
+      return {
+        label: 'CineSrc',
+        url: `https://cinesrc.st/embed/tv/${tmdbId}?s=${mappedSeason}&e=${mappedEp}`,
+      };
+    }
+  }
+
+  if (provider === 'twoembed') {
+    if (currentTitle.kind === 'Film') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: '2Embed',
+            url: `https://www.2embed.cc/embed/${apiId}`,
+          }
+        : { label: '2Embed', url: '', reason: '2Embed requires a TMDB movie ID.' };
+    }
+    if (currentTitle.kind === 'Series') {
+      return currentTitle.source === 'TMDB' && numeric(apiId)
+        ? {
+            label: '2Embed',
+            url: `https://www.2embed.cc/embedtv/${apiId}&s=${season}&e=${episode}`,
+          }
+        : { label: '2Embed', url: '', reason: '2Embed requires a TMDB series ID.' };
+    }
+    return { label: '2Embed', url: '', reason: '2Embed is available for films and series only.' };
+  }
+
+  if (provider === 'arabic') {
     const embedUrl = String(options?.arabicEmbedUrl || '').trim();
     if (embedUrl) {
       return {
@@ -626,7 +739,11 @@ export function getPlayerSourceInfo(
       label: 'Arabic',
       url: '',
       subtitleMode: 'arabic_auto',
-      reason: options?.arabicError || 'Loading Arabic anime stream sources…',
+      reason:
+        options?.arabicError ||
+        (currentTitle.kind === 'Anime'
+          ? 'Loading Arabic anime stream sources…'
+          : 'Loading Arabic movie & series stream sources…'),
     };
   }
 

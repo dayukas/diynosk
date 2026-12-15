@@ -9,13 +9,18 @@ import {
   type WitAnimeResolvedSource,
   type WitAnimeStreamResult,
 } from './witanimeProxy.ts';
+import { buildMediaProxyPath } from './mediaProxy.ts';
+import {
+  resetArabicFilmCachesForTests,
+  resolveArabicFilmSeriesSources,
+} from './arabicFilms.ts';
 
 export const ANIME4UP_BASE_URL = 'https://animee4up.com';
 export const RISTOANIME_BASE_URL = 'https://ristoanime.cc';
 
 const A4U_HEADERS: Record<string, string> = {
   'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
 };
@@ -25,6 +30,7 @@ const slugCache = new Map<string, { expiresAt: number; slug: string }>();
 const detailCache = new Map<string, { expiresAt: number; detail: WitAnimeDetail }>();
 const episodeHtmlCache = new Map<string, { expiresAt: number; html: string; epUrl: string }>();
 const resolvedMirrorCache = new Map<string, { expiresAt: number; source: WitAnimeResolvedSource }>();
+const directExtractCache = new Map<string, { expiresAt: number; value: unknown }>();
 const arabicResultCache = new Map<string, { expiresAt: number; result: WitAnimeStreamResult }>();
 const inFlightArabicSources = new Map<string, Promise<WitAnimeStreamResult>>();
 
@@ -34,7 +40,9 @@ export function resetAnime4upMemoryCachesForTests(): void {
   detailCache.clear();
   episodeHtmlCache.clear();
   resolvedMirrorCache.clear();
+  directExtractCache.clear();
   arabicResultCache.clear();
+  resetArabicFilmCachesForTests();
 }
 
 function pruneCache<T extends { expiresAt: number }>(map: Map<string, T>, maxEntries: number): void {
@@ -123,6 +131,453 @@ function isEmbeddableStreamUrl(rawUrl: string): boolean {
     return !isDisallowedHost(u.hostname);
   } catch {
     return false;
+  }
+}
+
+function normalizeStreamUrl(rawUrl: string): string {
+  const clean = decodeHtml(String(rawUrl || '').trim());
+  if (!clean) return '';
+  const withProto = clean.startsWith('//') ? `https:${clean}` : clean;
+  return isEmbeddableStreamUrl(withProto) ? withProto : '';
+}
+
+function encodePackerToken(index: number, radix: number): string {
+  const first = index < radix ? '' : encodePackerToken(Math.floor(index / radix), radix);
+  const rem = index % radix;
+  const tail = rem > 35 ? String.fromCharCode(rem + 29) : rem.toString(36);
+  return first + tail;
+}
+
+function unescapeJsString(raw: string): string {
+  return String(raw || '')
+    .replace(/\\([\\'"/bfnrt])/g, (_m, ch: string) => {
+      if (ch === 'n') return '\n';
+      if (ch === 'r') return '\r';
+      if (ch === 't') return '\t';
+      if (ch === 'b') return '\b';
+      if (ch === 'f') return '\f';
+      return ch;
+    })
+    .replace(/\\x([0-9a-f]{2})/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\u([0-9a-f]{4})/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+export function unpackPackerScripts(html: string): string[] {
+  const out: string[] = [];
+  const packerRe =
+    /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\((['"])((?:\\.|(?!\1).)*)\1,\s*(\d+),\s*(\d+),\s*(['"])((?:\\.|(?!\5).)*)\5\.split\(['"]\|['"]\)/g;
+
+  const unpackPass = (input: string): string[] => {
+    const passResults: string[] = [];
+    let match: RegExpExecArray | null;
+    packerRe.lastIndex = 0;
+    while ((match = packerRe.exec(input)) !== null) {
+      const payload = unescapeJsString(match[2] || '');
+      const radix = Math.max(2, Math.min(62, Number(match[3]) || 36));
+      const count = Math.max(0, Math.min(10000, Number(match[4]) || 0));
+      const words = unescapeJsString(match[6] || '').split('|');
+      if (!payload || words.length === 0) continue;
+
+      const dict: Record<string, string> = Object.create(null);
+      const limit = Math.min(count, words.length);
+      for (let i = 0; i < limit; i++) {
+        if (words[i]) {
+          dict[encodePackerToken(i, radix)] = words[i];
+        }
+      }
+
+      const decoded = payload.replace(/\b[0-9a-zA-Z_]+\b/g, (tok) => dict[tok] ?? tok);
+      passResults.push(decoded);
+    }
+    return passResults;
+  };
+
+  let frontier = unpackPass(html);
+  for (let depth = 0; depth < 3 && frontier.length > 0; depth++) {
+    const nextFrontier: string[] = [];
+    for (const block of frontier) {
+      out.push(block);
+      const nested = unpackPass(block);
+      if (nested.length > 0) nextFrontier.push(...nested);
+    }
+    frontier = nextFrontier;
+  }
+
+  return out;
+}
+
+function getDirectCache<T>(key: string): T | undefined {
+  const hit = directExtractCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.value as T;
+  }
+  if (hit) directExtractCache.delete(key);
+  return undefined;
+}
+
+function setDirectCache<T>(key: string, value: T, ttlMs = 15 * 60 * 1000): void {
+  directExtractCache.set(key, { expiresAt: Date.now() + ttlMs, value });
+  pruneCache(directExtractCache, 400);
+}
+
+export async function extractLuluStreamHls(rawUrl: string): Promise<string> {
+  const cleanUrl = normalizeStreamUrl(rawUrl);
+  if (!cleanUrl) return '';
+  const cacheKey = `lulu::${cleanUrl}`;
+  const cached = getDirectCache<string>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          'User-Agent': A4U_HEADERS['User-Agent'],
+          Accept: '*/*',
+          Referer: 'https://megamax.me/',
+        },
+      },
+      5500
+    );
+    if (!res.ok) return '';
+    const html = await res.text();
+    const candidates = [html, ...unpackPackerScripts(html)];
+    for (const src of candidates) {
+      const m =
+        src.match(/file\s*:\s*["'](https?:\/\/[^"']+\.m3u8[^"']*)["']/i) ||
+        src.match(/(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i);
+      const hlsUrl = normalizeStreamUrl(m?.[1] || '');
+      if (hlsUrl) {
+        setDirectCache(cacheKey, hlsUrl);
+        return hlsUrl;
+      }
+    }
+  } catch {
+    // fallback cleanly
+  }
+  return '';
+}
+
+export async function extractMixDropMp4(rawUrl: string): Promise<string> {
+  const cleanUrl = normalizeStreamUrl(rawUrl);
+  if (!cleanUrl) return '';
+  const cacheKey = `mixdrop::${cleanUrl}`;
+  const cached = getDirectCache<string>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          'User-Agent': A4U_HEADERS['User-Agent'],
+          Accept: '*/*',
+          Referer: 'https://megamax.me/',
+        },
+      },
+      5500
+    );
+    if (!res.ok) return '';
+    const html = await res.text();
+    const candidates = [...unpackPackerScripts(html), html];
+    for (const src of candidates) {
+      const m =
+        src.match(/MDCore\.wurl\s*=\s*["']((?:https?:)?\/\/[^"']+)["']/i) ||
+        src.match(/\bwurl\s*=\s*["']((?:https?:)?\/\/[^"']+)["']/i);
+      const mp4Url = normalizeStreamUrl(m?.[1] || '');
+      if (mp4Url && /\.(mp4|m4v|webm)(\?|#|$)/i.test(mp4Url)) {
+        setDirectCache(cacheKey, mp4Url);
+        return mp4Url;
+      }
+    }
+  } catch {
+    // fallback cleanly
+  }
+  return '';
+}
+
+export async function extractUqloadHls(
+  embedUrl: string
+): Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }> {
+  const cleanUrl = normalizeStreamUrl(embedUrl);
+  if (!cleanUrl) return { dead: false, directUrl: '', mediaType: 'iframe' };
+  const cacheKey = `uqload::${cleanUrl}`;
+  const cached = getDirectCache<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const parseUqloadHtml = (html: string): { dead: boolean; directUrl: string } => {
+    if (/File was deleted|File Not Found|Video not found|This video has been removed|no longer available/i.test(html)) {
+      return { dead: true, directUrl: '' };
+    }
+    const candidates = [...unpackPackerScripts(html), html];
+    for (const src of candidates) {
+      const m =
+        src.match(/sources\s*:\s*\[\s*["'](https?:\/\/[^"']+\.(?:m3u8|mp4)[^"']*)["']/i) ||
+        src.match(/(https?:\/\/[^"'\s<>]+\/hls2?\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i) ||
+        src.match(/(https?:\/\/[^"'\s<>]+\/v\.mp4(?:\?[^"'\s<>]*)?)/i);
+      const directUrl = normalizeStreamUrl(m?.[1] || '');
+      if (directUrl) {
+        return { dead: false, directUrl };
+      }
+    }
+    return { dead: false, directUrl: '' };
+  };
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: `${ANIME4UP_BASE_URL}/`,
+        },
+      },
+      5500
+    );
+    const resolvedUrl = normalizeStreamUrl(res.url || cleanUrl) || cleanUrl;
+    if (res.ok) {
+      const html = await res.text();
+      const parsed = parseUqloadHtml(html);
+      if (parsed.dead) {
+        const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+        setDirectCache(cacheKey, deadOutcome, 30 * 60 * 1000);
+        return deadOutcome;
+      }
+      if (parsed.directUrl) {
+        const outcome = { dead: false, directUrl: parsed.directUrl, mediaType: 'video' as const };
+        setDirectCache(cacheKey, outcome);
+        return outcome;
+      }
+    }
+
+    // Uqload /e/<id> serves a click-to-play stub without sources; /embed-<id>.html holds the player manifest.
+    const eMatch = resolvedUrl.match(/^(https:\/\/[^/]+)\/e\/([a-z0-9_-]+)(?:\/|\?.*)?$/i);
+    if (eMatch) {
+      const embedPageUrl = `${eMatch[1]}/embed-${eMatch[2]}.html`;
+      const embedRes = await fetchWithTimeout(
+        embedPageUrl,
+        {
+          headers: {
+            ...A4U_HEADERS,
+            Referer: resolvedUrl,
+          },
+        },
+        5500
+      );
+      if (embedRes.ok) {
+        const embedHtml = await embedRes.text();
+        const parsed = parseUqloadHtml(embedHtml);
+        if (parsed.dead) {
+          const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+          setDirectCache(cacheKey, deadOutcome, 30 * 60 * 1000);
+          return deadOutcome;
+        }
+        if (parsed.directUrl) {
+          const outcome = { dead: false, directUrl: parsed.directUrl, mediaType: 'video' as const };
+          setDirectCache(cacheKey, outcome);
+          return outcome;
+        }
+      }
+    }
+  } catch {
+    // keep iframe fallback on network error
+  }
+  return { dead: false, directUrl: '', mediaType: 'iframe' };
+}
+
+export async function isMp4uploadDead(embedUrl: string): Promise<boolean> {
+  const cleanUrl = normalizeStreamUrl(embedUrl);
+  if (!cleanUrl) return false;
+  const cacheKey = `mp4dead::${cleanUrl}`;
+  const cached = getDirectCache<boolean>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: `${ANIME4UP_BASE_URL}/`,
+        },
+      },
+      4500
+    );
+    if (res.status === 410) {
+      setDirectCache(cacheKey, true, 30 * 60 * 1000);
+      return true;
+    }
+    if (!res.ok) return false;
+    const html = await res.text();
+    const dead =
+      /<title>\s*Video removed\s*<\/title>/i.test(html) ||
+      /File was deleted|This video has left the building|Video not found|This video has been removed/i.test(html);
+    setDirectCache(cacheKey, dead, dead ? 30 * 60 * 1000 : 10 * 60 * 1000);
+    return dead;
+  } catch {
+    return false;
+  }
+}
+
+function mapTierQualityLabel(rawLabel: string, fallbackQuality: string): { label: string; score: number } {
+  const upper = String(rawLabel || '').toUpperCase();
+  const pxMatch = upper.match(/(\d{3,4})P/);
+  const px = pxMatch ? Number(pxMatch[1]) : 0;
+  if (px >= 2160 || upper.includes('4K')) return { label: '4K', score: 2160 };
+  if (px >= 1080 || upper.includes('FHD')) return { label: 'FHD', score: 1080 };
+  if (px >= 720 || upper.includes('HD')) return { label: 'HD', score: 720 };
+  if (px > 0 || upper.includes('SD')) return { label: 'SD', score: px || 480 };
+  return { label: fallbackQuality || 'HD', score: 700 };
+}
+
+interface MegaMaxStreamTier {
+  label?: string;
+  mirrors?: Array<{ driver?: string; link?: string }>;
+}
+
+export async function unwrapMegaMaxDirectStreams(
+  iframeUrl: string,
+  serverId: string,
+  serverLabel: string,
+  fallbackQuality: string
+): Promise<WitAnimeResolvedSource[]> {
+  const cleanUrl = normalizeStreamUrl(iframeUrl);
+  if (!cleanUrl) return [];
+  const cacheKey = `megamax::${serverId}::${cleanUrl}`;
+  const cached = getDirectCache<WitAnimeResolvedSource[]>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const pageRes = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: `${ANIME4UP_BASE_URL}/`,
+        },
+      },
+      5500
+    );
+    if (!pageRes.ok) return [];
+    const html = await pageRes.text();
+    const scriptJsonMatch = html.match(/<script[^>]*data-page=["']app["'][^>]*>([\s\S]*?)<\/script>/i);
+    const attrJsonMatch =
+      html.match(/id=["']app["'][^>]*data-page=["']([^"']+)["']/i) ||
+      html.match(/data-page=["'](\{[^"']+\}|&quot;[^"']+)["']/i);
+    const rawJsonText = scriptJsonMatch?.[1] || attrJsonMatch?.[1] || '';
+    if (!rawJsonText) return [];
+
+    let dataPage: { version?: string; component?: string; props?: { streams?: { data?: MegaMaxStreamTier[] } } } | null = null;
+    try {
+      dataPage = JSON.parse(scriptJsonMatch ? rawJsonText : decodeHtml(rawJsonText));
+    } catch {
+      try {
+        dataPage = JSON.parse(decodeHtml(rawJsonText));
+      } catch {
+        return [];
+      }
+    }
+
+    let tiers: MegaMaxStreamTier[] = Array.isArray(dataPage?.props?.streams?.data)
+      ? dataPage!.props!.streams!.data!
+      : [];
+
+    if (tiers.length === 0 && dataPage?.version) {
+      const partialRes = await fetchWithTimeout(
+        cleanUrl,
+        {
+          headers: {
+            'User-Agent': A4U_HEADERS['User-Agent'],
+            Accept: 'text/html, application/xhtml+xml',
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-Inertia': 'true',
+            'X-Inertia-Version': String(dataPage.version),
+            'X-Inertia-Partial-Component': String(dataPage.component || 'files/mirror/video'),
+            'X-Inertia-Partial-Data': 'streams',
+            Referer: cleanUrl,
+          },
+        },
+        5500
+      );
+      if (partialRes.ok) {
+        const partialJson = (await partialRes.json()) as { props?: { streams?: { data?: MegaMaxStreamTier[] } } };
+        if (Array.isArray(partialJson?.props?.streams?.data)) {
+          tiers = partialJson.props.streams.data;
+        }
+      }
+    }
+
+    if (tiers.length === 0) return [];
+
+    const rankedTiers = tiers
+      .map((tier) => ({
+        tier,
+        mapped: mapTierQualityLabel(tier.label || '', fallbackQuality),
+      }))
+      .sort((a, b) => b.mapped.score - a.mapped.score);
+
+    const luluCandidates: Array<{ link: string; quality: string }> = [];
+    const mixdropCandidates: Array<{ link: string; quality: string }> = [];
+
+    for (const { tier, mapped } of rankedTiers) {
+      for (const mirror of Array.isArray(tier.mirrors) ? tier.mirrors : []) {
+        const driver = String(mirror?.driver || '').toLowerCase();
+        const link = normalizeStreamUrl(String(mirror?.link || ''));
+        if (!link) continue;
+        if (driver === 'lulustream' || /lulustream|luplaylu/i.test(link)) {
+          if (!luluCandidates.some((c) => c.link === link)) {
+            luluCandidates.push({ link, quality: mapped.label });
+          }
+        } else if (driver === 'mixdrop' || /mixdrop|mxdrop/i.test(link)) {
+          if (!mixdropCandidates.some((c) => c.link === link)) {
+            mixdropCandidates.push({ link, quality: mapped.label });
+          }
+        }
+      }
+    }
+
+    const resolveFirstLulu = async (): Promise<WitAnimeResolvedSource | null> => {
+      for (const cand of luluCandidates.slice(0, 2)) {
+        const hlsUrl = await extractLuluStreamHls(cand.link);
+        if (hlsUrl) {
+          return {
+            id: `${serverId}_hls`,
+            label: `${serverLabel} Direct`,
+            url: buildMediaProxyPath(hlsUrl, { ref: 'lulustream', fmt: 'hls' }),
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        }
+      }
+      return null;
+    };
+
+    const resolveFirstMixDrop = async (): Promise<WitAnimeResolvedSource | null> => {
+      for (const cand of mixdropCandidates.slice(0, 2)) {
+        const mp4Url = await extractMixDropMp4(cand.link);
+        if (mp4Url) {
+          return {
+            id: `${serverId}_mp4`,
+            label: `${serverLabel} MP4`,
+            url: buildMediaProxyPath(mp4Url, { ref: 'mixdrop', fmt: 'mp4' }),
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        }
+      }
+      return null;
+    };
+
+    const [luluSource, mixdropSource] = await Promise.all([resolveFirstLulu(), resolveFirstMixDrop()]);
+    const extracted = [luluSource, mixdropSource].filter((x): x is WitAnimeResolvedSource => Boolean(x));
+    if (extracted.length > 0) {
+      setDirectCache(cacheKey, extracted, 15 * 60 * 1000);
+    }
+    return extracted;
+  } catch {
+    return [];
   }
 }
 
@@ -669,8 +1124,10 @@ export async function resolveAnime4upFallbackSources(
   if (!episodeId || servers.length === 0) return null;
 
   const preferClean = String(opts.prefer || '').trim().toLowerCase();
+  const preferBaseId = preferClean.replace(/_(?:hls|mp4|embed)$/i, '');
   const exactPreferred = preferClean
     ? servers.find((s) => s.id === preferClean) ||
+      servers.find((s) => s.id === preferBaseId) ||
       servers.find((s) => s.hostKey === preferClean.split('_')[0])
     : undefined;
   const targets = exactPreferred ? [exactPreferred] : servers;
@@ -679,14 +1136,43 @@ export async function resolveAnime4upFallbackSources(
   resolveEndpoint.searchParams.set('a4sl_media', '1');
 
   const resolvedMap = new Map<string, WitAnimeResolvedSource>();
+  const extraDirectMirrors: WitAnimeResolvedSource[] = [];
   const sources: WitAnimeResolvedSource[] = [];
   const seenHosts = new Set<string>();
-  const limit = exactPreferred ? 1 : 2;
+  const limit = exactPreferred ? 1 : 3;
 
   for (const cand of targets) {
     const mirrorCacheKey = `${epCacheKey}::${cand.id}`;
     const cachedMirror = !opts.refresh ? resolvedMirrorCache.get(mirrorCacheKey) : undefined;
     if (cachedMirror && cachedMirror.expiresAt > Date.now()) {
+      const cachedHls = resolvedMirrorCache.get(`${mirrorCacheKey}_hls`)?.source;
+      const cachedMp4 = resolvedMirrorCache.get(`${mirrorCacheKey}_mp4`)?.source;
+      const cachedDirects = [cachedHls, cachedMp4].filter((x): x is WitAnimeResolvedSource => Boolean(x));
+
+      if (cachedDirects.length > 0) {
+        const embedBackup: WitAnimeResolvedSource = {
+          ...cachedMirror.source,
+          label: `${cand.label} (Embed)`,
+        };
+        resolvedMap.set(cand.id, embedBackup);
+        for (const dm of cachedDirects) {
+          if (dm.id) resolvedMap.set(dm.id, dm);
+          if (!extraDirectMirrors.some((e) => e.id === dm.id)) extraDirectMirrors.push(dm);
+        }
+        if (!seenHosts.has(cand.hostKey) || exactPreferred) {
+          if (preferClean === `${cand.id}_mp4` && cachedMp4) {
+            sources.push(cachedMp4);
+          } else if (preferClean === cand.id && exactPreferred) {
+            sources.push(embedBackup);
+          } else {
+            sources.push(...cachedDirects);
+          }
+          seenHosts.add(cand.hostKey);
+          if (sources.length >= limit && (!exactPreferred || sources.length >= 1)) break;
+        }
+        continue;
+      }
+
       resolvedMap.set(cand.id, cachedMirror.source);
       if (!seenHosts.has(cand.hostKey) || exactPreferred) {
         sources.push(cachedMirror.source);
@@ -720,10 +1206,64 @@ export async function resolveAnime4upFallbackSources(
       );
       if (!playRes.ok) continue;
       const playJson = (await playRes.json()) as { play?: string };
-      const playUrl = String(playJson?.play || '').trim();
-      if (!playUrl || !isEmbeddableStreamUrl(playUrl)) continue;
+      const playUrl = normalizeStreamUrl(String(playJson?.play || ''));
+      if (!playUrl) continue;
 
-      const resolved: WitAnimeResolvedSource = {
+      if (cand.hostKey === 'mp4upload') {
+        const dead = await isMp4uploadDead(playUrl);
+        if (dead) continue;
+      }
+
+      if (cand.hostKey === 'megamax') {
+        const directStreams = await unwrapMegaMaxDirectStreams(playUrl, cand.id, cand.label, cand.quality);
+        const embedBackup: WitAnimeResolvedSource = {
+          id: cand.id,
+          label: directStreams.length > 0 ? `${cand.label} (Embed)` : cand.label,
+          url: playUrl,
+          quality: cand.quality,
+          mediaType: 'iframe',
+          referrerPolicy: 'no-referrer',
+        };
+        resolvedMirrorCache.set(mirrorCacheKey, {
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          source: embedBackup,
+        });
+        resolvedMap.set(cand.id, embedBackup);
+
+        if (directStreams.length > 0) {
+          for (const dm of directStreams) {
+            if (dm.id) {
+              resolvedMap.set(dm.id, dm);
+              resolvedMirrorCache.set(`${epCacheKey}::${dm.id}`, {
+                expiresAt: Date.now() + 20 * 60 * 1000,
+                source: dm,
+              });
+            }
+            extraDirectMirrors.push(dm);
+          }
+          pruneCache(resolvedMirrorCache, 400);
+
+          if (preferClean === `${cand.id}_mp4`) {
+            const mp4 = directStreams.find((d) => d.id === `${cand.id}_mp4`);
+            sources.push(mp4 || directStreams[0]);
+          } else if (preferClean === cand.id && exactPreferred) {
+            sources.push(embedBackup);
+          } else {
+            sources.push(...directStreams);
+          }
+          seenHosts.add(cand.hostKey);
+          if (exactPreferred) break;
+          continue;
+        }
+
+        pruneCache(resolvedMirrorCache, 400);
+        sources.push(embedBackup);
+        seenHosts.add(cand.hostKey);
+        if (sources.length >= limit) break;
+        continue;
+      }
+
+      let resolved: WitAnimeResolvedSource = {
         id: cand.id,
         label: cand.label,
         url: playUrl,
@@ -731,6 +1271,22 @@ export async function resolveAnime4upFallbackSources(
         mediaType: 'iframe',
         referrerPolicy: 'no-referrer',
       };
+
+      if (cand.hostKey === 'uqload') {
+        const uq = await extractUqloadHls(playUrl);
+        if (uq.dead) continue;
+        if (uq.directUrl) {
+          resolved = {
+            id: cand.id,
+            label: `${cand.label} Direct`,
+            url: uq.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        }
+      }
+
       resolvedMirrorCache.set(mirrorCacheKey, {
         expiresAt: Date.now() + 24 * 60 * 60 * 1000,
         source: resolved,
@@ -747,12 +1303,60 @@ export async function resolveAnime4upFallbackSources(
 
   if (sources.length === 0) return null;
 
-  const mirrors: WitAnimeMirrorOption[] = servers.map((s) => {
+  const mirrors: WitAnimeMirrorOption[] = [];
+  const pushedMirrorIds = new Set<string>();
+  const pushMirror = (m: WitAnimeMirrorOption) => {
+    if (!m.id || pushedMirrorIds.has(m.id)) return;
+    pushedMirrorIds.add(m.id);
+    mirrors.push(m);
+  };
+
+  for (const dm of extraDirectMirrors) {
+    if (!dm.id) continue;
+    pushMirror({
+      id: dm.id,
+      label: dm.label,
+      quality: dm.quality || 'FHD',
+      version: 'sub',
+      lang: 'ar',
+      url: dm.url,
+      mediaType: 'video',
+      referrerPolicy: dm.referrerPolicy || 'no-referrer',
+    });
+  }
+
+  for (const s of servers) {
+    const hlsCached = resolvedMap.get(`${s.id}_hls`) || resolvedMirrorCache.get(`${epCacheKey}::${s.id}_hls`)?.source;
+    if (hlsCached) {
+      pushMirror({
+        id: `${s.id}_hls`,
+        label: hlsCached.label,
+        quality: hlsCached.quality || s.quality,
+        version: 'sub',
+        lang: 'ar',
+        url: hlsCached.url,
+        mediaType: 'video',
+        referrerPolicy: hlsCached.referrerPolicy || 'no-referrer',
+      });
+    }
+    const mp4Cached = resolvedMap.get(`${s.id}_mp4`) || resolvedMirrorCache.get(`${epCacheKey}::${s.id}_mp4`)?.source;
+    if (mp4Cached) {
+      pushMirror({
+        id: `${s.id}_mp4`,
+        label: mp4Cached.label,
+        quality: mp4Cached.quality || s.quality,
+        version: 'sub',
+        lang: 'ar',
+        url: mp4Cached.url,
+        mediaType: 'video',
+        referrerPolicy: mp4Cached.referrerPolicy || 'no-referrer',
+      });
+    }
     const cached = resolvedMap.get(s.id) || resolvedMirrorCache.get(`${epCacheKey}::${s.id}`)?.source;
-    return {
+    pushMirror({
       id: s.id,
-      label: s.label,
-      quality: s.quality,
+      label: cached?.label || s.label,
+      quality: cached?.quality || s.quality,
       version: 'sub',
       lang: 'ar',
       ...(cached
@@ -762,8 +1366,8 @@ export async function resolveAnime4upFallbackSources(
             referrerPolicy: cached.referrerPolicy || 'no-referrer',
           }
         : {}),
-    };
-  });
+    });
+  }
 
   return {
     available: true,
@@ -1036,25 +1640,53 @@ async function resolveRistoAnimeFallbackSources(
   const preferred = preferClean
     ? parsedSources.find((s) => s.id === preferClean || s.id?.startsWith(preferClean.split('_')[0] || preferClean))
     : undefined;
-  const selectedSources = preferred ? [preferred] : parsedSources.slice(0, 2);
+  const candidatePool = preferred ? [preferred] : parsedSources;
+  const enrichedSources: WitAnimeResolvedSource[] = [];
 
-  const mirrors: WitAnimeMirrorOption[] = parsedSources.map((s) => ({
-    id: s.id || 'mirror',
-    label: s.label,
-    quality: s.quality || 'HD',
-    version: 'sub',
-    lang: 'ar',
-    url: s.url,
-    mediaType: s.mediaType || 'iframe',
-    referrerPolicy: s.referrerPolicy || 'no-referrer',
-  }));
+  for (const src of candidatePool) {
+    let nextSrc = { ...src };
+    if (src.id?.startsWith('mp4upload')) {
+      if (await isMp4uploadDead(src.url)) continue;
+    } else if (src.id?.startsWith('uqload')) {
+      const uq = await extractUqloadHls(src.url);
+      if (uq.dead) continue;
+      if (uq.directUrl) {
+        nextSrc = {
+          ...src,
+          label: `${src.label} Direct`,
+          url: uq.directUrl,
+          mediaType: 'video',
+        };
+      }
+    }
+    enrichedSources.push(nextSrc);
+    if (!preferred && enrichedSources.length >= 3) break;
+    if (preferred) break;
+  }
+
+  if (enrichedSources.length === 0) return null;
+  const enrichedById = new Map(enrichedSources.map((s) => [s.id, s]));
+
+  const mirrors: WitAnimeMirrorOption[] = parsedSources.map((orig) => {
+    const s = enrichedById.get(orig.id) || orig;
+    return {
+      id: s.id || 'mirror',
+      label: s.label,
+      quality: s.quality || 'HD',
+      version: 'sub',
+      lang: 'ar',
+      url: s.url,
+      mediaType: s.mediaType || 'iframe',
+      referrerPolicy: s.referrerPolicy || 'no-referrer',
+    };
+  });
 
   return {
     available: true,
     slug: `risto--${ristoSeg}`,
     episode,
     watchUrl,
-    sources: selectedSources,
+    sources: enrichedSources,
     mirrors,
     downloads: [],
     subtitleTracks: [],
@@ -1079,11 +1711,30 @@ export async function resolveArabicAnimeSources(opts: {
   slug?: string;
   title?: string;
   titles?: string[];
+  kind?: 'Film' | 'Series' | 'Anime';
   format?: string;
+  season?: number;
   episode?: number;
+  year?: string;
   prefer?: string;
   refresh?: boolean;
 }): Promise<WitAnimeStreamResult> {
+  if (opts.kind === 'Film' || opts.kind === 'Series') {
+    return resolveArabicFilmSeriesSources(
+      {
+        slug: opts.slug,
+        title: opts.title,
+        titles: opts.titles,
+        kind: opts.kind,
+        season: opts.season,
+        episode: opts.episode,
+        year: opts.year,
+        prefer: opts.prefer,
+        refresh: opts.refresh,
+      },
+      { extractMixDropMp4 }
+    );
+  }
   const episode = Math.max(1, Number(opts.episode) || 1);
   const cleanSlug = sanitizeArabicSlug(opts.slug || '');
   const preferServer = String(opts.prefer || '')
@@ -1216,8 +1867,13 @@ export async function handleArabicAnimeSourcesRequest(url: URL): Promise<Respons
     .getAll('titles')
     .map((t) => String(t || '').trim().slice(0, 200))
     .filter(Boolean);
+  const rawKind = String(url.searchParams.get('kind') || '').trim();
+  const kind: 'Film' | 'Series' | 'Anime' =
+    rawKind === 'Film' || rawKind === 'Series' ? rawKind : 'Anime';
   const format = String(url.searchParams.get('format') || '').trim().toUpperCase();
+  const year = String(url.searchParams.get('year') || '').trim().slice(0, 10);
   const prefer = String(url.searchParams.get('prefer') || '').trim().slice(0, 32);
+  const season = Math.max(1, Math.min(200, Number(url.searchParams.get('season')) || 1));
   const episode = Math.max(1, Math.min(5000, Number(url.searchParams.get('episode')) || 1));
   const refresh = url.searchParams.get('refresh') === '1';
 
@@ -1232,16 +1888,20 @@ export async function handleArabicAnimeSourcesRequest(url: URL): Promise<Respons
     slug,
     title,
     titles: titlesParam.slice(0, 6),
+    kind,
     format,
+    year,
+    season,
     episode,
     prefer,
     refresh,
   });
 
+  const maxAge = kind === 'Film' || kind === 'Series' ? 180 : 600;
   return Response.json(result, {
     headers: {
       ...ARABIC_CORS_HEADERS,
-      'Cache-Control': result.available ? 'public, max-age=600' : 'no-store',
+      'Cache-Control': result.available ? `public, max-age=${maxAge}` : 'no-store',
     },
   });
 }

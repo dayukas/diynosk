@@ -4,6 +4,7 @@ import {
   getFallbackSourceOrderForKind,
   getNextPlayableFallbackSource,
   getOrderedSourcesForKind,
+  getPlayerSourceInfo,
   PLAYER_SOURCE_ORDER,
   shouldAutoFallbackWitAnimeBlock,
 } from './playerProviders';
@@ -18,6 +19,8 @@ test('Anime server list places WitAnime 1st, Arabic 2nd, Vidy 3rd, VidRift 4th, 
     'vidrift',
     'vidlink',
     'vidsrcsu',
+    'vidcore',
+    'cinesrc',
     'vidnest',
     'vidcloud',
     'animepahe',
@@ -29,21 +32,84 @@ test('Anime server list places WitAnime 1st, Arabic 2nd, Vidy 3rd, VidRift 4th, 
   assert.equal(animeOrder[3], 'vidrift');
 });
 
-test('Movies (Film) and Series server lists use best-to-worst order without anime-only servers', () => {
+test('Movies (Film) and Series server lists use best-to-worst order including Arabic, VidCore, CineSrc, and 2Embed', () => {
   const expectedFilmSeries = [
+    'arabic',
     'vidy',
     'vidrift',
     'vidlink',
     'vidsrcsu',
+    'vidcore',
+    'cinesrc',
     'vidfast',
     'vidnest',
     'vidrock',
+    'twoembed',
     'vidsrc',
     'vidzee',
     'vidprime',
   ];
   assert.deepEqual(getOrderedSourcesForKind('Film'), expectedFilmSeries);
   assert.deepEqual(getOrderedSourcesForKind('Series'), expectedFilmSeries);
+
+  const sampleFilm: CurrentPlayerTitle = {
+    title: 'Fight Club',
+    kind: 'Film',
+    source: 'TMDB',
+    apiId: '550',
+    anilistId: '',
+    malId: '',
+    format: 'MOVIE',
+    overview: '',
+    genres: [],
+    year: '1999',
+    rating: '8.4',
+    poster: '',
+    backdrop: '',
+    season: 1,
+    episode: 1,
+    episodes: 1,
+    watchedSeconds: 0,
+    durationSeconds: 0,
+    resumePending: false,
+    sourceProvider: 'arabic',
+  };
+  assert.equal(
+    getPlayerSourceInfo('vidcore', sampleFilm).url,
+    'https://vidcore.org/embed/movie/550?theme=E11D48&autoplay=false'
+  );
+  assert.equal(
+    getPlayerSourceInfo('cinesrc', sampleFilm).url,
+    'https://cinesrc.st/embed/movie/550'
+  );
+  assert.equal(
+    getPlayerSourceInfo('twoembed', sampleFilm).url,
+    'https://www.2embed.cc/embed/550'
+  );
+
+  const sampleSeries: CurrentPlayerTitle = {
+    ...sampleFilm,
+    title: 'Game of Thrones',
+    kind: 'Series',
+    apiId: '1399',
+    season: 2,
+    episode: 5,
+  };
+  assert.equal(
+    getPlayerSourceInfo('cinesrc', sampleSeries).url,
+    'https://cinesrc.st/embed/tv/1399?s=2&e=5'
+  );
+  assert.equal(
+    getPlayerSourceInfo('twoembed', sampleSeries).url,
+    'https://www.2embed.cc/embedtv/1399&s=2&e=5'
+  );
+  assert.equal(
+    getPlayerSourceInfo('arabic', sampleSeries, 'sub', {
+      arabicEmbedUrl: '/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fvideo.mp4&ref=myseed&fmt=mp4',
+      arabicMediaType: 'video',
+    }).mediaType,
+    'video'
+  );
 });
 
 test('Fallback order and disabled filter preserve canonical best-to-worst ranking', () => {
@@ -52,8 +118,8 @@ test('Fallback order and disabled filter preserve canonical best-to-worst rankin
     ['arabic', 'vidy', 'vidrift', 'vidlink']
   );
   assert.deepEqual(
-    getOrderedSourcesForKind('Film', ['vidy', 'vidfast']).slice(0, 3),
-    ['vidrift', 'vidlink', 'vidsrcsu']
+    getOrderedSourcesForKind('Film', ['arabic', 'vidy', 'vidfast']).slice(0, 4),
+    ['vidrift', 'vidlink', 'vidsrcsu', 'vidcore']
   );
   assert.equal(PLAYER_SOURCE_ORDER[0], 'witanime');
   assert.equal(PLAYER_SOURCE_ORDER[1], 'arabic');
@@ -126,3 +192,19 @@ test('getNextPlayableFallbackSource selects async Arabic server after WitAnime i
   assert.ok(withArabicAndVidyDisabled?.info.url.includes('vidrift.net/embed/anilist/21/1'));
 });
 
+test('DEFAULT_SITE_CONFIG hides WitAnime by default and restores it first when owner removes it from disabledServers', async () => {
+  const { DEFAULT_SITE_CONFIG } = await import('./owner');
+  assert.equal(DEFAULT_SITE_CONFIG.defaultAnimeServer, 'arabic');
+  assert.ok(DEFAULT_SITE_CONFIG.disabledServers.includes('witanime'));
+
+  const visitorAnimeOrder = getOrderedSourcesForKind('Anime', DEFAULT_SITE_CONFIG.disabledServers);
+  assert.ok(!visitorAnimeOrder.includes('witanime'));
+  assert.equal(visitorAnimeOrder[0], 'arabic');
+
+  const ownerRestoredOrder = getOrderedSourcesForKind(
+    'Anime',
+    DEFAULT_SITE_CONFIG.disabledServers.filter((id) => id !== 'witanime')
+  );
+  assert.equal(ownerRestoredOrder[0], 'witanime');
+  assert.equal(ownerRestoredOrder[1], 'arabic');
+});

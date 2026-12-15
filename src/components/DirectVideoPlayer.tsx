@@ -188,6 +188,16 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
   const [activeHlsLevel, setActiveHlsLevel] = useState<number>(-1);
   const [useProxiedHlsFallback, setUseProxiedHlsFallback] = useState(false);
+  const [useProxiedMp4Fallback, setUseProxiedMp4Fallback] = useState(false);
+
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
+  const onTimeSyncRef = useRef(onTimeSync);
+  onTimeSyncRef.current = onTimeSync;
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const bumpControls = useCallback(() => {
     setControlsVisible(true);
@@ -199,6 +209,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
 
   useEffect(() => {
     setUseProxiedHlsFallback(false);
+    setUseProxiedMp4Fallback(false);
     setHlsLevels([]);
     setActiveHlsLevel(-1);
     setBuffering(true);
@@ -269,13 +280,18 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
 
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
-        if (!isOfflinePlayback && !useProxiedHlsFallback && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        if (
+          !isOfflinePlayback &&
+          !useProxiedHlsFallback &&
+          buildProxiedMediaUrl(src) !== src &&
+          data.type === Hls.ErrorTypes.NETWORK_ERROR
+        ) {
           setUseProxiedHlsFallback(true);
           return;
         }
         hls.destroy();
         hlsRef.current = null;
-        onError();
+        onErrorRef.current();
       });
 
       return () => {
@@ -284,7 +300,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
       };
     }
 
-    vid.src = src;
+    vid.src = !isOfflinePlayback && useProxiedMp4Fallback ? buildProxiedMediaUrl(src) : src;
     vid.load();
     return () => {
       if (hlsRef.current) {
@@ -292,7 +308,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [src, streamKey, isOfflinePlayback, offlineFormat, useProxiedHlsFallback, onError]);
+  }, [src, streamKey, isOfflinePlayback, offlineFormat, useProxiedHlsFallback, useProxiedMp4Fallback]);
 
   // Apply playbackRate & mute/volume consistently
   useEffect(() => {
@@ -482,7 +498,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
           vid.playbackRate = playbackRate;
           setDuration(Number.isFinite(vid.duration) ? vid.duration : 0);
           setBuffering(false);
-          onLoaded();
+          onLoadedRef.current();
 
           const qualitySeek = pendingQualitySeekRef.current;
           if (qualitySeek !== null && qualitySeek > 1 && Number.isFinite(vid.duration) && qualitySeek < vid.duration - 2) {
@@ -508,19 +524,19 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
             initialSeekStreamRef.current = streamKey;
           }
 
-          onTimeSync(vid.currentTime, vid.duration || 0, !vid.paused, false);
+          onTimeSyncRef.current(vid.currentTime, vid.duration || 0, !vid.paused, false);
         }}
         onPlay={(e) => {
           const vid = e.currentTarget;
           vid.playbackRate = playbackRate;
           setPlaying(true);
           setBuffering(false);
-          onTimeSync(vid.currentTime, vid.duration || 0, true, false);
+          onTimeSyncRef.current(vid.currentTime, vid.duration || 0, true, false);
         }}
         onPause={(e) => {
           const vid = e.currentTarget;
           setPlaying(false);
-          onTimeSync(vid.currentTime, vid.duration || 0, false, false);
+          onTimeSyncRef.current(vid.currentTime, vid.duration || 0, false, false);
         }}
         onWaiting={() => setBuffering(true)}
         onPlaying={() => setBuffering(false)}
@@ -537,16 +553,21 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
           if (Number.isFinite(vid.duration) && vid.duration > 0) {
             setDuration(vid.duration);
           }
-          onTimeSync(vid.currentTime, vid.duration || 0, !vid.paused, true);
+          onTimeSyncRef.current(vid.currentTime, vid.duration || 0, !vid.paused, true);
         }}
         onEnded={() => {
           setPlaying(false);
-          onTimeSync(videoRef.current?.duration || 0, videoRef.current?.duration || 0, false, false);
-          onEnded();
+          onTimeSyncRef.current(videoRef.current?.duration || 0, videoRef.current?.duration || 0, false, false);
+          onEndedRef.current();
         }}
         onError={() => {
+          const useHls = offlineFormat === 'hls' || (!isOfflinePlayback && isHlsStreamUrl(src));
+          if (!useHls && !isOfflinePlayback && !useProxiedMp4Fallback && /^https?:\/\//i.test(src)) {
+            setUseProxiedMp4Fallback(true);
+            return;
+          }
           setBuffering(false);
-          onError();
+          onErrorRef.current();
         }}
         className="h-full w-full bg-black object-contain cursor-pointer"
       />

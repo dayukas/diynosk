@@ -25,9 +25,13 @@ export type MediaRefererPreset =
   | 'zokoanime'
   | 'mp4upload'
   | 'uqload'
+  | 'lulustream'
+  | 'mixdrop'
+  | 'megamax'
   | 'videa'
   | 'ok'
-  | 'mail';
+  | 'mail'
+  | 'myseed';
 
 const REFERER_PRESETS: Record<Exclude<MediaRefererPreset, ''>, { referer: string; origin: string }> = {
   vidrock: { referer: 'https://vidrock.net/', origin: 'https://vidrock.net' },
@@ -35,9 +39,13 @@ const REFERER_PRESETS: Record<Exclude<MediaRefererPreset, ''>, { referer: string
   zokoanime: { referer: 'https://zokoanime.video/', origin: 'https://zokoanime.video' },
   mp4upload: { referer: 'https://www.mp4upload.com/', origin: 'https://www.mp4upload.com' },
   uqload: { referer: 'https://uqload.cx/', origin: 'https://uqload.cx' },
+  lulustream: { referer: 'https://luplaylu.com/', origin: 'https://luplaylu.com' },
+  mixdrop: { referer: 'https://mxdrop.click/', origin: 'https://mxdrop.click' },
+  megamax: { referer: 'https://megamax.me/', origin: 'https://megamax.me' },
   videa: { referer: 'https://videa.hu/', origin: 'https://videa.hu' },
   ok: { referer: 'https://ok.ru/', origin: 'https://ok.ru' },
   mail: { referer: 'https://my.mail.ru/', origin: 'https://my.mail.ru' },
+  myseed: { referer: 'https://d.myseed.tv/', origin: 'https://d.myseed.tv' },
 };
 
 export function normalizeRefererPreset(raw: string | null | undefined): MediaRefererPreset {
@@ -295,7 +303,7 @@ export async function handleMediaProxyRequest(
     for (let hop = 0; hop < 5; hop++) {
       const headers: Record<string, string> = {
         'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
         Accept: '*/*',
       };
       if (refererHdrs) {
@@ -342,11 +350,13 @@ export async function handleMediaProxyRequest(
     }
 
     if (!upstream.ok && upstream.status !== 206) {
+      void upstream.body?.cancel().catch(() => {});
       return jsonError(upstream.status >= 400 ? upstream.status : 502, 'Upstream media request failed.');
     }
 
     const ct = upstream.headers.get('content-type') || '';
     if (!isAllowedMediaContentType(ct, currentUrl, preset)) {
+      void upstream.body?.cancel().catch(() => {});
       return jsonError(502, 'Upstream URL did not return a valid media stream.');
     }
 
@@ -357,6 +367,11 @@ export async function handleMediaProxyRequest(
     }
     if (!outHeaders.has('content-type') && /\.m3u8(\?|#|$)/i.test(currentUrl)) {
       outHeaders.set('content-type', 'application/vnd.apple.mpegurl');
+    } else if (
+      fmtHint === 'mp4' &&
+      (!outHeaders.has('content-type') || /octet-stream/i.test(outHeaders.get('content-type') || ''))
+    ) {
+      outHeaders.set('content-type', 'video/mp4');
     }
     outHeaders.set('Cache-Control', 'private, max-age=300');
 

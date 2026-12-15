@@ -289,6 +289,7 @@ export default {
               return Boolean(
                 parsed?.available &&
                   (slug.startsWith('a4u--') || slug.startsWith('risto--')) &&
+                  !slug.startsWith('myseed--') &&
                   Array.isArray(parsed?.sources) &&
                   parsed.sources.length > 0
               );

@@ -4,13 +4,17 @@ import {
   ArrowLeft,
   ArrowUpDown,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
   Eye,
+  FileDown,
   HelpCircle,
   LayoutGrid,
   List,
   ListVideo,
+  Loader2,
   Maximize2,
   Minimize2,
   Pause,
@@ -28,6 +32,7 @@ import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId, TMDBEpisode, 
 import {
   fetchAnimeReleasedCount,
   fetchArabicAnimeSources,
+  fetchDirectStreams,
   fetchTMDBSeasonEpisodes,
   fetchTMDBSeasons,
   fetchWitAnimeSources,
@@ -73,6 +78,35 @@ import {
   type ArabicSubtitleSize,
   type ArabicSubtitleStyle,
 } from '../services/storage';
+import { fetchSkipSegments, type SkipSegment } from '../services/skipSegments';
+import { buildEpisodeDownloadFilename, exportStreamAsMp4 } from '../services/mp4Downloader';
+import {
+  buildOfflineDownloadId,
+  cancelOfflineDownload,
+  loadOfflinePlaybackResource,
+  startOfflineDownload,
+  useOfflineDownloads,
+  type OfflinePlaybackResource,
+} from '../services/offlineDownloads';
+import { DirectVideoPlayer, type DirectQualityMirrorOption } from './DirectVideoPlayer';
+
+function formatSrtTimestamp(rawSec: number): string {
+  const totalMs = Math.max(0, Math.round(rawSec * 1000));
+  const hrs = Math.floor(totalMs / 3_600_000);
+  const mins = Math.floor((totalMs % 3_600_000) / 60_000);
+  const secs = Math.floor((totalMs % 60_000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function buildSrtFromCues(cues: SubtitleCue[]): string {
+  return cues
+    .map(
+      (cue, idx) =>
+        `${idx + 1}\n${formatSrtTimestamp(cue.start)} --> ${formatSrtTimestamp(cue.end)}\n${cue.text}`
+    )
+    .join('\n\n');
+}
 
 interface WatchViewProps {
   currentTitle: CurrentPlayerTitle;
@@ -108,7 +142,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
   );
 
   const pickPreferredInitialSource = useCallback((): PlayerSourceId => {
-    const fallbackDefault: PlayerSourceId = currentTitle.kind === 'Anime' ? 'witanime' : 'vidy';
+    const fallbackDefault: PlayerSourceId =
+      currentTitle.kind === 'Anime'
+        ? !disabledServerSet.has('witanime')
+          ? 'witanime'
+          : 'arabic'
+        : 'vidy';
     const candidate = currentTitle.sourceProvider || fallbackDefault;
     if (!disabledServerSet.has(candidate) && isSourceVisibleForKind(candidate, currentTitle.kind)) {
       return candidate;
@@ -190,6 +229,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const arabicAutoEnteredKeyRef = useRef('');
   const arabicAutoSteppedKeyRef = useRef('');
   const [arabicPendingFallbackKey, setArabicPendingFallbackKey] = useState('');
+  const arabicTokenRetryKeyRef = useRef('');
+  const [downloadPanelOpen, setDownloadPanelOpen] = useState(false);
+  const [resolvingDownload, setResolvingDownload] = useState(false);
+  const [mp4Downloading, setMp4Downloading] = useState(false);
+  const [mp4ProgressPercent, setMp4ProgressPercent] = useState(0);
+  const mp4AbortRef = useRef<AbortController | null>(null);
+  const [offlinePlaybackResource, setOfflinePlaybackResource] = useState<OfflinePlaybackResource | null>(null);
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -215,7 +261,6 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
   const subFileInputRef = useRef<HTMLInputElement>(null);
   const arLocalCuesRef = useRef<Record<string, SubtitleCue[]>>({});
   const arSelectedTrackIdRef = useRef('');
@@ -249,7 +294,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const arabicEmbedUrlRef = useRef(arabicEmbedUrl);
   arabicEmbedUrlRef.current = arabicEmbedUrl;
   const arabicResolvedRef = useRef<{ sig: string; slug: string }>({ sig: '', slug: '' });
-  const initialSeekAppliedRef = useRef('');
+  const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
 
   const isAnimeMovie = currentTitle.kind === 'Anime' && currentTitle.format === 'MOVIE';
   const isFilmMode = currentTitle.kind === 'Film' || isAnimeMovie;
@@ -765,9 +810,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
     ]
   );
 
-  // Resolve standalone Arabic anime servers directly inside DIYNOSK when Arabic is active
+  // Resolve standalone Arabic servers for Movies, Series, and Anime when Arabic is active
   useEffect(() => {
-    if (currentTitle.kind !== 'Anime' || activeSource !== 'arabic') {
+    if (activeSource !== 'arabic') {
       arabicMirrorSwitchRef.current?.abort();
       arabicResolvedRef.current = { sig: '', slug: '' };
       arabicResolvedSlugRef.current = '';
@@ -795,7 +840,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
     const incomingArabicSlug =
       currentTitle.witanimeSlug &&
-      (currentTitle.witanimeSlug.startsWith('a4u--') || currentTitle.witanimeSlug.startsWith('risto--'))
+      (currentTitle.witanimeSlug.startsWith('a4u--') ||
+        currentTitle.witanimeSlug.startsWith('risto--') ||
+        currentTitle.witanimeSlug.startsWith('myseed--'))
         ? currentTitle.witanimeSlug
         : '';
     const requestSig = [
@@ -820,12 +867,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
     const controller = new AbortController();
     let cancelled = false;
     setArabicEmbedUrl('');
-    setArabicError('Loading Arabic anime servers…');
+    setArabicError(
+      currentTitle.kind === 'Anime'
+        ? 'Loading Arabic anime servers…'
+        : 'Loading Arabic movie & series servers…'
+    );
     setArabicSwitchingId('');
     setArabicQualityFilter('ALL');
     setArabicUnavailableIds([]);
 
     const seasonCandidate =
+      currentTitle.kind === 'Anime' &&
       currentTitle.source === 'TMDB' &&
       Number(currentTitle.season) >= 2 &&
       !/\bseason\b/i.test(currentTitle.title)
@@ -845,8 +897,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
           slug: incomingArabicSlug,
           title: currentTitle.title,
           titles: titleCandidates,
+          kind: currentTitle.kind,
           format: currentTitle.format,
+          season: currentTitle.season,
           episode: currentTitle.episode,
+          year: currentTitle.year,
           refresh,
         },
         controller.signal
@@ -1049,8 +1104,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
             slug,
             title: currentTitle.title,
             titles: titleCandidates,
+            kind: currentTitle.kind,
             format: currentTitle.format,
+            season: currentTitle.season,
             episode: currentTitle.episode,
+            year: currentTitle.year,
             prefer: mirror.id,
           },
           controller.signal
@@ -2055,7 +2113,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
           const count = await fetchAnimeReleasedCount(
             currentTitle.anilistId,
             controller.signal,
-            currentTitle.witanimeSlug
+            !disabledServerSetRef.current.has('witanime') || !currentTitle.anilistId
+              ? currentTitle.witanimeSlug
+              : undefined
           );
           if (cancelled) return;
           setAnimeEpisodeCount(count);
@@ -2171,6 +2231,320 @@ export const WatchView: React.FC<WatchViewProps> = ({
       : isFilmMode
         ? 'Feature film'
         : `Episode ${currentTitle.episode}`;
+
+  const offlineDownloads = useOfflineDownloads();
+  const currentOfflineId = useMemo(
+    () => buildOfflineDownloadId(watchIdentity, currentTitle.season, currentTitle.episode),
+    [watchIdentity, currentTitle.season, currentTitle.episode]
+  );
+  const currentOfflineRecord = useMemo(
+    () => offlineDownloads.find((r) => r.id === currentOfflineId),
+    [offlineDownloads, currentOfflineId]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    let activeRes: OfflinePlaybackResource | null = null;
+    if (!currentTitle.preferOffline || currentOfflineRecord?.status !== 'completed') {
+      setOfflinePlaybackResource(null);
+      return;
+    }
+    void loadOfflinePlaybackResource(currentOfflineRecord)
+      .then((res) => {
+        if (cancelled) {
+          res?.revoke?.();
+          return;
+        }
+        activeRes = res;
+        setOfflinePlaybackResource(res);
+      })
+      .catch(() => {
+        if (!cancelled) setOfflinePlaybackResource(null);
+      });
+    return () => {
+      cancelled = true;
+      activeRes?.revoke?.();
+    };
+  }, [currentTitle.preferOffline, currentOfflineRecord]);
+
+  useEffect(() => {
+    return () => {
+      mp4AbortRef.current?.abort();
+    };
+  }, [titleIdentity, currentTitle.season, currentTitle.episode]);
+
+  const resolveDownloadableTarget = useCallback(
+    async (
+      preferMp4 = false
+    ): Promise<{
+      url: string;
+      downloadProxyUrl?: string;
+      quality: string;
+      label: string;
+    } | null> => {
+      const rankQuality = (q?: string) => {
+        const up = String(q || '').toUpperCase();
+        if (up.includes('4K')) return 4;
+        if (up.includes('FHD') || up.includes('1080')) return 3;
+        if (up.includes('HD') || up.includes('720')) return 2;
+        return 1;
+      };
+
+      // 1. Currently playing direct video
+      if (effectiveInfo.mediaType === 'video' && effectiveInfo.url) {
+        if (!preferMp4 || !/fmt=hls|\.m3u8/i.test(effectiveInfo.url)) {
+          return {
+            url: effectiveInfo.url,
+            quality: effectiveInfo.label,
+            label: effectiveInfo.label,
+          };
+        }
+      }
+
+      // 2. Ready direct video mirrors already fetched in memory
+      const readyDirects = [...arabicMirrors, ...witanimeMirrors]
+        .filter((m) => m.mediaType === 'video' && Boolean(m.url))
+        .sort((a, b) => {
+          if (preferMp4) {
+            const aMp4 = /fmt=mp4|\.mp4/i.test(a.url || '') ? 1 : 0;
+            const bMp4 = /fmt=mp4|\.mp4/i.test(b.url || '') ? 1 : 0;
+            if (bMp4 !== aMp4) return bMp4 - aMp4;
+          }
+          return rankQuality(b.quality) - rankQuality(a.quality);
+        });
+      if (readyDirects[0]?.url) {
+        return {
+          url: readyDirects[0].url,
+          quality: readyDirects[0].quality || 'HD',
+          label: readyDirects[0].label || 'Direct Stream',
+        };
+      }
+
+      // 3. Fallback when watching via an iframe embed: query Arabic & Direct endpoints on-demand
+      setResolvingDownload(true);
+      try {
+        const titleCandidates = Array.from(
+          new Set(
+            [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+              .map((t) => String(t || '').trim())
+              .filter(Boolean)
+          )
+        );
+        const arRes = await fetchArabicAnimeSources({
+          slug: currentTitle.witanimeSlug,
+          title: currentTitle.title,
+          titles: titleCandidates,
+          kind: currentTitle.kind,
+          format: currentTitle.format,
+          season: currentTitle.season,
+          episode: currentTitle.episode,
+          year: currentTitle.year,
+        }).catch(() => null);
+
+        if (arRes?.available) {
+          const arDirects = [
+            ...(arRes.sources || []),
+            ...(arRes.mirrors || []),
+          ].filter((s) => s.mediaType === 'video' && Boolean(s.url));
+          arDirects.sort((a, b) => {
+            if (preferMp4) {
+              const aMp4 = /fmt=mp4|\.mp4/i.test(a.url || '') ? 1 : 0;
+              const bMp4 = /fmt=mp4|\.mp4/i.test(b.url || '') ? 1 : 0;
+              if (bMp4 !== aMp4) return bMp4 - aMp4;
+            }
+            return rankQuality(b.quality) - rankQuality(a.quality);
+          });
+          if (arDirects[0]?.url) {
+            return {
+              url: arDirects[0].url,
+              quality: arDirects[0].quality || 'HD',
+              label: arDirects[0].label || 'Arabic Direct',
+            };
+          }
+        }
+
+        const directRes = await fetchDirectStreams({
+          kind: currentTitle.kind,
+          tmdbId: currentTitle.kind === 'Anime' ? currentTitle.tmdbId : currentTitle.apiId,
+          tmdbMediaType: currentTitle.tmdbMediaType,
+          tmdbSeason: currentTitle.tmdbSeason,
+          tmdbEpisodeOffset: currentTitle.tmdbEpisodeOffset,
+          malId: currentTitle.malId,
+          title: currentTitle.title,
+          titles: titleCandidates,
+          format: currentTitle.format,
+          season: currentTitle.season,
+          episode: currentTitle.episode,
+          track: audioTrack,
+        }).catch(() => null);
+
+        if (directRes?.available && directRes.sources.length > 0) {
+          const sorted = [...directRes.sources].sort((a, b) => {
+            if (preferMp4) {
+              const aMp4 = a.mediaType === 'mp4' ? 1 : 0;
+              const bMp4 = b.mediaType === 'mp4' ? 1 : 0;
+              if (bMp4 !== aMp4) return bMp4 - aMp4;
+            }
+            return rankQuality(b.quality) - rankQuality(a.quality);
+          });
+          const pick = sorted[0];
+          return {
+            url: pick.proxiedUrl || pick.url,
+            downloadProxyUrl: pick.downloadProxyUrl,
+            quality: pick.quality || 'HD',
+            label: pick.label || pick.providerLabel,
+          };
+        }
+        return null;
+      } finally {
+        setResolvingDownload(false);
+      }
+    },
+    [
+      effectiveInfo.mediaType,
+      effectiveInfo.url,
+      effectiveInfo.label,
+      arabicMirrors,
+      witanimeMirrors,
+      currentTitle,
+      audioTrack,
+    ]
+  );
+
+  const handleStartMp4Download = useCallback(async () => {
+    if (mp4Downloading) {
+      mp4AbortRef.current?.abort();
+      setMp4Downloading(false);
+      onShowToast('MP4 download cancelled');
+      return;
+    }
+
+    const filename = buildEpisodeDownloadFilename({
+      title: currentTitle.title,
+      kind: currentTitle.kind,
+      season: currentTitle.season,
+      episode: currentTitle.episode,
+    });
+
+    const target =
+      currentOfflineRecord?.status === 'completed'
+        ? { url: '', quality: currentOfflineRecord.quality, label: 'Offline Copy' }
+        : await resolveDownloadableTarget(true);
+
+    if (!target) {
+      onShowToast('No direct MP4/HLS download stream found for this title — try Arabic server first.');
+      return;
+    }
+
+    const ctrl = new AbortController();
+    mp4AbortRef.current = ctrl;
+    setMp4Downloading(true);
+    setMp4ProgressPercent(1);
+    onShowToast(`Preparing .MP4 (${target.quality || 'HD'})…`);
+
+    try {
+      await exportStreamAsMp4({
+        streamUrl: target.url,
+        downloadProxyUrl: target.downloadProxyUrl,
+        filename,
+        preferredTrack: audioTrack,
+        offlineId: currentOfflineRecord?.status === 'completed' ? currentOfflineId : undefined,
+        signal: ctrl.signal,
+        onProgress: (pct) => setMp4ProgressPercent(pct),
+      });
+      setMp4Downloading(false);
+      setMp4ProgressPercent(100);
+      onShowToast(`Saved ${filename}`);
+    } catch (err: any) {
+      setMp4Downloading(false);
+      if (err?.name !== 'AbortError') {
+        onShowToast(err?.message || 'Could not export MP4.');
+      }
+    }
+  }, [
+    mp4Downloading,
+    currentTitle,
+    currentOfflineRecord,
+    currentOfflineId,
+    resolveDownloadableTarget,
+    audioTrack,
+    onShowToast,
+  ]);
+
+  const handleStartOfflineDownload = useCallback(async () => {
+    if (currentOfflineRecord?.status === 'downloading') {
+      void cancelOfflineDownload(currentOfflineId);
+      onShowToast('Offline download cancelled');
+      return;
+    }
+
+    const target = await resolveDownloadableTarget(false);
+    if (!target) {
+      onShowToast('No direct stream available for offline caching on this title.');
+      return;
+    }
+
+    onShowToast(`Saving offline (${target.quality || 'HD'})…`);
+    try {
+      await startOfflineDownload({
+        watchIdentity,
+        title: currentTitle.title,
+        kind: currentTitle.kind,
+        format: currentTitle.format,
+        season: currentTitle.season,
+        episode: currentTitle.episode,
+        episodeLabel,
+        poster: currentTitle.poster,
+        year: currentTitle.year,
+        genres: currentTitle.genres,
+        streamUrl: target.url,
+        preferredTrack: audioTrack,
+        quality: target.quality || 'HD',
+        sourceLabel: target.label || 'Direct Stream',
+        durationSeconds: currentTitle.durationSeconds,
+        subtitleCues: arCues.length ? arCues : undefined,
+      });
+      onShowToast(`Saved ${currentTitle.title} for offline viewing`);
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        onShowToast(err?.message || 'Offline download failed.');
+      }
+    }
+  }, [
+    currentOfflineRecord,
+    currentOfflineId,
+    resolveDownloadableTarget,
+    watchIdentity,
+    currentTitle,
+    episodeLabel,
+    audioTrack,
+    arCues,
+    onShowToast,
+  ]);
+
+  const handleDownloadArabicSrt = useCallback(() => {
+    if (!arCues.length) {
+      onShowToast('No Arabic subtitle track loaded yet.');
+      return;
+    }
+    const base = buildEpisodeDownloadFilename({
+      title: currentTitle.title,
+      kind: currentTitle.kind,
+      season: currentTitle.season,
+      episode: currentTitle.episode,
+    }).replace(/\.mp4$/i, '');
+    const srtText = buildSrtFromCues(arCues);
+    const blob = new Blob([srtText], { type: 'application/x-subrip;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${base}.ar.srt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    onShowToast(`Downloaded ${base}.ar.srt`);
+  }, [arCues, currentTitle, onShowToast]);
 
   const handleSelectEpisode = (epNum: number) => {
     onUpdateTitleState((prev) => ({
@@ -2341,6 +2715,151 @@ export const WatchView: React.FC<WatchViewProps> = ({
     onShowToast(track === 'dub' ? 'Switched audio to Dub' : 'Switched audio to Sub');
   };
 
+  // Fetch AniSkip intro/outro segments when direct playback is active for Anime
+  useEffect(() => {
+    if (currentTitle.kind !== 'Anime' || effectiveInfo.mediaType !== 'video' || !currentTitle.malId) {
+      setSkipSegments([]);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    fetchSkipSegments(currentTitle.malId, currentTitle.episode, currentTitle.durationSeconds, controller.signal)
+      .then((segs) => {
+        if (!cancelled) setSkipSegments(segs);
+      })
+      .catch(() => {
+        if (!cancelled) setSkipSegments([]);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentTitle.kind, currentTitle.malId, currentTitle.episode, currentTitle.durationSeconds, effectiveInfo.mediaType]);
+
+  const directQualityOptions: DirectQualityMirrorOption[] = useMemo(() => {
+    const list =
+      effectiveSource === 'arabic'
+        ? arabicMirrors
+        : effectiveSource === 'witanime'
+          ? witanimeMirrors
+          : [];
+    const activeId =
+      effectiveSource === 'arabic'
+        ? arabicActiveMirrorId
+        : effectiveSource === 'witanime'
+          ? witanimeActiveMirrorId
+          : '';
+    return list
+      .filter((m) => m.mediaType === 'video' && Boolean(m.url))
+      .map((m) => ({
+        id: m.id,
+        label: m.label,
+        quality: m.quality || 'HD',
+        active: m.id === activeId,
+        ready: Boolean(m.url),
+      }));
+  }, [effectiveSource, arabicMirrors, witanimeMirrors, arabicActiveMirrorId, witanimeActiveMirrorId]);
+
+  const handleSelectDirectQualityMirror = useCallback(
+    (mirrorId: string) => {
+      if (effectiveSource === 'arabic') {
+        const mirror = arabicMirrors.find((m) => m.id === mirrorId);
+        if (mirror) handleSelectArabicMirror(mirror);
+      } else if (effectiveSource === 'witanime') {
+        const mirror = witanimeMirrors.find((m) => m.id === mirrorId);
+        if (mirror) handleSelectWitAnimeMirror(mirror);
+      }
+    },
+    [effectiveSource, arabicMirrors, witanimeMirrors, handleSelectArabicMirror, handleSelectWitAnimeMirror]
+  );
+
+  const handleDirectLoaded = useCallback(() => {
+    setFrameLoaded(true);
+    setPlaybackConfirmed(true);
+  }, []);
+
+  const handleDirectTimeSync = useCallback(
+    (time: number, dur: number, playingState: boolean, isPeriodicTick: boolean) => {
+      if (playingState || isPeriodicTick) {
+        setPlaybackConfirmed(true);
+      }
+      syncSubClock(time, playingState, true, isPeriodicTick);
+      onProgressTick(
+        {
+          season: currentTitle.season,
+          episode: currentTitle.episode,
+          currentTime: time,
+          duration: dur,
+        },
+        !playingState && !isPeriodicTick
+      );
+    },
+    [syncSubClock, onProgressTick, currentTitle.season, currentTitle.episode]
+  );
+
+  const handleDirectVideoError = useCallback(() => {
+    if (effectiveSource === 'witanime') {
+      const failedId = witanimeActiveMirrorId;
+      const nextUnavailable =
+        failedId && !witanimeUnavailableIds.includes(failedId)
+          ? [...witanimeUnavailableIds, failedId]
+          : witanimeUnavailableIds;
+      if (failedId && nextUnavailable !== witanimeUnavailableIds) {
+        setWitanimeUnavailableIds(nextUnavailable);
+      }
+      const fallbackMirror = witanimeMirrors.find(
+        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
+      );
+      if (fallbackMirror) {
+        onShowToastRef.current(`${witanimeActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
+        handleSelectWitAnimeMirror(fallbackMirror);
+        return;
+      }
+    } else if (effectiveSource === 'arabic') {
+      const failedId = arabicActiveMirrorId;
+      const retrySig = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+      // Signed CDN URLs (MySeed / LuluStream) can expire after pause; re-mint once before failing over
+      if (arabicTokenRetryKeyRef.current !== retrySig) {
+        arabicTokenRetryKeyRef.current = retrySig;
+        arabicForceRefreshRef.current = true;
+        setArabicRefreshNonce((n) => n + 1);
+        onShowToastRef.current('Refreshing direct Arabic stream link…');
+        return;
+      }
+      const nextUnavailable =
+        failedId && !arabicUnavailableIds.includes(failedId)
+          ? [...arabicUnavailableIds, failedId]
+          : arabicUnavailableIds;
+      if (failedId && nextUnavailable !== arabicUnavailableIds) {
+        setArabicUnavailableIds(nextUnavailable);
+      }
+      const fallbackMirror = arabicMirrors.find(
+        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
+      );
+      if (fallbackMirror) {
+        onShowToastRef.current(`${arabicActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
+        handleSelectArabicMirror(fallbackMirror);
+        return;
+      }
+    }
+    setShowStallHint(true);
+  }, [
+    effectiveSource,
+    titleIdentity,
+    currentTitle.season,
+    currentTitle.episode,
+    witanimeActiveMirrorId,
+    witanimeActiveMirror,
+    witanimeUnavailableIds,
+    witanimeMirrors,
+    handleSelectWitAnimeMirror,
+    arabicActiveMirrorId,
+    arabicActiveMirror,
+    arabicUnavailableIds,
+    arabicMirrors,
+    handleSelectArabicMirror,
+  ]);
+
   const trimmedMaintenanceNotice = maintenanceNotice.trim();
 
   const isAsyncLoadingState =
@@ -2354,11 +2873,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
       : nextAvailableServer
         ? `${effectiveInfo.reason} Switch to ${nextAvailableServer.label} or use Next server above.`
         : `${effectiveInfo.reason} Switch server or reload if playback stalls.`
-    : effectiveInfo.subtitleMode === 'arabic_auto'
-      ? `${effectiveInfo.label} · Arabic subtitles loaded or requested by default · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
-      : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
-        ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift, VidLink & VidSrc.su support Arabic subs) · Click the speaker icon inside Vidy if muted.`
-        : `${effectiveInfo.label} · Select Arabic in CC or use Arabic Sub overlay (${currentTitle.kind === 'Anime' ? 'VidRift, VidLink & VidSrc.su' : 'VidRift, VidLink, VidFast, VidSrc.su & VidRock'} auto-request Arabic) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
+    : effectiveInfo.mediaType === 'video'
+      ? `${effectiveInfo.label} · Ad-free direct stream · Space play/pause · ←/→ seek · S subtitles · E episodes · F fullscreen.`
+      : effectiveInfo.subtitleMode === 'arabic_auto'
+        ? `${effectiveInfo.label} · Arabic subtitles loaded or requested by default · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
+        : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
+          ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift, VidLink & VidSrc.su support Arabic subs) · Click the speaker icon inside Vidy if muted.`
+          : `${effectiveInfo.label} · Select Arabic in CC or use Arabic Sub overlay (${currentTitle.kind === 'Anime' ? 'VidRift, VidLink & VidSrc.su' : 'VidRift, VidLink, VidFast, VidSrc.su & VidRock'} auto-request Arabic) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
 
   const watchedCountInSeason = Object.keys(watchedSet).filter((k) =>
     currentTitle.kind === 'Anime'
@@ -2724,117 +3245,51 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </div>
               </>
             )}
-            {embedded && effectiveInfo.url ? (
-              effectiveInfo.mediaType === 'video' ? (
-                <video
-                  ref={videoRef}
-                  key={`${effectiveInfo.url}:${streamReloadKey}`}
-                  src={effectiveInfo.url}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  onLoadedMetadata={(e) => {
-                    const vid = e.currentTarget;
-                    setFrameLoaded(true);
-                    setPlaybackConfirmed(true);
-                    if (
-                      initialSeekAppliedRef.current !== activeStreamKey &&
-                      lockedResumeSeconds > 3 &&
-                      Number.isFinite(vid.duration) &&
-                      lockedResumeSeconds < vid.duration - 5
-                    ) {
-                      initialSeekAppliedRef.current = activeStreamKey;
-                      try {
-                        vid.currentTime = lockedResumeSeconds;
-                      } catch {
-                        // ignore seek failure on unbuffered stream
-                      }
-                    } else {
-                      initialSeekAppliedRef.current = activeStreamKey;
-                    }
-                    syncSubClock(vid.currentTime, !vid.paused, true, false);
+            {offlinePlaybackResource?.url || (embedded && effectiveInfo.url) ? (
+              offlinePlaybackResource?.url || effectiveInfo.mediaType === 'video' ? (
+                <DirectVideoPlayer
+                  src={offlinePlaybackResource?.url || effectiveInfo.url}
+                  streamKey={offlinePlaybackResource?.url ? `offline:${currentOfflineId}` : activeStreamKey}
+                  initialResumeSeconds={lockedResumeSeconds}
+                  skipSegments={skipSegments}
+                  isFilmMode={isFilmMode}
+                  isOfflinePlayback={Boolean(offlinePlaybackResource?.url)}
+                  hasNextEpisode={Boolean(nextTarget)}
+                  qualityOptions={offlinePlaybackResource?.url ? undefined : directQualityOptions}
+                  onSelectQualityMirror={handleSelectDirectQualityMirror}
+                  offlineStatus={currentOfflineRecord?.status}
+                  offlineProgressPercent={currentOfflineRecord?.progressPercent || 0}
+                  onDownloadOffline={() => void handleStartOfflineDownload()}
+                  onCancelDownload={() => {
+                    void cancelOfflineDownload(currentOfflineId);
+                    onShowToast('Offline download cancelled');
                   }}
-                  onPlay={(e) => {
-                    setFrameLoaded(true);
-                    setPlaybackConfirmed(true);
-                    syncSubClock(e.currentTarget.currentTime, true, true, false);
-                    onProgressTick(
-                      {
-                        season: currentTitle.season,
-                        episode: currentTitle.episode,
-                        currentTime: e.currentTarget.currentTime,
-                        duration: e.currentTarget.duration,
-                      },
-                      false
-                    );
+                  onDownloadMp4={() => void handleStartMp4Download()}
+                  mp4Downloading={mp4Downloading}
+                  mp4ProgressPercent={mp4ProgressPercent}
+                  onCancelMp4={() => {
+                    mp4AbortRef.current?.abort();
+                    setMp4Downloading(false);
+                    onShowToast('MP4 download cancelled');
                   }}
-                  onPause={(e) => {
-                    syncSubClock(e.currentTarget.currentTime, false, true, false);
-                    onProgressTick(
-                      {
-                        season: currentTitle.season,
-                        episode: currentTitle.episode,
-                        currentTime: e.currentTarget.currentTime,
-                        duration: e.currentTarget.duration,
-                      },
-                      true
-                    );
+                  arSubEnabled={arSubEnabled}
+                  onToggleArSub={() => {
+                    setArSubEnabled((prev) => {
+                      const next = !prev;
+                      onShowToast(next ? 'Arabic subtitles ON' : 'Arabic subtitles OFF');
+                      return next;
+                    });
                   }}
-                  onTimeUpdate={(e) => {
-                    const vid = e.currentTarget;
-                    setPlaybackConfirmed(true);
-                    syncSubClock(vid.currentTime, !vid.paused, true, true);
-                    onProgressTick(
-                      {
-                        season: currentTitle.season,
-                        episode: currentTitle.episode,
-                        currentTime: vid.currentTime,
-                        duration: vid.duration,
-                      },
-                      false
-                    );
-                  }}
-                  onEnded={() => {
-                    syncSubClock(videoRef.current?.duration || 0, false, true, false);
-                    triggerEnded();
-                  }}
-                  onError={() => {
-                    if (effectiveSource === 'witanime') {
-                      const failedId = witanimeActiveMirrorId;
-                      const nextUnavailable = failedId && !witanimeUnavailableIds.includes(failedId)
-                        ? [...witanimeUnavailableIds, failedId]
-                        : witanimeUnavailableIds;
-                      if (failedId && nextUnavailable !== witanimeUnavailableIds) {
-                        setWitanimeUnavailableIds(nextUnavailable);
-                      }
-                      const fallbackMirror = witanimeMirrors.find(
-                        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
-                      );
-                      if (fallbackMirror) {
-                        onShowToastRef.current(`${witanimeActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
-                        handleSelectWitAnimeMirror(fallbackMirror);
-                        return;
-                      }
-                    } else if (effectiveSource === 'arabic') {
-                      const failedId = arabicActiveMirrorId;
-                      const nextUnavailable = failedId && !arabicUnavailableIds.includes(failedId)
-                        ? [...arabicUnavailableIds, failedId]
-                        : arabicUnavailableIds;
-                      if (failedId && nextUnavailable !== arabicUnavailableIds) {
-                        setArabicUnavailableIds(nextUnavailable);
-                      }
-                      const fallbackMirror = arabicMirrors.find(
-                        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
-                      );
-                      if (fallbackMirror) {
-                        onShowToastRef.current(`${arabicActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
-                        handleSelectArabicMirror(fallbackMirror);
-                        return;
-                      }
-                    }
-                    setShowStallHint(true);
-                  }}
-                  className="absolute inset-0 z-10 h-full w-full bg-black object-contain"
+                  theaterMode={theaterMode}
+                  isFullscreen={isFullscreen || pseudoFullscreen}
+                  onToggleTheater={() => setTheaterMode((v) => !v)}
+                  onToggleFullscreen={() => void toggleFullscreen()}
+                  onNextEpisode={advanceToNextEpisode}
+                  onLoaded={handleDirectLoaded}
+                  onTimeSync={handleDirectTimeSync}
+                  onEnded={triggerEnded}
+                  onError={handleDirectVideoError}
+                  onShowToast={onShowToast}
                 />
               ) : (
                 <iframe
@@ -3308,6 +3763,38 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
                 <button
                   type="button"
+                  aria-expanded={downloadPanelOpen}
+                  onClick={() => setDownloadPanelOpen((prev) => !prev)}
+                  title="Download video (.MP4), save offline, or export Arabic subtitles"
+                  className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                    downloadPanelOpen
+                      ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                      : mp4Downloading || currentOfflineRecord?.status === 'downloading'
+                        ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                        : currentOfflineRecord?.status === 'completed'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
+                          : 'border-white/10 bg-[#16161d] text-[#d4ced0] hover:border-white/25 hover:text-white'
+                  }`}
+                >
+                  {resolvingDownload ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : currentOfflineRecord?.status === 'completed' ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {mp4Downloading
+                      ? `MP4 ${mp4ProgressPercent}%`
+                      : currentOfflineRecord?.status === 'downloading'
+                        ? `Offline ${currentOfflineRecord.progressPercent}%`
+                        : 'Download'}
+                  </span>
+                  <ChevronDown className={`h-3 w-3 transition-transform ${downloadPanelOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
                   aria-expanded={streamHelpOpen}
                   onClick={() => setStreamHelpOpen((prev) => !prev)}
                   title="Playback help & troubleshooting"
@@ -3322,6 +3809,86 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {downloadPanelOpen && (
+              <div
+                role="region"
+                aria-label="Download options"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/[0.1] bg-[#15151d] px-3.5 py-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={resolvingDownload}
+                    onClick={() => void handleStartMp4Download()}
+                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 tabular-nums ${
+                      mp4Downloading
+                        ? 'border border-amber-400/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                        : 'bg-[#e11d48] text-white hover:bg-[#be123c]'
+                    }`}
+                  >
+                    {mp4Downloading ? (
+                      <>
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Cancel .MP4 ({mp4ProgressPercent}%)</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{resolvingDownload ? 'Finding MP4 stream…' : 'Save .MP4 to Device'}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={resolvingDownload}
+                    onClick={() => void handleStartOfflineDownload()}
+                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 tabular-nums ${
+                      currentOfflineRecord?.status === 'downloading'
+                        ? 'border-amber-400/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                        : currentOfflineRecord?.status === 'completed'
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                          : 'border-white/15 bg-white/[0.06] text-white hover:border-[#e11d48]'
+                    }`}
+                  >
+                    {currentOfflineRecord?.status === 'downloading' ? (
+                      <>
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Cancel Offline ({currentOfflineRecord.progressPercent}%)</span>
+                      </>
+                    ) : currentOfflineRecord?.status === 'completed' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Saved Offline ({currentOfflineRecord.quality})</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Save Offline (In-App)</span>
+                      </>
+                    )}
+                  </button>
+
+                  {arCues.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadArabicSrt}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-3.5 text-xs font-semibold text-[#e4dfe0] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Subtitles className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                      <span>Arabic Sub (.SRT)</span>
+                    </button>
+                  )}
+                </div>
+
+                <span className="text-[11px] text-[#9e989a]">
+                  {effectiveInfo.mediaType === 'video'
+                    ? 'Ready for instant ad-free download'
+                    : 'Auto-resolves best direct MP4/HLS mirror when clicked'}
+                </span>
+              </div>
+            )}
 
             {(effectiveSource === 'witanime' || effectiveSource === 'arabic') && (() => {
               const isArabicSrv = effectiveSource === 'arabic';
@@ -3357,7 +3924,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-[#b9b3b6]">
-                      {serverTitle}{serverActiveMirror ? ` · ${serverActiveMirror}` : ''}
+                      {serverTitle}
+                      {serverActiveMirror ? ` · ${serverActiveMirror}` : ''}
+                      {effectiveInfo.mediaType === 'video' ? ' · Ad-Free' : ''}
                     </span>
                     <div className="flex items-center gap-2">
                       {qualities.length > 1 && (

@@ -352,6 +352,7 @@ test('WitAnime stays strictly on WitAnime HTTP 403 while standalone Arabic resol
           <li data-watch="${'c'.repeat(32)}"><bdi class="watch-server-name">MegaMax 2</bdi><span class="quality">FHD</span></li>
           <li data-watch="${'d'.repeat(32)}"><bdi class="watch-server-name">Mp4upload</bdi><span class="quality">FHD</span></li>
           <li data-watch="${'e'.repeat(32)}"><bdi class="watch-server-name">Uqload</bdi><span class="quality">HD</span></li>
+          <li data-watch="${'f'.repeat(32)}"><bdi class="watch-server-name">Vidmoly</bdi><span class="quality">HD</span></li>
         </ul>`,
         { status: 200 }
       );
@@ -366,6 +367,9 @@ test('WitAnime stays strictly on WitAnime HTTP 403 while standalone Arabic resol
       }
       if (bodyStr.includes('e'.repeat(32))) {
         return Response.json({ play: 'https://uqload.is/e/test789' });
+      }
+      if (bodyStr.includes('f'.repeat(32))) {
+        return Response.json({ play: 'https://vidmoly.net/embed-lazy999.html' });
       }
       return Response.json({ play: '' });
     }
@@ -390,23 +394,25 @@ test('WitAnime stays strictly on WitAnime HTTP 403 while standalone Arabic resol
     });
     assert.equal(arabicPrimary.available, true);
     assert.equal(arabicPrimary.slug, 'a4u--one-piece-gfjgfh');
-    assert.equal(arabicPrimary.sources.length, 2);
+    assert.equal(arabicPrimary.sources.length, 3);
     assert.equal(arabicPrimary.sources[0].id, 'megamax');
     assert.equal(arabicPrimary.sources[0].url, 'https://megamax.me/iframe/TestEmbed123');
     assert.equal(arabicPrimary.sources[1].id, 'mp4upload');
     assert.equal(arabicPrimary.sources[1].url, 'https://mp4upload.com/embed-test456.html');
-    assert.ok(arabicPrimary.mirrors?.some((m) => m.id === 'uqload' && !m.url));
+    assert.equal(arabicPrimary.sources[2].id, 'uqload');
+    assert.equal(arabicPrimary.sources[2].url, 'https://uqload.is/e/test789');
+    assert.ok(arabicPrimary.mirrors?.some((m) => m.id === 'vidmoly' && !m.url));
 
     const arabicSwitched = await resolveArabicAnimeSources({
       slug: arabicPrimary.slug,
       title: 'One Piece',
       format: 'TV',
       episode: 1,
-      prefer: 'uqload',
+      prefer: 'vidmoly',
     });
     assert.equal(arabicSwitched.available, true);
-    assert.equal(arabicSwitched.sources[0].id, 'uqload');
-    assert.equal(arabicSwitched.sources[0].url, 'https://uqload.is/e/test789');
+    assert.equal(arabicSwitched.sources[0].id, 'vidmoly');
+    assert.equal(arabicSwitched.sources[0].url, 'https://vidmoly.net/embed-lazy999.html');
 
     const httpResp = await handleArabicAnimeSourcesRequest(
       new URL('https://example.com/api/arabic/sources?title=One+Piece&format=TV&episode=1')
@@ -1255,5 +1261,290 @@ test('witanimeEdgeHelper grants cold-start timeouts for free Render relays and i
   assert.ok(renderCall?.includes('slug=one-piece'));
 });
 
+test('Arabic AR unpacks MegaMax/Uqload into ad-free direct video streams and skips dead Mp4upload mirrors', async () => {
+  const {
+    resetAnime4upMemoryCachesForTests,
+    resolveArabicAnimeSources,
+    unpackPackerScripts,
+  } = await import('./anime4upFallback');
 
+  const samplePacked = `eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c.toString(a)+'\\\\b','g'),k[c]);return p}('0.1="https://2.3/4/5.6";',7,7,'MDCore|wurl|mxdrop|click|dl|video|mp4'.split('|')))`;
+  const unpacked = unpackPackerScripts(samplePacked);
+  assert.equal(unpacked.length, 1);
+  assert.equal(unpacked[0], 'MDCore.wurl="https://mxdrop.click/dl/video.mp4";');
 
+  const prevFetch = globalThis.fetch;
+  resetAnime4upMemoryCachesForTests();
+
+  const megaMaxDataPage = JSON.stringify({
+    version: 'inertia-v2',
+    component: 'files/mirror/video',
+    props: {
+      streams: {
+        data: [
+          {
+            label: '1080p',
+            mirrors: [
+              { driver: 'lulustream', link: 'https://luplaylu.com/e/cleanHls1080' },
+              { driver: 'mixdrop', link: 'https://mxdrop.click/e/cleanMp41080' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+    if (url.startsWith('https://animee4up.com/?search_param=animes')) {
+      return new Response(
+        `<div class="anime-card-container">
+          <div class="anime-card-title"><h3><a href="https://animee4up.com/anime/dandadan-ar/">Dandadan</a></h3></div>
+          <div class="anime-card-type">TV</div>
+        </div>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/anime/dandadan-ar/') {
+      return new Response(`<a href="https://animee4up.com/episode/dandadan-ep-1/">الحلقة 1</a>`, { status: 200 });
+    }
+    if (url === 'https://animee4up.com/episode/dandadan-ep-1/') {
+      return new Response(
+        `<script>const episodeId = 909;</script>
+        <ul id="episode-servers">
+          <li data-watch="${'1'.repeat(32)}"><bdi class="watch-server-name">MegaMax</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'2'.repeat(32)}"><bdi class="watch-server-name">Mp4upload</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'3'.repeat(32)}"><bdi class="watch-server-name">Uqload</bdi><span class="quality">HD</span></li>
+        </ul>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/episode/dandadan-ep-1/?a4sl_media=1') {
+      const bodyStr = String(init?.body || '');
+      if (bodyStr.includes('1'.repeat(32))) {
+        return Response.json({ play: 'https://megamax.me/iframe/Dandadan1' });
+      }
+      if (bodyStr.includes('2'.repeat(32))) {
+        return Response.json({ play: 'https://mp4upload.com/embed-dead999.html' });
+      }
+      if (bodyStr.includes('3'.repeat(32))) {
+        return Response.json({ play: 'https://uqload.vc/e/ddd1' });
+      }
+      return Response.json({ play: '' });
+    }
+    if (url === 'https://megamax.me/iframe/Dandadan1') {
+      return new Response(
+        `<html><body><div id="app"></div><script data-page="app" type="application/json">${megaMaxDataPage}</script></body></html>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://luplaylu.com/e/cleanHls1080') {
+      return new Response(
+        `<script>jwplayer("v").setup({sources:[{file:"https://cdn.luplaylu.com/hls/dandadan1.m3u8"}]});</script>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://mxdrop.click/e/cleanMp41080') {
+      return new Response(`<script>${samplePacked}</script>`, { status: 200 });
+    }
+    if (url === 'https://mp4upload.com/embed-dead999.html') {
+      return new Response(`<html><head><title>Video removed</title></head></html>`, { status: 200 });
+    }
+    if (url === 'https://uqload.vc/e/ddd1') {
+      return new Response(`<html><body><div id="desk"></div></body></html>`, { status: 200 });
+    }
+    if (url === 'https://uqload.vc/embed-ddd1.html') {
+      return new Response(
+        `<script>eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c.toString(a)+'\\\\b','g'),k[c]);return p}('0:{sources:["https://1.2/3/4/5.6"]}',7,7,'clappr|strm2|uqload.vc|hls2|ddd1|master|m3u8'.split('|')))</script>`,
+        { status: 200 }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await resolveArabicAnimeSources({
+      title: 'Dandadan',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(res.available, true);
+    assert.equal(res.sources[0]?.id, 'megamax_hls');
+    assert.equal(res.sources[0]?.mediaType, 'video');
+    assert.equal(
+      res.sources[0]?.url,
+      '/api/media/proxy?url=https%3A%2F%2Fcdn.luplaylu.com%2Fhls%2Fdandadan1.m3u8&ref=lulustream&fmt=hls'
+    );
+    assert.equal(res.sources[1]?.id, 'megamax_mp4');
+    assert.equal(res.sources[1]?.mediaType, 'video');
+    assert.equal(
+      res.sources[1]?.url,
+      '/api/media/proxy?url=https%3A%2F%2Fmxdrop.click%2Fdl%2Fvideo.mp4&ref=mixdrop&fmt=mp4'
+    );
+    assert.ok(!res.sources.some((s) => s.id === 'mp4upload'), 'Dead Mp4upload mirror must be skipped');
+    assert.ok(res.mirrors?.some((m) => m.id === 'megamax' && m.label === 'MegaMax (Embed)'));
+
+    const uqSwitched = await resolveArabicAnimeSources({
+      slug: res.slug,
+      title: 'Dandadan',
+      format: 'TV',
+      episode: 1,
+      prefer: 'uqload',
+    });
+    assert.equal(uqSwitched.available, true);
+    assert.equal(uqSwitched.sources[0]?.id, 'uqload');
+    assert.equal(uqSwitched.sources[0]?.mediaType, 'video');
+    assert.equal(uqSwitched.sources[0]?.url, 'https://strm2.uqload.vc/hls2/ddd1/master.m3u8');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+
+test('Arabic Film & Series (MySeed) parses Arabic ordinals, decodes mirrors, skips dead 404 quality tiers, and serves verified MP4 streams', async () => {
+  const {
+    decodeMySeedMirrorUrl,
+    parseMySeedEpisodesHtml,
+    parseMySeedSearchHtml,
+    parseMySeedSeasonsHtml,
+    parseMySeedWatchHtml,
+    pickBestMySeedCandidate,
+    resetArabicFilmCachesForTests,
+  } = await import('./arabicFilms');
+  const { resolveArabicAnimeSources } = await import('./anime4upFallback');
+
+  const sampleSearchHtml = `
+    <a title="مسلسل Game of Thrones مترجم" href="https://myseed.sbs/selary/game-of-thrones-sub/">GoT</a>
+    <a title="فيلم Fight Club 1999 مترجم" href="https://myseed.sbs/fight-club-1999/">Fight Club</a>
+    <a title="فيلم Fight Club 1999 مدبلج" href="https://myseed.sbs/fight-club-dub/">Fight Club Dub</a>
+  `;
+  const entries = parseMySeedSearchHtml(sampleSearchHtml);
+  assert.equal(entries.length, 3);
+  const pickedFilm = pickBestMySeedCandidate(entries, ['Fight Club'], 'Film', '1999');
+  assert.equal(pickedFilm?.url, 'https://myseed.sbs/fight-club-1999/');
+  const pickedSeries = pickBestMySeedCandidate(entries, ['Game of Thrones'], 'Series');
+  assert.equal(pickedSeries?.url, 'https://myseed.sbs/selary/game-of-thrones-sub/');
+
+  const sampleSeasonsHtml = `
+    <div class="seasons__switcher">
+      <ul>
+        <li><a href="https://myseed.sbs/selary/got-s1/">الموسم الأول</a></li>
+        <li><a href="https://myseed.sbs/selary/got-s2/">الموسم الثاني</a></li>
+      </ul>
+    </div> </div>
+    <div class="episodes__list">
+      <a href="https://myseed.sbs/got-ep-1/" title="الحلقة 1">1</a>
+      <a href="https://myseed.sbs/got-ep-2/" title="الحلقة 2">2</a>
+    </div>
+    <aside class="sidebar">
+      <a href="https://myseed.sbs/sidebar-ep-99/" title="الحلقة 99">99</a>
+    </aside>
+  `;
+  const seasons = parseMySeedSeasonsHtml(sampleSeasonsHtml);
+  assert.deepEqual(seasons, [
+    { season: 1, url: 'https://myseed.sbs/selary/got-s1/' },
+    { season: 2, url: 'https://myseed.sbs/selary/got-s2/' },
+  ]);
+  const episodes = parseMySeedEpisodesHtml(sampleSeasonsHtml);
+  assert.deepEqual(episodes, [
+    { episode: 1, url: 'https://myseed.sbs/got-ep-1/' },
+    { episode: 2, url: 'https://myseed.sbs/got-ep-2/' },
+  ]);
+
+  const vidmolyB64 = Buffer.from('https://vidmoly.net/embed-test99.html', 'utf8').toString('base64url');
+  assert.equal(
+    decodeMySeedMirrorUrl(`https://m.myseed.pics/vid/?id=${vidmolyB64}`),
+    'https://vidmoly.net/embed-test99.html'
+  );
+  assert.equal(
+    decodeMySeedMirrorUrl(`https://m.myseed.pics/vid/?id=${Buffer.from('https://myseed.sbs/internal', 'utf8').toString('base64')}`),
+    ''
+  );
+
+  const parsedWatch = parseMySeedWatchHtml(`
+    <div data-post="4242"></div>
+    <script>var csrf__token = "tok99";</script>
+    <button data-quality="1080"></button>
+    <button data-quality="720"></button>
+    <ul>
+      <li data-link="https://myseed.sbs/vids.php?t=tok1080" data-server="0" data-qu="1080" data-direct-arabseed="1"></li>
+      <li data-link="https://m.myseed.pics/vid/?id=${vidmolyB64}" data-server="2" data-qu="720"></li>
+    </ul>
+  `);
+  assert.equal(parsedWatch.postId, '4242');
+  assert.equal(parsedWatch.csrfToken, 'tok99');
+  assert.deepEqual(parsedWatch.qualities, ['1080', '720']);
+  assert.equal(parsedWatch.servers.length, 2);
+
+  const prevFetch = globalThis.fetch;
+  resetArabicFilmCachesForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://myseed.sbs/find/')) {
+      return new Response(sampleSearchHtml, { status: 200 });
+    }
+    if (url === 'https://myseed.sbs/fight-club-1999/watch/') {
+      return new Response(
+        `<div data-post="4242"></div>
+         <script>var csrf__token = "tok99";</script>
+         <button data-quality="1080"></button>
+         <button data-quality="720"></button>
+         <ul>
+           <li data-link="/vids.php?t=q1080" data-server="0" data-qu="1080" data-direct-arabseed="1"></li>
+           <li data-link="https://m.myseed.pics/vid/?id=${vidmolyB64}" data-server="2" data-qu="720"></li>
+         </ul>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://myseed.sbs/get__watch__server/') {
+      const bodyStr = String(init?.body || '');
+      if (bodyStr.includes('quality=720')) {
+        return Response.json({ type: 'success', server: '/vids.php?t=q720' });
+      }
+      return Response.json({ type: 'success', server: '/vids.php?t=q1080' });
+    }
+    if (url === 'https://myseed.sbs/vids.php?t=q1080') {
+      return new Response(`<iframe src="https://d.myseed.tv/player-gateway.php?id=1080"></iframe>`, { status: 200 });
+    }
+    if (url === 'https://myseed.sbs/vids.php?t=q720') {
+      return new Response(`<iframe src="https://d.myseed.tv/player-gateway.php?id=720"></iframe>`, { status: 200 });
+    }
+    if (url === 'https://d.myseed.tv/player-gateway.php?id=1080') {
+      return new Response(`<video><source src="https://cdn1.cdn.makeup/good/1080/video.mp4" /></video>`, { status: 200 });
+    }
+    if (url === 'https://d.myseed.tv/player-gateway.php?id=720') {
+      return new Response(`<video><source src="https://cdn2.cdn.makeup/dead/720/video.mp4" /></video>`, { status: 200 });
+    }
+    if (url === 'https://cdn1.cdn.makeup/good/1080/video.mp4') {
+      return new Response(new Uint8Array([0, 0]), { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+    }
+    if (url === 'https://cdn2.cdn.makeup/dead/720/video.mp4') {
+      return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/html' } });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const filmRes = await resolveArabicAnimeSources({
+      title: 'Fight Club',
+      kind: 'Film',
+      year: '1999',
+    });
+    assert.equal(filmRes.available, true);
+    assert.ok(filmRes.slug.startsWith('myseed--'));
+    assert.equal(filmRes.sources.length, 1);
+    assert.equal(filmRes.sources[0]?.id, 'myseed_1080');
+    assert.equal(filmRes.sources[0]?.mediaType, 'video');
+    assert.equal(
+      filmRes.sources[0]?.url,
+      '/api/media/proxy?url=https%3A%2F%2Fcdn1.cdn.makeup%2Fgood%2F1080%2Fvideo.mp4&ref=myseed&fmt=mp4'
+    );
+    assert.ok(!filmRes.mirrors?.some((m) => m.id === 'myseed_720'), 'Stale 404 720p tier must be filtered out');
+    assert.ok(filmRes.mirrors?.some((m) => m.id === 'vidmoly' && m.url === 'https://vidmoly.net/embed-test99.html'));
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetArabicFilmCachesForTests();
+  }
+});

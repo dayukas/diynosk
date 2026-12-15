@@ -11,7 +11,7 @@ export const WAIFU_HELPER_EMAILS: readonly string[] = [
   'mohssineazerty174@gmail.com',
 ];
 
-const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v1';
+const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v2';
 const SITE_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export const ALL_PLAYER_SERVERS: ReadonlyArray<{
@@ -20,17 +20,20 @@ export const ALL_PLAYER_SERVERS: ReadonlyArray<{
   scope: 'all' | 'film_series' | 'anime';
 }> = [
   { id: 'witanime', label: 'WitAnime', scope: 'anime' },
-  { id: 'arabic', label: 'Arabic', scope: 'anime' },
+  { id: 'arabic', label: 'Arabic', scope: 'all' },
   { id: 'vidy', label: 'Vidy', scope: 'all' },
   { id: 'vidrift', label: 'VidRift', scope: 'all' },
   { id: 'direct', label: 'Direct HD', scope: 'all' },
   { id: 'vidlink', label: 'VidLink', scope: 'all' },
   { id: 'vidsrcsu', label: 'VidSrc.su', scope: 'all' },
+  { id: 'vidcore', label: 'VidCore', scope: 'all' },
+  { id: 'cinesrc', label: 'CineSrc', scope: 'all' },
   { id: 'vidfast', label: 'VidFast', scope: 'film_series' },
   { id: 'vidnest', label: 'VidNest', scope: 'all' },
   { id: 'vidcloud', label: 'VidCloud', scope: 'anime' },
   { id: 'animepahe', label: 'AnimePahe', scope: 'anime' },
   { id: 'vidrock', label: 'VidRock', scope: 'film_series' },
+  { id: 'twoembed', label: '2Embed', scope: 'film_series' },
   { id: 'vidsrc', label: 'VidSrc', scope: 'all' },
   { id: 'vidzee', label: 'VidZee', scope: 'film_series' },
   { id: 'vidprime', label: 'VidPrime', scope: 'film_series' },
@@ -47,8 +50,8 @@ export const DEFAULT_SITE_CONFIG: SiteConfigSettings = {
   announcementTone: 'highlight',
   maintenanceNotice: '',
   defaultFilmServer: 'vidy',
-  defaultAnimeServer: 'witanime',
-  disabledServers: [],
+  defaultAnimeServer: 'arabic',
+  disabledServers: ['witanime'],
   allowExplicitAnime: true,
   enableEpisodeAlerts: true,
   enableTvMode: true,
@@ -137,7 +140,7 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
   const seen = new Set<string>();
   for (const s of Array.isArray(raw?.disabledServers) ? raw!.disabledServers : []) {
     const id = String(s || '');
-    if (VALID_SERVER_IDS.has(id) && !seen.has(id) && disabledServers.length < 20) {
+    if (VALID_SERVER_IDS.has(id) && !seen.has(id) && disabledServers.length < 30) {
       seen.add(id);
       disabledServers.push(id as PlayerSourceId);
     }

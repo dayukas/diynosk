@@ -1155,11 +1155,13 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
                           </span>
                         </div>
                         <span className="text-[11px] text-[#8e888a]">
-                          {srv.scope === 'all'
-                            ? 'Movies, Series & Anime'
-                            : srv.scope === 'anime'
-                              ? 'Anime only'
-                              : 'Movies & Series'}
+                          {srv.id === 'witanime' && isDisabled
+                            ? 'Anime only · Hidden until Live'
+                            : srv.scope === 'all'
+                              ? 'Movies, Series & Anime'
+                              : srv.scope === 'anime'
+                                ? 'Anime only'
+                                : 'Movies & Series'}
                         </span>
                       </button>
                     );

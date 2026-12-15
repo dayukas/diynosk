@@ -16,6 +16,9 @@ export type PlayerSourceId =
   | 'vidnest'
   | 'vidprime'
   | 'vidrock'
+  | 'vidcore'
+  | 'cinesrc'
+  | 'twoembed'
   | 'vidsrc'
   | 'direct';
 export type LibraryTab = 'watching' | 'later' | 'favorites' | 'history';
