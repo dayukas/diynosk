@@ -208,3 +208,128 @@ test('DEFAULT_SITE_CONFIG hides WitAnime by default and restores it first when o
   assert.equal(ownerRestoredOrder[0], 'witanime');
   assert.equal(ownerRestoredOrder[1], 'arabic');
 });
+
+test('resolveClientWitRelayOrigins supports https://diynosk.ai.studio via VITE_WITANIME_RELAY_URL and default fallback', async () => {
+  const { DEFAULT_CLIENT_WITANIME_RELAY_URL, resolveClientWitRelayOrigins } = await import('./catalogApi');
+  assert.equal(DEFAULT_CLIENT_WITANIME_RELAY_URL, 'https://diynosk.ai.studio');
+
+  // Empty VITE_WITANIME_RELAY_URL falls back to https://diynosk.ai.studio for Workers visitors
+  assert.deepEqual(
+    resolveClientWitRelayOrigins('', 'https://diynosk.ds-yukas.workers.dev'),
+    ['https://diynosk.ai.studio']
+  );
+
+  // Explicit VITE_WITANIME_RELAY_URL preserves comma-separated order and ignores .workers.dev
+  assert.deepEqual(
+    resolveClientWitRelayOrigins(
+      'https://diynosk.ds-yukas.workers.dev, https://diynosk.ai.studio, https://diynosk.vercel.app',
+      'https://diynosk.ds-yukas.workers.dev'
+    ),
+    ['https://diynosk.ai.studio', 'https://diynosk.vercel.app']
+  );
+
+  // Skips currentOrigin to prevent redundant self-relay calls when loaded directly on https://diynosk.ai.studio
+  assert.deepEqual(
+    resolveClientWitRelayOrigins('https://diynosk.ai.studio', 'https://diynosk.ai.studio'),
+    []
+  );
+});
+
+test('fetchCategoryNewUploads and formatRecentUploadAge surface newest uploads across Films, Series, and Anime', async () => {
+  const { fetchCategoryNewUploads, formatRecentUploadAge } = await import('./catalogApi');
+
+  const now = 1_800_000_000_000;
+  assert.equal(formatRecentUploadAge(now - 10 * 60 * 1000, now), 'Just uploaded');
+  assert.equal(formatRecentUploadAge(now - 3 * 3600 * 1000, now), '3h ago');
+  assert.equal(formatRecentUploadAge(now - 30 * 3600 * 1000, now), 'Yesterday');
+  assert.equal(formatRecentUploadAge(now - 4 * 86400 * 1000, now), '4d ago');
+
+  const prevFetch = globalThis.fetch;
+  const nowSec = Math.floor(Date.now() / 1000);
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/movie/now_playing')) {
+      return Response.json({
+        results: [
+          { id: 101, title: 'Older Movie', release_date: '2024-05-01', poster_path: '/old.jpg', popularity: 90, vote_average: 7.4 },
+          { id: 102, title: 'Brand New Movie', release_date: new Date().toISOString().slice(0, 10), poster_path: '/new.jpg', popularity: 60, vote_average: 8.1 },
+        ],
+      });
+    }
+    if (url.includes('/tv/airing_today')) {
+      return Response.json({
+        results: [
+          { id: 201, name: 'Today Show', first_air_date: '2026-01-01', poster_path: '/today.jpg', vote_average: 8.5 },
+        ],
+      });
+    }
+    if (url.includes('/tv/on_the_air')) {
+      return Response.json({
+        results: [
+          { id: 202, name: 'Weekly Show', first_air_date: '2025-10-01', poster_path: '/week.jpg', vote_average: 7.9 },
+        ],
+      });
+    }
+    if (url === 'https://graphql.anilist.co') {
+      return Response.json({
+        data: {
+          Page: {
+            airingSchedules: [
+              {
+                id: 1,
+                episode: 12,
+                airingAt: nowSec - 900,
+                media: {
+                  id: 301,
+                  type: 'ANIME',
+                  format: 'TV',
+                  isAdult: false,
+                  episodes: 24,
+                  averageScore: 84,
+                  genres: ['Action'],
+                  startDate: { year: 2026 },
+                  title: { english: 'Fresh Anime' },
+                  coverImage: { large: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx301.jpg' },
+                },
+              },
+              {
+                id: 2,
+                episode: 99,
+                airingAt: nowSec - 1200,
+                media: {
+                  id: 302,
+                  type: 'ANIME',
+                  format: 'OVA',
+                  isAdult: true,
+                  genres: ['Hentai'],
+                  title: { english: 'Adult Entry' },
+                  coverImage: { large: '' },
+                },
+              },
+            ],
+          },
+        },
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const films = await fetchCategoryNewUploads('Film');
+    assert.equal(films[0]?.title, 'Brand New Movie');
+    assert.equal(films[0]?.statusCue, 'Just uploaded');
+
+    const series = await fetchCategoryNewUploads('Series');
+    assert.equal(series[0]?.title, 'Today Show');
+    assert.equal(series[0]?.statusCue, 'Uploaded today');
+    assert.equal(series[1]?.statusCue, 'New episodes');
+
+    const anime = await fetchCategoryNewUploads('Anime');
+    assert.equal(anime.length, 1);
+    assert.equal(anime[0]?.title, 'Fresh Anime');
+    assert.equal(anime[0]?.statusCue, 'Ep 12 · Just uploaded');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+

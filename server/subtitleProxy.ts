@@ -1,9 +1,11 @@
+import { resolveRelayOrigins } from './witanimeEdgeHelper.ts';
 import { queryWitAnimeSubtitleTracks } from './witanimeProxy.ts';
 
 export interface ProxySubtitleEnv {
   SUBDL_API_KEY?: string;
   WYZIE_API_KEY?: string;
   WITANIME_RELAY_URL?: string;
+  requestOrigin?: string;
 }
 
 export interface ProxySubtitleTrack {
@@ -730,14 +732,20 @@ export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEn
   const shouldQueryWitAnime = Boolean(witanimeSlug || (isAnime && titleQuery));
 
   if (!hasValidImdb && !shouldQueryWitAnime) {
-    return Response.json({ error: 'Valid imdbId (e.g. tt0816692) or anime title/slug is required.' }, { status: 400 });
+    return Response.json(
+      { error: 'Valid imdbId (e.g. tt0816692) or anime title/slug is required.' },
+      { status: 400, headers: SUBTITLE_FILE_CORS_HEADERS }
+    );
   }
 
   const cacheKey = `${typeParam}:${imdbId}:${tmdbId}:${witanimeSlug}:${season}:${episode}:${absEpisode}:${titleQuery.toLowerCase()}:${Boolean(env.SUBDL_API_KEY)}:${Boolean(env.WYZIE_API_KEY)}`;
   const cached = searchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return Response.json(cached.payload, {
-      headers: { 'Cache-Control': 'public, max-age=600' },
+      headers: {
+        ...SUBTITLE_FILE_CORS_HEADERS,
+        'Cache-Control': 'public, max-age=600',
+      },
     });
   }
 
@@ -764,44 +772,43 @@ export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEn
     jobs.push(
       (async () => {
         let rows: Awaited<ReturnType<typeof queryWitAnimeSubtitleTracks>> = [];
-        const rawRelay = String(env.WITANIME_RELAY_URL || '').trim();
-        if (rawRelay) {
+        const selfOrigin = env.requestOrigin || (url.protocol === 'https:' ? url.origin : undefined);
+        const relayOrigins = resolveRelayOrigins(env.WITANIME_RELAY_URL, selfOrigin);
+        for (const relayOrigin of relayOrigins) {
           try {
-            const u = new URL(rawRelay);
-            const host = u.hostname.toLowerCase();
-            if (u.protocol === 'https:' && !host.endsWith('.workers.dev') && host !== 'localhost') {
-              const qp = new URLSearchParams();
-              if (witanimeSlug) qp.set('slug', witanimeSlug);
-              if (titleQuery) qp.set('title', titleQuery);
-              qp.set('episode', String(absEpisode || episode));
-              const relayRes = await fetchWithTimeout(`${u.origin}/api/witanime/sources?${qp.toString()}`, {
-                headers: { Accept: 'application/json' },
-              }, 5500);
-              if (relayRes.ok) {
-                const json = (await relayRes.json()) as {
-                  slug?: string;
-                  episode?: number;
-                  subtitleTracks?: Array<{ label?: string; url?: string }>;
-                };
-                if (Array.isArray(json?.subtitleTracks) && json.subtitleTracks.length > 0) {
-                  rows = json.subtitleTracks
-                    .filter((t) => t?.url && isAllowedSubtitleUrl(t.url))
-                    .map((t, idx) => ({
-                      id: `witanime:${json.slug || witanimeSlug || 'ep'}:${json.episode || episode}:${idx}`,
-                      label: t.label || 'WitAnime · العربية',
-                      releaseName: `${json.slug || titleQuery || 'WitAnime'} Ep ${json.episode || episode} (WitAnime)`,
-                      url: String(t.url),
-                      rawUrl: String(t.url),
-                      lang: 'ar' as const,
-                      source: 'WitAnime' as const,
-                      qualityScore: 80 - idx,
-                      isAi: false as const,
-                    }));
-                }
-              }
+            const qp = new URLSearchParams();
+            if (witanimeSlug) qp.set('slug', witanimeSlug);
+            if (titleQuery) qp.set('title', titleQuery);
+            qp.set('episode', String(absEpisode || episode));
+            const relayRes = await fetchWithTimeout(
+              `${relayOrigin}/api/witanime/sources?${qp.toString()}`,
+              { headers: { Accept: 'application/json' } },
+              6000
+            );
+            if (!relayRes.ok) continue;
+            const json = (await relayRes.json()) as {
+              slug?: string;
+              episode?: number;
+              subtitleTracks?: Array<{ label?: string; url?: string }>;
+            };
+            if (Array.isArray(json?.subtitleTracks) && json.subtitleTracks.length > 0) {
+              rows = json.subtitleTracks
+                .filter((t) => t?.url && isAllowedSubtitleUrl(t.url))
+                .map((t, idx) => ({
+                  id: `witanime:${json.slug || witanimeSlug || 'ep'}:${json.episode || episode}:${idx}`,
+                  label: t.label || 'WitAnime · العربية',
+                  releaseName: `${json.slug || titleQuery || 'WitAnime'} Ep ${json.episode || episode} (WitAnime)`,
+                  url: String(t.url),
+                  rawUrl: String(t.url),
+                  lang: 'ar' as const,
+                  source: 'WitAnime' as const,
+                  qualityScore: 80 - idx,
+                  isAi: false as const,
+                }));
+              if (rows.length > 0) break;
             }
           } catch {
-            // fall through to local WitAnime subtitle query
+            // try next relay or fall through to local WitAnime subtitle query
           }
         }
         if (rows.length === 0) {
@@ -875,7 +882,10 @@ export async function handleSubtitleSearchRequest(url: URL, env: ProxySubtitleEn
   pruneCache(searchCache, 180);
 
   return Response.json(payload, {
-    headers: { 'Cache-Control': 'public, max-age=600' },
+    headers: {
+      ...SUBTITLE_FILE_CORS_HEADERS,
+      'Cache-Control': 'public, max-age=600',
+    },
   });
 }
 
@@ -1041,7 +1051,7 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
     });
   }
 
-  let upstream: Response;
+  let upstream: Response | null = null;
   try {
     upstream = await fetchWithTimeout(
       fetchUrl,
@@ -1053,6 +1063,39 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
       8000
     );
   } catch {
+    upstream = null;
+  }
+
+  const isWitAnimeHost = (() => {
+    try {
+      const h = new URL(fetchUrl).hostname.toLowerCase();
+      return h === 'witanime.site' || h.endsWith('.witanime.site');
+    } catch {
+      return false;
+    }
+  })();
+
+  if ((!upstream || upstream.status === 403 || upstream.status === 401) && isWitAnimeHost && env?.WITANIME_RELAY_URL) {
+    const selfOrigin = env.requestOrigin || (url.protocol === 'https:' ? url.origin : undefined);
+    const relayOrigins = resolveRelayOrigins(env.WITANIME_RELAY_URL, selfOrigin);
+    for (const relayOrigin of relayOrigins) {
+      try {
+        const relayed = await fetchWithTimeout(
+          `${relayOrigin}/api/subtitles/file${url.search}`,
+          { headers: { Accept: '*/*' } },
+          8000
+        );
+        if (relayed.ok) {
+          upstream = relayed;
+          break;
+        }
+      } catch {
+        // try next relay
+      }
+    }
+  }
+
+  if (!upstream) {
     return Response.json({ error: 'Upstream subtitle request timed out.' }, { status: 504, headers: SUBTITLE_FILE_CORS_HEADERS });
   }
 

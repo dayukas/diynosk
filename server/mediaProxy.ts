@@ -31,7 +31,9 @@ export type MediaRefererPreset =
   | 'videa'
   | 'ok'
   | 'mail'
-  | 'myseed';
+  | 'myseed'
+  | 'vidmoly'
+  | 'sendvid';
 
 const REFERER_PRESETS: Record<Exclude<MediaRefererPreset, ''>, { referer: string; origin: string }> = {
   vidrock: { referer: 'https://vidrock.net/', origin: 'https://vidrock.net' },
@@ -46,6 +48,8 @@ const REFERER_PRESETS: Record<Exclude<MediaRefererPreset, ''>, { referer: string
   ok: { referer: 'https://ok.ru/', origin: 'https://ok.ru' },
   mail: { referer: 'https://my.mail.ru/', origin: 'https://my.mail.ru' },
   myseed: { referer: 'https://d.myseed.tv/', origin: 'https://d.myseed.tv' },
+  vidmoly: { referer: 'https://vidmoly.net/', origin: 'https://vidmoly.net' },
+  sendvid: { referer: 'https://sendvid.com/', origin: 'https://sendvid.com' },
 };
 
 export function normalizeRefererPreset(raw: string | null | undefined): MediaRefererPreset {

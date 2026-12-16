@@ -3,6 +3,7 @@ import { handleDirectStreamsRequest } from './server/directProviders.ts';
 import { handleMediaProxyRequest } from './server/mediaProxy.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest, type ProxySubtitleEnv } from './server/subtitleProxy.ts';
 import {
+  DEFAULT_WITANIME_RELAY_ORIGINS,
   isValidWitAnimeDetailBody,
   isValidWitCatalogBody,
   isValidWitSourcesBody,
@@ -29,15 +30,14 @@ interface ExecutionContextLike {
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
-const DEFAULT_VERCEL_FALLBACK_RELAY = 'https://diynosk.vercel.app';
-
 async function fetchFromWitAnimeRelayOrLocal(
   url: URL,
   env: WorkerEnv,
   localHandler: () => Promise<Response>,
   validator: (bodyText: string) => boolean
 ): Promise<Response> {
-  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL || DEFAULT_VERCEL_FALLBACK_RELAY);
+  const selfOrigin = url.protocol === 'https:' ? url.origin : undefined;
+  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL || DEFAULT_WITANIME_RELAY_ORIGINS, selfOrigin);
   for (const relayOrigin of relays) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), resolveRelayTimeoutMs(relayOrigin));
@@ -57,6 +57,7 @@ async function fetchFromWitAnimeRelayOrLocal(
             'Content-Type': relayed.headers.get('Content-Type') || 'application/json',
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
           },
         });
       }
@@ -128,9 +129,52 @@ async function handleWithEdgeCache(
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx?: ExecutionContextLike): Promise<Response> {
     const url = new URL(request.url);
+    const effectiveRelayUrl = env.WITANIME_RELAY_URL || DEFAULT_WITANIME_RELAY_ORIGINS;
+    const subtitleEnv: ProxySubtitleEnv = {
+      ...env,
+      WITANIME_RELAY_URL: effectiveRelayUrl,
+      requestOrigin: url.protocol === 'https:' ? url.origin : undefined,
+    };
 
-    if (url.pathname === '/api/subtitles' && request.method === 'GET') {
-      return handleSubtitleSearchRequest(url, env);
+    if (url.pathname === '/api/health') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return Response.json(
+          { ok: true, service: 'diynosk-worker' },
+          {
+            headers: {
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, OPTIONS',
+              'Cache-Control': 'no-store',
+            },
+          }
+        );
+      }
+    }
+
+    if (url.pathname === '/api/subtitles') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return handleSubtitleSearchRequest(url, subtitleEnv);
+      }
     }
 
     if (url.pathname === '/api/subtitles/file') {
@@ -140,11 +184,12 @@ export default {
           headers: {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
           },
         });
       }
       if (request.method === 'GET') {
-        return handleSubtitleFileRequest(url, env);
+        return handleSubtitleFileRequest(url, subtitleEnv);
       }
     }
 
@@ -155,6 +200,7 @@ export default {
           headers: {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
           },
         });
       }
@@ -189,6 +235,7 @@ export default {
           headers: {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
           },
         });
       }
@@ -217,6 +264,7 @@ export default {
           headers: {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
           },
         });
       }
@@ -245,6 +293,7 @@ export default {
           headers: {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
           },
         });
       }
@@ -256,7 +305,7 @@ export default {
           () =>
             resolveEdgeWitSourcesWithRelayAndSharedCache({
               url,
-              relayEnv: env.WITANIME_RELAY_URL || DEFAULT_VERCEL_FALLBACK_RELAY,
+              relayEnv: effectiveRelayUrl,
               localHandler: (effectiveUrl) => handleWitAnimeSourcesRequest(effectiveUrl),
             }),
           (res, body) => res.ok && isValidWitSourcesBody(body),
@@ -297,7 +346,7 @@ export default {
               return false;
             }
           },
-          604800
+          1800
         );
       }
     }

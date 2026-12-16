@@ -103,17 +103,30 @@ function safeDecodeUri(raw: string): string {
   }
 }
 
+const DEAD_OR_BLOCKED_HOST_PATTERNS = [
+  'anime4up.',
+  'animee4up.com',
+  'ristoanime.cc',
+  'sibnet.ru',
+  'verystream.com',
+  'gounlimited.to',
+  'uptostream.com',
+  'uptobox.com',
+  'openload.co',
+  'oload.',
+  'streamango.com',
+];
+
 function isDisallowedHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!h || h === 'localhost' || hostIsPrivateIp(h) || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (
-    h === 'animee4up.com' ||
-    h.endsWith('.animee4up.com') ||
-    h.includes('anime4up.') ||
-    h === 'ristoanime.cc' ||
-    h.endsWith('.ristoanime.cc')
-  ) {
-    return true;
+  if (h.includes('anime4up.')) return true;
+  for (const pat of DEAD_OR_BLOCKED_HOST_PATTERNS) {
+    if (pat.endsWith('.')) {
+      if (h.includes(pat)) return true;
+    } else if (h === pat || h.endsWith(`.${pat}`)) {
+      return true;
+    }
   }
   return false;
 }
@@ -258,6 +271,119 @@ export async function extractLuluStreamHls(rawUrl: string): Promise<string> {
   return '';
 }
 
+export async function verifyPlayableStreamUrl(
+  streamUrl: string,
+  referer?: string,
+  expectedKind: 'hls' | 'mp4' = 'hls'
+): Promise<boolean> {
+  const clean = normalizeStreamUrl(streamUrl);
+  if (!clean) return false;
+  try {
+    const headers: Record<string, string> = {
+      'User-Agent': A4U_HEADERS['User-Agent'],
+      Accept: '*/*',
+    };
+    if (referer) headers.Referer = referer;
+    if (expectedKind === 'mp4') headers.Range = 'bytes=0-1';
+    const res = await fetchWithTimeout(clean, { headers }, 4500);
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    if (expectedKind === 'hls') {
+      const txt = res.ok ? await res.text().catch(() => '') : '';
+      return res.ok && !ct.includes('text/html') && txt.includes('#EXTM3U');
+    }
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore
+    }
+    return (res.status === 200 || res.status === 206) && !ct.includes('text/html');
+  } catch {
+    return false;
+  }
+}
+
+const DEAD_EMBED_TEXT_RE =
+  /Request forbidden by administrative rules|This video not found!?|Video not found|File Not Found|File was deleted|This file has been deleted|Video removed|This video has been removed|This video has been deleted|has left the building|no longer available|does not exist|Автор данного видео не найден|Видео удалено|заблокировано|The author of this video has not been found|Video has been blocked|Error\.\s*Page cannot be displayed|Please contact your service provider for more details/i;
+
+export type ArabicMirrorHealthStatus = 'ok' | 'challenge' | 'dead';
+
+export async function probeArabicMirrorHealth(
+  embedUrl: string,
+  referer = `${ANIME4UP_BASE_URL}/`
+): Promise<ArabicMirrorHealthStatus> {
+  const cleanUrl = normalizeStreamUrl(embedUrl);
+  if (!cleanUrl) return 'dead';
+
+  const cacheKey = `probe::${cleanUrl}`;
+  const cached = getDirectCache<ArabicMirrorHealthStatus>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let host = '';
+  try {
+    host = new URL(cleanUrl).hostname.toLowerCase();
+  } catch {
+    return 'dead';
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: referer,
+        },
+      },
+      4500
+    );
+
+    const cfMitigated = String(res.headers.get('cf-mitigated') || '').toLowerCase();
+    const html = await res.text().catch(() => '');
+
+    const isBotChallenge =
+      cfMitigated === 'challenge' ||
+      ((res.status === 403 || res.status === 503) &&
+        (/Just a moment\.\.\.|DDoS-Guard|Checking your browser before accessing/i.test(html) ||
+          /<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(html)) &&
+        !/Access denied\s*\||Request forbidden by administrative rules/i.test(html));
+
+    if (isBotChallenge) {
+      setDirectCache(cacheKey, 'challenge', 10 * 60 * 1000);
+      return 'challenge';
+    }
+
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      res.status === 404 ||
+      res.status === 410 ||
+      res.status === 451 ||
+      res.status >= 520
+    ) {
+      setDirectCache(cacheKey, 'dead', 20 * 60 * 1000);
+      return 'dead';
+    }
+
+    if (host.includes('ok.ru')) {
+      const okDead = !html.includes('data-options=') || DEAD_EMBED_TEXT_RE.test(html);
+      const outcome: ArabicMirrorHealthStatus = okDead ? 'dead' : 'ok';
+      setDirectCache(cacheKey, outcome, okDead ? 20 * 60 * 1000 : 10 * 60 * 1000);
+      return outcome;
+    }
+
+    if (DEAD_EMBED_TEXT_RE.test(html)) {
+      setDirectCache(cacheKey, 'dead', 20 * 60 * 1000);
+      return 'dead';
+    }
+
+    setDirectCache(cacheKey, 'ok', 10 * 60 * 1000);
+    return 'ok';
+  } catch {
+    setDirectCache(cacheKey, 'dead', 5 * 60 * 1000);
+    return 'dead';
+  }
+}
+
 export async function extractMixDropMp4(rawUrl: string): Promise<string> {
   const cleanUrl = normalizeStreamUrl(rawUrl);
   if (!cleanUrl) return '';
@@ -279,6 +405,10 @@ export async function extractMixDropMp4(rawUrl: string): Promise<string> {
     );
     if (!res.ok) return '';
     const html = await res.text();
+    if (DEAD_EMBED_TEXT_RE.test(html)) {
+      setDirectCache(cacheKey, '', 20 * 60 * 1000);
+      return '';
+    }
     const candidates = [...unpackPackerScripts(html), html];
     for (const src of candidates) {
       const m =
@@ -306,7 +436,7 @@ export async function extractUqloadHls(
   if (cached !== undefined) return cached;
 
   const parseUqloadHtml = (html: string): { dead: boolean; directUrl: string } => {
-    if (/File was deleted|File Not Found|Video not found|This video has been removed|no longer available/i.test(html)) {
+    if (DEAD_EMBED_TEXT_RE.test(html)) {
       return { dead: true, directUrl: '' };
     }
     const candidates = [...unpackPackerScripts(html), html];
@@ -335,19 +465,37 @@ export async function extractUqloadHls(
       5500
     );
     const resolvedUrl = normalizeStreamUrl(res.url || cleanUrl) || cleanUrl;
-    if (res.ok) {
-      const html = await res.text();
-      const parsed = parseUqloadHtml(html);
+    if (res.status === 404 || res.status === 410) {
+      const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+      setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+      return deadOutcome;
+    }
+
+    const inspectParsed = async (parsed: { dead: boolean; directUrl: string }) => {
       if (parsed.dead) {
         const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
         setDirectCache(cacheKey, deadOutcome, 30 * 60 * 1000);
         return deadOutcome;
       }
       if (parsed.directUrl) {
+        const isHls = /\.m3u8(\?|$)/i.test(parsed.directUrl);
+        const alive = await verifyPlayableStreamUrl(parsed.directUrl, 'https://uqload.cx/', isHls ? 'hls' : 'mp4');
+        if (!alive) {
+          const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+          setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+          return deadOutcome;
+        }
         const outcome = { dead: false, directUrl: parsed.directUrl, mediaType: 'video' as const };
         setDirectCache(cacheKey, outcome);
         return outcome;
       }
+      return null;
+    };
+
+    if (res.ok) {
+      const html = await res.text();
+      const out = await inspectParsed(parseUqloadHtml(html));
+      if (out) return out;
     }
 
     // Uqload /e/<id> serves a click-to-play stub without sources; /embed-<id>.html holds the player manifest.
@@ -364,23 +512,132 @@ export async function extractUqloadHls(
         },
         5500
       );
+      if (embedRes.status === 404 || embedRes.status === 410) {
+        const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+        setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+        return deadOutcome;
+      }
       if (embedRes.ok) {
         const embedHtml = await embedRes.text();
-        const parsed = parseUqloadHtml(embedHtml);
-        if (parsed.dead) {
-          const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
-          setDirectCache(cacheKey, deadOutcome, 30 * 60 * 1000);
-          return deadOutcome;
-        }
-        if (parsed.directUrl) {
-          const outcome = { dead: false, directUrl: parsed.directUrl, mediaType: 'video' as const };
-          setDirectCache(cacheKey, outcome);
+        const out = await inspectParsed(parseUqloadHtml(embedHtml));
+        if (out) return out;
+      }
+    }
+  } catch {
+    // keep iframe fallback on network error
+  }
+  return { dead: false, directUrl: '', mediaType: 'iframe' };
+}
+
+export async function extractVidmolyHls(
+  embedUrl: string
+): Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }> {
+  const cleanUrl = normalizeStreamUrl(embedUrl);
+  if (!cleanUrl) return { dead: true, directUrl: '', mediaType: 'iframe' };
+  const cacheKey = `vidmoly::${cleanUrl}`;
+  const cached = getDirectCache<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: `${ANIME4UP_BASE_URL}/`,
+        },
+      },
+      5500
+    );
+    const cfMitigated = String(res.headers.get('cf-mitigated') || '').toLowerCase();
+    const html = await res.text().catch(() => '');
+
+    if (
+      res.status === 404 ||
+      res.status === 410 ||
+      DEAD_EMBED_TEXT_RE.test(html)
+    ) {
+      const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+      setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+      return deadOutcome;
+    }
+
+    if (res.status === 403) {
+      if (cfMitigated === 'challenge' || /Just a moment\.\.\./i.test(html)) {
+        return { dead: false, directUrl: '', mediaType: 'iframe' };
+      }
+      const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+      setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+      return deadOutcome;
+    }
+
+    if (res.ok) {
+      const candidates = [html, ...unpackPackerScripts(html)];
+      for (const src of candidates) {
+        const m =
+          src.match(/file\s*:\s*["'](https?:\/\/[^"']+\.m3u8[^"']*)["']/i) ||
+          src.match(/(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i);
+        const hlsUrl = normalizeStreamUrl(m?.[1] || '');
+        if (hlsUrl && (await verifyPlayableStreamUrl(hlsUrl, 'https://vidmoly.net/', 'hls'))) {
+          const outcome = {
+            dead: false,
+            directUrl: buildMediaProxyPath(hlsUrl, { ref: 'vidmoly', fmt: 'hls' }),
+            mediaType: 'video' as const,
+          };
+          setDirectCache(cacheKey, outcome, 15 * 60 * 1000);
           return outcome;
         }
       }
     }
   } catch {
-    // keep iframe fallback on network error
+    // treat timeout on unknown node safely
+  }
+  return { dead: false, directUrl: '', mediaType: 'iframe' };
+}
+
+export async function extractSendvidMp4(
+  embedUrl: string
+): Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }> {
+  const cleanUrl = normalizeStreamUrl(embedUrl);
+  if (!cleanUrl) return { dead: true, directUrl: '', mediaType: 'iframe' };
+  const cacheKey = `sendvid::${cleanUrl}`;
+  const cached = getDirectCache<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: `${ANIME4UP_BASE_URL}/`,
+        },
+      },
+      5500
+    );
+    const html = await res.text().catch(() => '');
+    if (res.status === 404 || res.status === 410 || DEAD_EMBED_TEXT_RE.test(html)) {
+      const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+      setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+      return deadOutcome;
+    }
+    if (res.ok) {
+      const m =
+        html.match(/video_source\s*=\s*["']((?:https?:)?\/\/[^"']+)["']/i) ||
+        html.match(/<source[^>]+src=["']((?:https?:)?\/\/[^"']+)["']/i);
+      const mp4Url = normalizeStreamUrl(m?.[1] || '');
+      if (mp4Url && (await verifyPlayableStreamUrl(mp4Url, 'https://sendvid.com/', 'mp4'))) {
+        const outcome = {
+          dead: false,
+          directUrl: buildMediaProxyPath(mp4Url, { ref: 'sendvid', fmt: 'mp4' }),
+          mediaType: 'video' as const,
+        };
+        setDirectCache(cacheKey, outcome, 15 * 60 * 1000);
+        return outcome;
+      }
+    }
+  } catch {
+    // ignore transient error
   }
   return { dead: false, directUrl: '', mediaType: 'iframe' };
 }
@@ -403,7 +660,7 @@ export async function isMp4uploadDead(embedUrl: string): Promise<boolean> {
       },
       4500
     );
-    if (res.status === 410) {
+    if (res.status === 404 || res.status === 410) {
       setDirectCache(cacheKey, true, 30 * 60 * 1000);
       return true;
     }
@@ -411,7 +668,7 @@ export async function isMp4uploadDead(embedUrl: string): Promise<boolean> {
     const html = await res.text();
     const dead =
       /<title>\s*Video removed\s*<\/title>/i.test(html) ||
-      /File was deleted|This video has left the building|Video not found|This video has been removed/i.test(html);
+      DEAD_EMBED_TEXT_RE.test(html);
     setDirectCache(cacheKey, dead, dead ? 30 * 60 * 1000 : 10 * 60 * 1000);
     return dead;
   } catch {
@@ -435,13 +692,31 @@ interface MegaMaxStreamTier {
   mirrors?: Array<{ driver?: string; link?: string }>;
 }
 
+function normalizeMegaMaxMirrorPageUrl(rawUrl: string): string {
+  const clean = normalizeStreamUrl(rawUrl);
+  if (!clean) return '';
+  try {
+    const u = new URL(clean);
+    if (u.hostname.includes('megamax')) {
+      const m = u.pathname.match(/^\/(?:e|d|embed)\/([a-z0-9_-]+)/i);
+      if (m) {
+        u.pathname = `/iframe/${m[1]}`;
+        return u.href;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return clean;
+}
+
 export async function unwrapMegaMaxDirectStreams(
   iframeUrl: string,
   serverId: string,
   serverLabel: string,
   fallbackQuality: string
 ): Promise<WitAnimeResolvedSource[]> {
-  const cleanUrl = normalizeStreamUrl(iframeUrl);
+  const cleanUrl = normalizeMegaMaxMirrorPageUrl(iframeUrl);
   if (!cleanUrl) return [];
   const cacheKey = `megamax::${serverId}::${cleanUrl}`;
   const cached = getDirectCache<WitAnimeResolvedSource[]>(cacheKey);
@@ -467,7 +742,7 @@ export async function unwrapMegaMaxDirectStreams(
     const rawJsonText = scriptJsonMatch?.[1] || attrJsonMatch?.[1] || '';
     if (!rawJsonText) return [];
 
-    let dataPage: { version?: string; component?: string; props?: { streams?: { data?: MegaMaxStreamTier[] } } } | null = null;
+    let dataPage: { version?: string; component?: string; props?: { streams?: { data?: MegaMaxStreamTier[] | string } } } | null = null;
     try {
       dataPage = JSON.parse(scriptJsonMatch ? rawJsonText : decodeHtml(rawJsonText));
     } catch {
@@ -479,7 +754,7 @@ export async function unwrapMegaMaxDirectStreams(
     }
 
     let tiers: MegaMaxStreamTier[] = Array.isArray(dataPage?.props?.streams?.data)
-      ? dataPage!.props!.streams!.data!
+      ? (dataPage!.props!.streams!.data as MegaMaxStreamTier[])
       : [];
 
     if (tiers.length === 0 && dataPage?.version) {
@@ -500,7 +775,7 @@ export async function unwrapMegaMaxDirectStreams(
         5500
       );
       if (partialRes.ok) {
-        const partialJson = (await partialRes.json()) as { props?: { streams?: { data?: MegaMaxStreamTier[] } } };
+        const partialJson = (await partialRes.json()) as { props?: { streams?: { data?: MegaMaxStreamTier[] | string } } };
         if (Array.isArray(partialJson?.props?.streams?.data)) {
           tiers = partialJson.props.streams.data;
         }
@@ -518,6 +793,7 @@ export async function unwrapMegaMaxDirectStreams(
 
     const luluCandidates: Array<{ link: string; quality: string }> = [];
     const mixdropCandidates: Array<{ link: string; quality: string }> = [];
+    const vidmolyCandidates: Array<{ link: string; quality: string }> = [];
 
     for (const { tier, mapped } of rankedTiers) {
       for (const mirror of Array.isArray(tier.mirrors) ? tier.mirrors : []) {
@@ -531,6 +807,10 @@ export async function unwrapMegaMaxDirectStreams(
         } else if (driver === 'mixdrop' || /mixdrop|mxdrop/i.test(link)) {
           if (!mixdropCandidates.some((c) => c.link === link)) {
             mixdropCandidates.push({ link, quality: mapped.label });
+          }
+        } else if (driver === 'vidmoly' || /vidmoly/i.test(link)) {
+          if (!vidmolyCandidates.some((c) => c.link === link)) {
+            vidmolyCandidates.push({ link, quality: mapped.label });
           }
         }
       }
@@ -572,6 +852,24 @@ export async function unwrapMegaMaxDirectStreams(
 
     const [luluSource, mixdropSource] = await Promise.all([resolveFirstLulu(), resolveFirstMixDrop()]);
     const extracted = [luluSource, mixdropSource].filter((x): x is WitAnimeResolvedSource => Boolean(x));
+
+    if (extracted.length === 0 && vidmolyCandidates.length > 0) {
+      for (const cand of vidmolyCandidates.slice(0, 2)) {
+        const vm = await extractVidmolyHls(cand.link);
+        if (!vm.dead && vm.directUrl) {
+          extracted.push({
+            id: `${serverId}_hls`,
+            label: `${serverLabel} Direct`,
+            url: vm.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          });
+          break;
+        }
+      }
+    }
+
     if (extracted.length > 0) {
       setDirectCache(cacheKey, extracted, 15 * 60 * 1000);
     }
@@ -718,8 +1016,8 @@ export interface Anime4upServerCandidate {
 function canonicalA4uHost(rawName: string): { key: string; label: string; priority: number; blocked: boolean } {
   const lower = String(rawName || '').trim().toLowerCase();
   if (!lower) return { key: 'other', label: 'Mirror', priority: 30, blocked: false };
-  // anime4up1 / anime4up2 enforce frame-ancestors 'self' and cannot be embedded externally
-  if (lower.includes('anime4up') || lower.includes('4shared')) {
+  // anime4up1/2 enforce frame-ancestors 'self'; 4shared and sibnet fail in external embeds
+  if (lower.includes('anime4up') || lower.includes('4shared') || lower.includes('sibnet')) {
     return { key: lower.replace(/[^a-z0-9]+/g, ''), label: rawName, priority: 0, blocked: true };
   }
   if (lower.includes('megamax')) {
@@ -731,18 +1029,21 @@ function canonicalA4uHost(rawName: string): { key: string; label: string; priori
       blocked: false,
     };
   }
-  if (lower.includes('mega')) return { key: 'mega', label: 'Mega', priority: 96, blocked: false };
-  if (lower.includes('mail')) return { key: 'mail', label: 'Mail.ru', priority: 94, blocked: false };
-  if (lower === 'ok' || lower.includes('ok.ru')) return { key: 'ok', label: 'OK.ru', priority: 92, blocked: false };
-  if (lower === 'vk' || lower.includes('vk.com')) return { key: 'vk', label: 'VK', priority: 90, blocked: false };
-  if (lower.includes('dailymotion')) return { key: 'dailymotion', label: 'Dailymotion', priority: 88, blocked: false };
-  if (lower.includes('videa')) return { key: 'videa', label: 'Videa', priority: 86, blocked: false };
-  if (lower.includes('mp4upload')) return { key: 'mp4upload', label: 'Mp4upload', priority: 84, blocked: false };
-  if (lower.includes('uqload')) return { key: 'uqload', label: 'Uqload', priority: 80, blocked: false };
-  if (lower.includes('streamwish') || lower.includes('wish')) return { key: 'streamwish', label: 'StreamWish', priority: 76, blocked: false };
-  if (lower.includes('filemoon')) return { key: 'filemoon', label: 'Filemoon', priority: 74, blocked: false };
-  if (lower.includes('vidmoly')) return { key: 'vidmoly', label: 'Vidmoly', priority: 70, blocked: false };
-  if (lower.includes('google') || lower.includes('gdrive')) return { key: 'google', label: 'Google Drive', priority: 60, blocked: false };
+  if (lower.includes('uqload')) return { key: 'uqload', label: 'Uqload', priority: 95, blocked: false };
+  if (lower.includes('vidmoly')) return { key: 'vidmoly', label: 'Vidmoly', priority: 93, blocked: false };
+  if (lower.includes('sendvid')) return { key: 'sendvid', label: 'Sendvid', priority: 91, blocked: false };
+  if (lower.includes('mp4upload')) return { key: 'mp4upload', label: 'Mp4upload', priority: 89, blocked: false };
+  if (lower.includes('mega')) return { key: 'mega', label: 'Mega', priority: 87, blocked: false };
+  if (lower.includes('mail')) return { key: 'mail', label: 'Mail.ru', priority: 85, blocked: false };
+  if (lower.includes('google') || lower.includes('gdrive')) return { key: 'google', label: 'Google Drive', priority: 83, blocked: false };
+  if (lower.includes('dailymotion')) return { key: 'dailymotion', label: 'Dailymotion', priority: 78, blocked: false };
+  if (lower === 'vk' || lower.includes('vk.com')) return { key: 'vk', label: 'VK', priority: 76, blocked: false };
+  if (lower === 'ok' || lower.includes('ok.ru')) return { key: 'ok', label: 'OK.ru', priority: 74, blocked: false };
+  if (lower.includes('videa')) return { key: 'videa', label: 'Videa', priority: 68, blocked: false };
+  if (lower.includes('streamwish') || lower.includes('wish')) return { key: 'streamwish', label: 'StreamWish', priority: 66, blocked: false };
+  if (lower.includes('filemoon')) return { key: 'filemoon', label: 'Filemoon', priority: 64, blocked: false };
+  if (lower.includes('voe')) return { key: 'voe', label: 'Voe', priority: 62, blocked: false };
+  if (lower.includes('dood') || lower.includes('playmogo')) return { key: 'doodstream', label: 'DoodStream', priority: 60, blocked: false };
   return { key: lower.replace(/[^a-z0-9_-]/g, '') || 'mirror', label: rawName.trim(), priority: 50, blocked: false };
 }
 
@@ -753,7 +1054,7 @@ function normalizeQualityLabel(raw: string): { label: string; bonus: number } {
   if (upper.includes('FHD') || upper.includes('1080')) return { label: 'FHD', bonus: 40 };
   if (upper.includes('HD') || upper.includes('720')) return { label: 'HD', bonus: 30 };
   if (upper.includes('SD') || upper.includes('480') || upper.includes('360')) return { label: 'SD', bonus: 15 };
-  if (clean.includes('متعدد')) return { label: 'MULTI', bonus: 32 };
+  if (clean.includes('متعدد') || upper.includes('MULTI')) return { label: 'MULTI', bonus: 32 };
   return { label: clean ? clean.slice(0, 12) : 'HD', bonus: 20 };
 }
 
@@ -1137,12 +1438,26 @@ export async function resolveAnime4upFallbackSources(
 
   const resolvedMap = new Map<string, WitAnimeResolvedSource>();
   const extraDirectMirrors: WitAnimeResolvedSource[] = [];
-  const sources: WitAnimeResolvedSource[] = [];
+  const deadMirrorIds = new Set<string>();
+  const cleanSources: WitAnimeResolvedSource[] = [];
+  const challengeSources: WitAnimeResolvedSource[] = [];
   const seenHosts = new Set<string>();
   const limit = exactPreferred ? 1 : 3;
 
+  const markDead = (mirrorId: string) => {
+    deadMirrorIds.add(mirrorId);
+    resolvedMirrorCache.set(`${epCacheKey}::dead::${mirrorId}`, {
+      expiresAt: Date.now() + 20 * 60 * 1000,
+      source: { id: mirrorId, label: mirrorId, url: '', quality: '', mediaType: 'iframe' },
+    });
+  };
+
   for (const cand of targets) {
     const mirrorCacheKey = `${epCacheKey}::${cand.id}`;
+    if (!opts.refresh && resolvedMirrorCache.get(`${epCacheKey}::dead::${cand.id}`)?.expiresAt! > Date.now()) {
+      deadMirrorIds.add(cand.id);
+      continue;
+    }
     const cachedMirror = !opts.refresh ? resolvedMirrorCache.get(mirrorCacheKey) : undefined;
     if (cachedMirror && cachedMirror.expiresAt > Date.now()) {
       const cachedHls = resolvedMirrorCache.get(`${mirrorCacheKey}_hls`)?.source;
@@ -1161,28 +1476,28 @@ export async function resolveAnime4upFallbackSources(
         }
         if (!seenHosts.has(cand.hostKey) || exactPreferred) {
           if (preferClean === `${cand.id}_mp4` && cachedMp4) {
-            sources.push(cachedMp4);
+            cleanSources.push(cachedMp4);
           } else if (preferClean === cand.id && exactPreferred) {
-            sources.push(embedBackup);
+            cleanSources.push(embedBackup);
           } else {
-            sources.push(...cachedDirects);
+            cleanSources.push(...cachedDirects);
           }
           seenHosts.add(cand.hostKey);
-          if (sources.length >= limit && (!exactPreferred || sources.length >= 1)) break;
+          if (cleanSources.length >= limit && (!exactPreferred || cleanSources.length >= 1)) break;
         }
         continue;
       }
 
       resolvedMap.set(cand.id, cachedMirror.source);
       if (!seenHosts.has(cand.hostKey) || exactPreferred) {
-        sources.push(cachedMirror.source);
+        cleanSources.push(cachedMirror.source);
         seenHosts.add(cand.hostKey);
-        if (sources.length >= limit) break;
+        if (cleanSources.length >= limit) break;
       }
       continue;
     }
 
-    if (!exactPreferred && sources.length >= 1 && seenHosts.has(cand.hostKey)) continue;
+    if (!exactPreferred && cleanSources.length >= 1 && seenHosts.has(cand.hostKey)) continue;
 
     try {
       const body = new URLSearchParams({
@@ -1207,30 +1522,36 @@ export async function resolveAnime4upFallbackSources(
       if (!playRes.ok) continue;
       const playJson = (await playRes.json()) as { play?: string };
       const playUrl = normalizeStreamUrl(String(playJson?.play || ''));
-      if (!playUrl) continue;
+      if (!playUrl) {
+        markDead(cand.id);
+        continue;
+      }
 
       if (cand.hostKey === 'mp4upload') {
-        const dead = await isMp4uploadDead(playUrl);
-        if (dead) continue;
+        if (await isMp4uploadDead(playUrl)) {
+          markDead(cand.id);
+          continue;
+        }
       }
 
       if (cand.hostKey === 'megamax') {
         const directStreams = await unwrapMegaMaxDirectStreams(playUrl, cand.id, cand.label, cand.quality);
-        const embedBackup: WitAnimeResolvedSource = {
-          id: cand.id,
-          label: directStreams.length > 0 ? `${cand.label} (Embed)` : cand.label,
-          url: playUrl,
-          quality: cand.quality,
-          mediaType: 'iframe',
-          referrerPolicy: 'no-referrer',
-        };
-        resolvedMirrorCache.set(mirrorCacheKey, {
-          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
-          source: embedBackup,
-        });
-        resolvedMap.set(cand.id, embedBackup);
-
         if (directStreams.length > 0) {
+          const normalizedEmbedUrl = normalizeMegaMaxMirrorPageUrl(playUrl) || playUrl;
+          const embedBackup: WitAnimeResolvedSource = {
+            id: cand.id,
+            label: `${cand.label} (Embed)`,
+            url: normalizedEmbedUrl,
+            quality: cand.quality,
+            mediaType: 'iframe',
+            referrerPolicy: 'no-referrer',
+          };
+          resolvedMirrorCache.set(mirrorCacheKey, {
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+            source: embedBackup,
+          });
+          resolvedMap.set(cand.id, embedBackup);
+
           for (const dm of directStreams) {
             if (dm.id) {
               resolvedMap.set(dm.id, dm);
@@ -1245,21 +1566,40 @@ export async function resolveAnime4upFallbackSources(
 
           if (preferClean === `${cand.id}_mp4`) {
             const mp4 = directStreams.find((d) => d.id === `${cand.id}_mp4`);
-            sources.push(mp4 || directStreams[0]);
+            cleanSources.push(mp4 || directStreams[0]);
           } else if (preferClean === cand.id && exactPreferred) {
-            sources.push(embedBackup);
+            cleanSources.push(embedBackup);
           } else {
-            sources.push(...directStreams);
+            cleanSources.push(...directStreams);
           }
           seenHosts.add(cand.hostKey);
           if (exactPreferred) break;
           continue;
         }
 
+        const mmStatus = await probeArabicMirrorHealth(playUrl, epUrl);
+        if (mmStatus === 'dead') {
+          markDead(cand.id);
+          continue;
+        }
+        const embedBackup: WitAnimeResolvedSource = {
+          id: cand.id,
+          label: cand.label,
+          url: playUrl,
+          quality: cand.quality,
+          mediaType: 'iframe',
+          referrerPolicy: 'no-referrer',
+        };
+        resolvedMirrorCache.set(mirrorCacheKey, {
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          source: embedBackup,
+        });
         pruneCache(resolvedMirrorCache, 400);
-        sources.push(embedBackup);
+        resolvedMap.set(cand.id, embedBackup);
+        if (mmStatus === 'challenge') challengeSources.push(embedBackup);
+        else cleanSources.push(embedBackup);
         seenHosts.add(cand.hostKey);
-        if (sources.length >= limit) break;
+        if (cleanSources.length >= limit) break;
         continue;
       }
 
@@ -1271,10 +1611,14 @@ export async function resolveAnime4upFallbackSources(
         mediaType: 'iframe',
         referrerPolicy: 'no-referrer',
       };
+      let mirrorHealth: ArabicMirrorHealthStatus = 'ok';
 
       if (cand.hostKey === 'uqload') {
         const uq = await extractUqloadHls(playUrl);
-        if (uq.dead) continue;
+        if (uq.dead) {
+          markDead(cand.id);
+          continue;
+        }
         if (uq.directUrl) {
           resolved = {
             id: cand.id,
@@ -1284,7 +1628,52 @@ export async function resolveAnime4upFallbackSources(
             mediaType: 'video',
             referrerPolicy: 'no-referrer',
           };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
         }
+      } else if (cand.hostKey === 'vidmoly') {
+        const vm = await extractVidmolyHls(playUrl);
+        if (vm.dead) {
+          markDead(cand.id);
+          continue;
+        }
+        if (vm.directUrl) {
+          resolved = {
+            id: cand.id,
+            label: `${cand.label} Direct`,
+            url: vm.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+        }
+      } else if (cand.hostKey === 'sendvid') {
+        const sv = await extractSendvidMp4(playUrl);
+        if (sv.dead) {
+          markDead(cand.id);
+          continue;
+        }
+        if (sv.directUrl) {
+          resolved = {
+            id: cand.id,
+            label: `${cand.label} Direct`,
+            url: sv.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+        }
+      } else if (cand.hostKey !== 'mp4upload') {
+        mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+      }
+
+      if (mirrorHealth === 'dead') {
+        markDead(cand.id);
+        continue;
       }
 
       resolvedMirrorCache.set(mirrorCacheKey, {
@@ -1293,14 +1682,19 @@ export async function resolveAnime4upFallbackSources(
       });
       pruneCache(resolvedMirrorCache, 400);
       resolvedMap.set(cand.id, resolved);
-      sources.push(resolved);
+      if (mirrorHealth === 'challenge') {
+        challengeSources.push(resolved);
+      } else {
+        cleanSources.push(resolved);
+      }
       seenHosts.add(cand.hostKey);
-      if (sources.length >= limit) break;
+      if (cleanSources.length >= limit) break;
     } catch {
       // try next mirror
     }
   }
 
+  const sources = [...cleanSources, ...challengeSources].slice(0, limit);
   if (sources.length === 0) return null;
 
   const mirrors: WitAnimeMirrorOption[] = [];
@@ -1326,6 +1720,7 @@ export async function resolveAnime4upFallbackSources(
   }
 
   for (const s of servers) {
+    if (deadMirrorIds.has(s.id)) continue;
     const hlsCached = resolvedMap.get(`${s.id}_hls`) || resolvedMirrorCache.get(`${epCacheKey}::${s.id}_hls`)?.source;
     if (hlsCached) {
       pushMirror({
@@ -1388,23 +1783,31 @@ function canonicalRistoHost(rawUrl: string): { id: string; hostKey: string; labe
   } catch {
     host = '';
   }
-  if (host.includes('mega.nz')) return { id: 'mega', hostKey: 'mega', label: 'Mega', quality: 'FHD', priority: 100 };
-  if (host.includes('vidmoly')) return { id: 'vidmoly', hostKey: 'vidmoly', label: 'Vidmoly', quality: 'FHD', priority: 90 };
-  if (host.includes('mp4upload')) return { id: 'mp4upload', hostKey: 'mp4upload', label: 'Mp4upload', quality: 'HD', priority: 86 };
-  if (host.includes('uqload')) return { id: 'uqload', hostKey: 'uqload', label: 'Uqload', quality: 'HD', priority: 84 };
-  if (host.includes('ok.ru')) return { id: 'ok', hostKey: 'ok', label: 'OK.ru', quality: 'FHD', priority: 92 };
-  if (host.includes('mail.ru')) return { id: 'mail', hostKey: 'mail', label: 'Mail.ru', quality: 'HD', priority: 94 };
-  if (host.includes('turbovid')) return { id: 'turbovid', hostKey: 'turbovid', label: 'TurboVid', quality: 'HD', priority: 78 };
-  if (host.includes('hgcloud')) return { id: 'hgcloud', hostKey: 'hgcloud', label: 'HGCloud', quality: 'HD', priority: 74 };
-  if (host.includes('streamwish')) return { id: 'streamwish', hostKey: 'streamwish', label: 'StreamWish', quality: 'HD', priority: 76 };
-  if (host.includes('filemoon')) return { id: 'filemoon', hostKey: 'filemoon', label: 'Filemoon', quality: 'HD', priority: 74 };
+  if (host.includes('megamax')) return { id: 'megamax', hostKey: 'megamax', label: 'MegaMax', quality: 'FHD', priority: 100 };
+  if (host.includes('uqload')) return { id: 'uqload', hostKey: 'uqload', label: 'Uqload', quality: 'HD', priority: 95 };
+  if (host.includes('vidmoly')) return { id: 'vidmoly', hostKey: 'vidmoly', label: 'Vidmoly', quality: 'FHD', priority: 93 };
+  if (host.includes('sendvid')) return { id: 'sendvid', hostKey: 'sendvid', label: 'Sendvid', quality: 'HD', priority: 91 };
+  if (host.includes('mp4upload')) return { id: 'mp4upload', hostKey: 'mp4upload', label: 'Mp4upload', quality: 'HD', priority: 89 };
+  if (host.includes('mega.nz')) return { id: 'mega', hostKey: 'mega', label: 'Mega', quality: 'FHD', priority: 97 };
+  if (host.includes('mail.ru')) return { id: 'mail', hostKey: 'mail', label: 'Mail.ru', quality: 'HD', priority: 85 };
+  if (host.includes('dailymotion')) return { id: 'dailymotion', hostKey: 'dailymotion', label: 'Dailymotion', quality: 'HD', priority: 78 };
+  if (host.includes('vk.com')) return { id: 'vk', hostKey: 'vk', label: 'VK', quality: 'HD', priority: 76 };
+  if (host.includes('ok.ru')) return { id: 'ok', hostKey: 'ok', label: 'OK.ru', quality: 'FHD', priority: 74 };
+  if (host.includes('turbovid')) return { id: 'turbovid', hostKey: 'turbovid', label: 'TurboVid', quality: 'HD', priority: 72 };
+  if (host.includes('hgcloud')) return { id: 'hgcloud', hostKey: 'hgcloud', label: 'HGCloud', quality: 'HD', priority: 70 };
+  if (host.includes('videa')) return { id: 'videa', hostKey: 'videa', label: 'Videa', quality: 'HD', priority: 68 };
+  if (host.includes('streamwish')) return { id: 'streamwish', hostKey: 'streamwish', label: 'StreamWish', quality: 'HD', priority: 66 };
+  if (host.includes('filemoon')) return { id: 'filemoon', hostKey: 'filemoon', label: 'Filemoon', quality: 'HD', priority: 64 };
+  if (host.includes('voe.')) return { id: 'voe', hostKey: 'voe', label: 'Voe', quality: 'HD', priority: 62 };
+  if (host.includes('dood')) return { id: 'dood', hostKey: 'dood', label: 'Dood', quality: 'HD', priority: 60 };
   const shortHost = host.replace(/^www\./, '').split('.')[0] || 'mirror';
+  const cleanId = shortHost.replace(/[^a-z0-9_-]/g, '') || 'mirror';
   return {
-    id: shortHost.replace(/[^a-z0-9_-]/g, '') || 'mirror',
-    hostKey: shortHost.replace(/[^a-z0-9_-]/g, '') || 'mirror',
+    id: cleanId,
+    hostKey: cleanId,
     label: shortHost.charAt(0).toUpperCase() + shortHost.slice(1),
     quality: 'HD',
-    priority: 65,
+    priority: 55,
   };
 }
 
@@ -1636,20 +2039,55 @@ async function resolveRistoAnimeFallbackSources(
   const parsedSources = parseRistoWatchServers(await watchRes.text());
   if (parsedSources.length === 0) return null;
 
+  const sortedParsed = [...parsedSources].sort(
+    (a, b) => canonicalRistoHost(b.url).priority - canonicalRistoHost(a.url).priority
+  );
   const preferClean = String(opts.prefer || '').trim().toLowerCase();
+  const preferBaseId = preferClean.replace(/_(?:hls|mp4)$/i, '');
   const preferred = preferClean
-    ? parsedSources.find((s) => s.id === preferClean || s.id?.startsWith(preferClean.split('_')[0] || preferClean))
+    ? sortedParsed.find(
+        (s) =>
+          s.id === preferClean ||
+          s.id === preferBaseId ||
+          s.id?.startsWith(preferClean.split('_')[0] || preferClean)
+      )
     : undefined;
-  const candidatePool = preferred ? [preferred] : parsedSources;
-  const enrichedSources: WitAnimeResolvedSource[] = [];
+  const candidatePool = preferred ? [preferred] : sortedParsed;
+  const cleanEnriched: WitAnimeResolvedSource[] = [];
+  const challengeEnriched: WitAnimeResolvedSource[] = [];
+  const deadIds = new Set<string>();
+  const extraDirects: WitAnimeResolvedSource[] = [];
 
   for (const src of candidatePool) {
     let nextSrc = { ...src };
-    if (src.id?.startsWith('mp4upload')) {
-      if (await isMp4uploadDead(src.url)) continue;
-    } else if (src.id?.startsWith('uqload')) {
+    let health: ArabicMirrorHealthStatus = 'ok';
+    const srcId = src.id || '';
+
+    if (srcId.startsWith('megamax')) {
+      const directs = await unwrapMegaMaxDirectStreams(src.url, srcId, src.label, src.quality || 'FHD');
+      if (directs.length > 0) {
+        extraDirects.push(...directs);
+        if (preferClean === `${srcId}_mp4`) {
+          const mp4 = directs.find((d) => d.id === `${srcId}_mp4`);
+          cleanEnriched.push(mp4 || directs[0]);
+        } else {
+          cleanEnriched.push(...directs);
+        }
+        if (preferred || cleanEnriched.length >= 3) break;
+        continue;
+      }
+      health = await probeArabicMirrorHealth(src.url, watchUrl);
+    } else if (srcId.startsWith('mp4upload')) {
+      if (await isMp4uploadDead(src.url)) {
+        deadIds.add(srcId);
+        continue;
+      }
+    } else if (srcId.startsWith('uqload')) {
       const uq = await extractUqloadHls(src.url);
-      if (uq.dead) continue;
+      if (uq.dead) {
+        deadIds.add(srcId);
+        continue;
+      }
       if (uq.directUrl) {
         nextSrc = {
           ...src,
@@ -1657,19 +2095,81 @@ async function resolveRistoAnimeFallbackSources(
           url: uq.directUrl,
           mediaType: 'video',
         };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
       }
+    } else if (srcId.startsWith('vidmoly')) {
+      const vm = await extractVidmolyHls(src.url);
+      if (vm.dead) {
+        deadIds.add(srcId);
+        continue;
+      }
+      if (vm.directUrl) {
+        nextSrc = {
+          ...src,
+          label: `${src.label} Direct`,
+          url: vm.directUrl,
+          mediaType: 'video',
+        };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
+      }
+    } else if (srcId.startsWith('sendvid')) {
+      const sv = await extractSendvidMp4(src.url);
+      if (sv.dead) {
+        deadIds.add(srcId);
+        continue;
+      }
+      if (sv.directUrl) {
+        nextSrc = {
+          ...src,
+          label: `${src.label} Direct`,
+          url: sv.directUrl,
+          mediaType: 'video',
+        };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
+      }
+    } else {
+      health = await probeArabicMirrorHealth(src.url, watchUrl);
     }
-    enrichedSources.push(nextSrc);
-    if (!preferred && enrichedSources.length >= 3) break;
-    if (preferred) break;
+
+    if (health === 'dead') {
+      if (srcId) deadIds.add(srcId);
+      continue;
+    }
+
+    if (health === 'challenge') challengeEnriched.push(nextSrc);
+    else cleanEnriched.push(nextSrc);
+
+    if (preferred || cleanEnriched.length >= 3) break;
   }
 
+  const enrichedSources = [...cleanEnriched, ...challengeEnriched].slice(0, preferred ? 1 : 3);
   if (enrichedSources.length === 0) return null;
   const enrichedById = new Map(enrichedSources.map((s) => [s.id, s]));
 
-  const mirrors: WitAnimeMirrorOption[] = parsedSources.map((orig) => {
+  const mirrors: WitAnimeMirrorOption[] = [];
+  const seenMirrorIds = new Set<string>();
+  for (const dm of extraDirects) {
+    if (!dm.id || seenMirrorIds.has(dm.id)) continue;
+    seenMirrorIds.add(dm.id);
+    mirrors.push({
+      id: dm.id,
+      label: dm.label,
+      quality: dm.quality || 'FHD',
+      version: 'sub',
+      lang: 'ar',
+      url: dm.url,
+      mediaType: 'video',
+      referrerPolicy: dm.referrerPolicy || 'no-referrer',
+    });
+  }
+  for (const orig of sortedParsed) {
+    if (!orig.id || deadIds.has(orig.id) || seenMirrorIds.has(orig.id)) continue;
+    seenMirrorIds.add(orig.id);
     const s = enrichedById.get(orig.id) || orig;
-    return {
+    mirrors.push({
       id: s.id || 'mirror',
       label: s.label,
       quality: s.quality || 'HD',
@@ -1678,8 +2178,8 @@ async function resolveRistoAnimeFallbackSources(
       url: s.url,
       mediaType: s.mediaType || 'iframe',
       referrerPolicy: s.referrerPolicy || 'no-referrer',
-    };
-  });
+    });
+  }
 
   return {
     available: true,
@@ -1732,7 +2232,12 @@ export async function resolveArabicAnimeSources(opts: {
         prefer: opts.prefer,
         refresh: opts.refresh,
       },
-      { extractMixDropMp4 }
+      {
+        extractMixDropMp4,
+        extractVidmolyHls,
+        extractSendvidMp4,
+        probeArabicMirrorHealth,
+      }
     );
   }
   const episode = Math.max(1, Number(opts.episode) || 1);

@@ -240,6 +240,7 @@ public class MainActivity extends ComponentActivity {
         if (host == null) return false;
         String lower = host.toLowerCase();
         return lower.equals("diynosk.ds-yukas.workers.dev")
+                || lower.equals("diynosk.ai.studio")
                 || lower.equals("accounts.google.com")
                 || lower.equals("apis.google.com")
                 || lower.equals("firebaseapp.com")
@@ -476,6 +477,7 @@ public class MainActivity extends ComponentActivity {
             String lowerHost = host.toLowerCase();
             if ("https".equalsIgnoreCase(scheme)) {
                 return lowerHost.equals("diynosk.ds-yukas.workers.dev")
+                        || lowerHost.equals("diynosk.ai.studio")
                         || lowerHost.endsWith(".run.app")
                         || lowerHost.endsWith(".vercel.app");
             }

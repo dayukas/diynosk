@@ -97,11 +97,29 @@ function safeDecodeUri(raw: string): string {
   }
 }
 
+const DEAD_EMBED_DOMAINS = [
+  'sibnet.ru',
+  'verystream.com',
+  'gounlimited.to',
+  'uptostream.com',
+  'uptobox.com',
+  'openload.co',
+  'oload.',
+  'streamango.com',
+];
+
 function isDisallowedEmbedHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
   if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return true;
   if (h === 'myseed.sbs' || h.endsWith('.myseed.sbs') || h.endsWith('.myseed.pics')) return true;
+  for (const pat of DEAD_EMBED_DOMAINS) {
+    if (pat.endsWith('.')) {
+      if (h.includes(pat)) return true;
+    } else if (h === pat || h.endsWith(`.${pat}`)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -567,6 +585,9 @@ export async function resolveArabicFilmSeriesSources(
   },
   helpers?: {
     extractMixDropMp4?: (url: string) => Promise<string>;
+    extractVidmolyHls?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+    extractSendvidMp4?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+    probeArabicMirrorHealth?: (url: string, referer?: string) => Promise<'ok' | 'challenge' | 'dead'>;
   }
 ): Promise<WitAnimeStreamResult> {
   const kind = opts.kind;
@@ -795,10 +816,10 @@ export async function resolveArabicFilmSeriesSources(
   const directResults = await Promise.all(orderedQualities.map((q) => resolveDirectForQuality(q)));
   const directSources = directResults.filter((x): x is WitAnimeResolvedSource => Boolean(x));
 
-  const embedMirrors: WitAnimeResolvedSource[] = [];
+  type EmbedCandidate = WitAnimeResolvedSource & { priority?: number; hostId?: string };
+  const rawEmbedCandidates: EmbedCandidate[] = [];
   const usedEmbedIds = new Set<string>();
   const seenEmbedUrls = new Set<string>();
-  let mixdropEmbedUrl = '';
 
   for (const srv of parsedWatch.servers) {
     if (srv.isDirectArabseed) continue;
@@ -812,41 +833,105 @@ export async function resolveArabicFilmSeriesSources(
       id = `${meta.id}${suffix++}`;
     }
     usedEmbedIds.add(id);
-    if (meta.id === 'mixdrop' && !mixdropEmbedUrl) {
-      mixdropEmbedUrl = decodedUrl;
-    }
-    embedMirrors.push({
+    rawEmbedCandidates.push({
       id,
+      hostId: meta.id,
       label: meta.label,
       url: decodedUrl,
       quality: qualityScoreLabel(srv.quality).label,
       mediaType: 'iframe',
       referrerPolicy: 'no-referrer',
       priority: meta.priority,
-    } as WitAnimeResolvedSource & { priority?: number });
+    });
   }
 
-  embedMirrors.sort((a: any, b: any) => (b.priority || 0) - (a.priority || 0));
+  rawEmbedCandidates.sort((a, b) => (b.priority || 0) - (a.priority || 0));
 
-  // If MySeed Direct gateway didn't expose a live MP4, try extracting MixDrop direct MP4
-  if (directSources.length === 0 && mixdropEmbedUrl && helpers?.extractMixDropMp4) {
-    const mdMp4 = await helpers.extractMixDropMp4(mixdropEmbedUrl).catch(() => '');
-    if (mdMp4) {
-      directSources.push({
-        id: 'mixdrop_mp4',
-        label: 'MixDrop MP4',
-        url: buildMediaProxyPath(mdMp4, { ref: 'mixdrop', fmt: 'mp4' }),
-        quality: 'HD',
-        mediaType: 'video',
-        referrerPolicy: 'no-referrer',
-      });
-    }
-  }
+  const verifiedEmbeds: EmbedCandidate[] = [];
+  const extractedDirectEmbeds: EmbedCandidate[] = [];
+  await Promise.all(
+    rawEmbedCandidates.slice(0, 6).map(async (cand) => {
+      const hostId = cand.hostId || '';
 
-  const allSources = [...directSources, ...embedMirrors.slice(0, 4)].map(({ ...rest }) => {
-    const clean = { ...rest } as WitAnimeResolvedSource & { priority?: number };
+      if (hostId === 'vidmoly' && helpers?.extractVidmolyHls) {
+        const vm = await helpers.extractVidmolyHls(cand.url).catch(() => ({
+          dead: false,
+          directUrl: '',
+          mediaType: 'iframe' as const,
+        }));
+        if (vm.dead) return;
+        if (vm.directUrl) {
+          extractedDirectEmbeds.push({
+            id: `${cand.id}_hls`,
+            label: `${cand.label} Direct`,
+            url: vm.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: cand.priority || 80,
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'sendvid' && helpers?.extractSendvidMp4) {
+        const sv = await helpers.extractSendvidMp4(cand.url).catch(() => ({
+          dead: false,
+          directUrl: '',
+          mediaType: 'iframe' as const,
+        }));
+        if (sv.dead) return;
+        if (sv.directUrl) {
+          extractedDirectEmbeds.push({
+            id: `${cand.id}_mp4`,
+            label: `${cand.label} Direct`,
+            url: sv.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: cand.priority || 78,
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'mixdrop' && helpers?.extractMixDropMp4) {
+        const mdMp4 = await helpers.extractMixDropMp4(cand.url).catch(() => '');
+        if (mdMp4) {
+          extractedDirectEmbeds.push({
+            id: `${cand.id}_mp4`,
+            label: 'MixDrop MP4',
+            url: buildMediaProxyPath(mdMp4, { ref: 'mixdrop', fmt: 'mp4' }),
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: cand.priority || 70,
+          });
+          return;
+        }
+      }
+
+      if (helpers?.probeArabicMirrorHealth) {
+        const status = await helpers.probeArabicMirrorHealth(cand.url, watchUrl).catch(() => 'ok' as const);
+        if (status === 'dead') return;
+        verifiedEmbeds.push({
+          ...cand,
+          priority: (cand.priority || 60) + (status === 'ok' ? 20 : 0),
+        });
+      } else {
+        verifiedEmbeds.push(cand);
+      }
+    })
+  );
+
+  extractedDirectEmbeds.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+  verifiedEmbeds.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+
+  const allSources = [...directSources, ...extractedDirectEmbeds, ...verifiedEmbeds.slice(0, 4)].map((item) => {
+    const clean = { ...item } as EmbedCandidate;
     delete clean.priority;
-    return clean;
+    delete clean.hostId;
+    return clean as WitAnimeResolvedSource;
   });
 
   if (allSources.length === 0) {

@@ -1,10 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Megaphone, Shuffle, X } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Megaphone, Shuffle, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
   ORIGIN_LANGUAGE_OPTIONS,
   STUDIO_ORIGIN_HUBS,
   fetchCategoryFeed,
+  fetchCategoryNewUploads,
   fetchDiscoverHub,
   fetchExplicitAnime,
   fetchHomeAnime,
@@ -18,6 +19,7 @@ import {
   fetchUpcomingTMDB,
   fetchWeeklyAiringSchedule,
   getCachedCategoryFeed,
+  getCachedCategoryNewUploads,
   getCachedExplicitAnime,
   getCategoryFeedPageState,
   getExplicitAnimePageState,
@@ -206,6 +208,10 @@ export default function App() {
   const [pageSize, setPageSize] = useState(getPageSize);
   const [pageLoading, setPageLoading] = useState(false);
   const [pageError, setPageError] = useState(false);
+  const [showAllContinue, setShowAllContinue] = useState(false);
+  const [categoryNewUploads, setCategoryNewUploads] = useState<MediaItem[]>([]);
+  const [categoryNewUploadsLoading, setCategoryNewUploadsLoading] = useState(false);
+  const [showAllCategoryNewUploads, setShowAllCategoryNewUploads] = useState(false);
 
   // Studio & Origin Home Hub
   const [activeStudioHub, setActiveStudioHub] = useState<OriginStudioHubId>('kdrama');
@@ -543,6 +549,44 @@ export default function App() {
       controller.abort();
     };
   }, [isBrowseActive, browseType, homeExplicit, homeOrigin, rememberTitles]);
+
+  useEffect(() => {
+    setShowAllCategoryNewUploads(false);
+    if (browseType !== 'Film' && browseType !== 'Series' && browseType !== 'Anime') {
+      setCategoryNewUploads([]);
+      setCategoryNewUploadsLoading(false);
+      return;
+    }
+
+    const warmCached = getCachedCategoryNewUploads(browseType);
+    if (warmCached?.length) {
+      rememberTitles(warmCached);
+      setCategoryNewUploads(warmCached);
+      setCategoryNewUploadsLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    setCategoryNewUploadsLoading(true);
+    void fetchCategoryNewUploads(browseType, controller.signal)
+      .then((uploads) => {
+        if (cancelled) return;
+        rememberTitles(uploads);
+        setCategoryNewUploads(uploads);
+      })
+      .catch(() => {
+        if (!cancelled) setCategoryNewUploads([]);
+      })
+      .finally(() => {
+        if (!cancelled) setCategoryNewUploadsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [browseType, rememberTitles]);
 
   // Live Debounced Search
   useEffect(() => {
@@ -3069,6 +3113,141 @@ export default function App() {
                       </p>
                     )}
 
+                    {/* Category New Uploads Shelf (Movies, Series, Anime) */}
+                    {(() => {
+                      const showNewUploadsShelf =
+                        (browseType === 'Film' || browseType === 'Series' || browseType === 'Anime') &&
+                        safePage === 1 &&
+                        homeGenre === 'All' &&
+                        homeOrigin === 'All' &&
+                        homeExplicit === 'All' &&
+                        homeYear === 'All' &&
+                        Number(homeRating) === 0 &&
+                        homeSort === 'trending';
+                      if (!showNewUploadsShelf) return null;
+
+                      const fallbackUploads = newAndAiringItems.filter((item) => item.kind === browseType);
+                      const uploadPool = categoryNewUploads.length > 0 ? categoryNewUploads : fallbackUploads;
+                      if (!categoryNewUploadsLoading && uploadPool.length === 0) return null;
+
+                      const maxCapped = Math.min(uploadPool.length, 18);
+                      const visibleUploads = showAllCategoryNewUploads
+                        ? uploadPool.slice(0, maxCapped)
+                        : uploadPool.slice(0, 6);
+                      const hasMoreUploads = maxCapped > 6;
+                      const subtitleText =
+                        browseType === 'Film'
+                          ? 'Freshly released movies'
+                          : browseType === 'Series'
+                            ? 'New episodes aired today & this week'
+                            : 'Latest aired anime episodes';
+
+                      return (
+                        <div className="space-y-4 border-b border-white/[0.08] pb-7">
+                          <div className="flex items-center justify-between gap-4">
+                            <div className="flex items-baseline gap-3">
+                              <h2 className="font-display text-lg xl:text-2xl font-bold text-white">
+                                New uploads
+                              </h2>
+                              <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
+                                {subtitleText}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHomeSort('newest');
+                                setCurrentPage(1);
+                              }}
+                              className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              Newest first →
+                            </button>
+                          </div>
+
+                          {categoryNewUploadsLoading && uploadPool.length === 0 ? (
+                            <div
+                              className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6"
+                              aria-busy="true"
+                            >
+                              {Array.from({ length: 6 }, (_, idx) => (
+                                <div
+                                  key={idx}
+                                  className="aspect-[2/3] w-full rounded-lg border border-white/[0.06] skeleton-shimmer"
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <>
+                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
+                                {visibleUploads.map((item, idx) => (
+                                  <MediaCard
+                                    key={`new-upload-${browseType}-${item.id}-${idx}`}
+                                    item={item}
+                                    priority={idx < 6 ? 'high' : 'lazy'}
+                                    subtitleOverride={
+                                      item.statusCue
+                                        ? `${item.statusCue} · ${item.year || (item.kind === 'Film' ? 'Movie' : item.kind)}`
+                                        : undefined
+                                    }
+                                    highlightSubtitle={Boolean(item.statusCue)}
+                                    isFavorite={favoritesSet.has(item.title)}
+                                    isLater={laterSet.has(item.title)}
+                                    personalRating={personalRatings[item.title]}
+                                    onOpenDetails={openDetails}
+                                    onQuickPlay={(it) => openPlayer(it)}
+                                    onToggleFavorite={(t) => toggleCollection('favorites', t)}
+                                    onToggleLater={(t) => toggleCollection('later', t)}
+                                  />
+                                ))}
+                              </div>
+
+                              {hasMoreUploads && (
+                                <div className="flex justify-center pt-1">
+                                  <button
+                                    type="button"
+                                    aria-expanded={showAllCategoryNewUploads}
+                                    onClick={() => setShowAllCategoryNewUploads((prev) => !prev)}
+                                    className="inline-flex min-h-[44px] lg:min-h-[38px] items-center gap-2 rounded-lg border border-white/15 bg-[#121216] px-5 py-2 text-xs xl:text-sm font-semibold text-[#e4dfe0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
+                                  >
+                                    <span>
+                                      {showAllCategoryNewUploads
+                                        ? 'Show less'
+                                        : `Show more (${maxCapped - 6})`}
+                                    </span>
+                                    <ChevronDown
+                                      className={`h-4 w-4 text-[#fb7185] transition-transform duration-200 ${
+                                        showAllCategoryNewUploads ? 'rotate-180' : ''
+                                      }`}
+                                      aria-hidden="true"
+                                    />
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {(browseType === 'Film' || browseType === 'Series' || browseType === 'Anime') &&
+                      safePage === 1 &&
+                      homeGenre === 'All' &&
+                      homeOrigin === 'All' &&
+                      homeExplicit === 'All' &&
+                      homeYear === 'All' &&
+                      Number(homeRating) === 0 &&
+                      homeSort === 'trending' && (
+                        <div className="flex items-baseline gap-3">
+                          <h2 className="font-display text-lg xl:text-2xl font-bold text-white">
+                            Trending {browseType === 'Film' ? 'movies' : browseType === 'Series' ? 'series' : 'anime'}
+                          </h2>
+                          <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
+                            Popular this week
+                          </span>
+                        </div>
+                      )}
+
                     {pagedItems.length > 0 ? (
                       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
                         {pagedItems.map((item, idx) => (
@@ -3186,7 +3365,7 @@ export default function App() {
                         </div>
 
                         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
-                          {continueEntries.map((entry) => {
+                          {(showAllContinue ? continueEntries : continueEntries.slice(0, 6)).map((entry) => {
                             const epAlert = episodeAlertsByTitle.get(entry.title);
                             return (
                               <ContinueCard
@@ -3222,6 +3401,29 @@ export default function App() {
                             );
                           })}
                         </div>
+
+                        {continueEntries.length > 6 && (
+                          <div className="mt-4 flex justify-center">
+                            <button
+                              type="button"
+                              aria-expanded={showAllContinue}
+                              onClick={() => setShowAllContinue((prev) => !prev)}
+                              className="inline-flex min-h-[44px] lg:min-h-[38px] items-center gap-2 rounded-lg border border-white/15 bg-[#121216] px-5 py-2 text-xs xl:text-sm font-semibold text-[#e4dfe0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
+                            >
+                              <span>
+                                {showAllContinue
+                                  ? 'Show less'
+                                  : `Show more (${continueEntries.length - 6})`}
+                              </span>
+                              <ChevronDown
+                                className={`h-4 w-4 text-[#fb7185] transition-transform duration-200 ${
+                                  showAllContinue ? 'rotate-180' : ''
+                                }`}
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </div>
+                        )}
                       </section>
                     )}
 

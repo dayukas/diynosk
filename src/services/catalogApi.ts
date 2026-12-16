@@ -831,18 +831,43 @@ function writePersistentWitStorage(key: string, data: unknown): void {
 
 const prewarmedRelayAt = new Map<string, number>();
 
-function resolveClientWitRelayOrigins(): string[] {
+export const DEFAULT_CLIENT_WITANIME_RELAY_URL = 'https://diynosk.ai.studio';
+
+export function resolveClientWitRelayOrigins(
+  rawEnvOverride?: string,
+  currentOriginOverride?: string
+): string[] {
   try {
-    const parts = String((import.meta as any)?.env?.VITE_WITANIME_RELAY_URL || '')
+    const rawEnv =
+      rawEnvOverride !== undefined
+        ? rawEnvOverride
+        : String((import.meta as any)?.env?.VITE_WITANIME_RELAY_URL || '');
+    const effectiveInput = rawEnv.trim() || DEFAULT_CLIENT_WITANIME_RELAY_URL;
+    const parts = effectiveInput
       .split(/[\s,;]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const selfOrigin =
+      currentOriginOverride !== undefined
+        ? currentOriginOverride
+        : typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : '';
+    let normalizedSelf = '';
+    if (selfOrigin) {
+      try {
+        normalizedSelf = new URL(selfOrigin).origin;
+      } catch {
+        normalizedSelf = '';
+      }
+    }
     const out: string[] = [];
     const seen = new Set<string>();
     for (const raw of parts) {
       try {
         const u = new URL(raw);
         if (u.protocol !== 'https:') continue;
+        if (normalizedSelf && u.origin === normalizedSelf) continue;
         const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
         if (
           !host ||
@@ -2119,6 +2144,165 @@ export async function fetchNewAndAiring(signal?: AbortSignal): Promise<MediaItem
     writePersistentFeedCache('home-new-airing-v1', unique);
   }
   return unique;
+}
+
+const categoryNewUploadsCache = new Map<MediaKind, MediaItem[]>();
+
+export function formatRecentUploadAge(airingAtMs: number, nowMs = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - airingAtMs) / 1000));
+  if (diffSec < 3600) return 'Just uploaded';
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec < 172800) return 'Yesterday';
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+export function getCachedCategoryNewUploads(kind: MediaKind): MediaItem[] | null {
+  const mem = categoryNewUploadsCache.get(kind);
+  if (mem?.length) return mem;
+  const sessionHit = readSessionApiCache<MediaItem[]>(`category-new-uploads-v1:${kind}`);
+  if (sessionHit?.length) {
+    categoryNewUploadsCache.set(kind, sessionHit);
+    return sessionHit;
+  }
+  const diskHit = readPersistentFeedCache<MediaItem[]>(`category-new-uploads-v1:${kind}`, 1000 * 60 * 60 * 6);
+  if (diskHit?.length) {
+    categoryNewUploadsCache.set(kind, diskHit);
+    return diskHit;
+  }
+  return null;
+}
+
+export async function fetchCategoryNewUploads(kind: MediaKind, signal?: AbortSignal): Promise<MediaItem[]> {
+  const existing = categoryNewUploadsCache.get(kind);
+  if (existing?.length) return existing;
+  const sessionHit = readSessionApiCache<MediaItem[]>(`category-new-uploads-v1:${kind}`);
+  if (sessionHit?.length) {
+    categoryNewUploadsCache.set(kind, sessionHit);
+    return sessionHit;
+  }
+
+  let items: MediaItem[] = [];
+
+  if (kind === 'Film') {
+    if (!TMDB_API_KEY) return [];
+    const params = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      include_adult: 'false',
+      language: 'en-US',
+    });
+    const pages = await Promise.all(
+      [1, 2].map((page) => {
+        params.set('page', String(page));
+        return apiJSON(`https://api.themoviedb.org/3/movie/now_playing?${params}`, {}, signal);
+      })
+    );
+    const today = new Date().toISOString().slice(0, 10);
+    const recentCutoffMs = Date.now() - 21 * 86400 * 1000;
+    const rawList = pages
+      .flatMap((p) => p?.results || [])
+      .filter((m: any) => !m?.adult && (m?.poster_path || m?.backdrop_path) && (!m?.release_date || m.release_date <= today))
+      .sort((a: any, b: any) => {
+        const dateCmp = String(b?.release_date || '').localeCompare(String(a?.release_date || ''));
+        if (dateCmp !== 0) return dateCmp;
+        return Number(b?.popularity || 0) - Number(a?.popularity || 0);
+      });
+
+    items = mergeApiFeedItems(
+      [],
+      rawList
+        .map((m: any) => {
+          const norm = normalizeTMDB({ ...m, media_type: 'movie' });
+          if (!norm) return null;
+          const relMs = m?.release_date ? Date.parse(String(m.release_date)) : 0;
+          const cue = relMs && relMs >= recentCutoffMs ? 'Just uploaded' : 'New release';
+          return { ...norm, spotlightLabel: 'New Upload', statusCue: cue } satisfies MediaItem;
+        })
+        .filter(Boolean) as MediaItem[]
+    ).slice(0, 24);
+  } else if (kind === 'Series') {
+    if (!TMDB_API_KEY) return [];
+    const params = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      include_adult: 'false',
+      language: 'en-US',
+      page: '1',
+    });
+    const [todayRes, onAirP1Res, onAirP2Res] = await Promise.allSettled([
+      apiJSON(`https://api.themoviedb.org/3/tv/airing_today?${params}`, {}, signal),
+      apiJSON(`https://api.themoviedb.org/3/tv/on_the_air?${params}`, {}, signal),
+      apiJSON(`https://api.themoviedb.org/3/tv/on_the_air?${new URLSearchParams({ api_key: TMDB_API_KEY, include_adult: 'false', language: 'en-US', page: '2' })}`, {}, signal),
+    ]);
+
+    if (todayRes.status === 'rejected' && onAirP1Res.status === 'rejected') {
+      throw new Error('Could not load new series uploads');
+    }
+
+    const todayItems =
+      todayRes.status === 'fulfilled'
+        ? (todayRes.value?.results || [])
+            .filter((s: any) => !s?.adult && (s?.poster_path || s?.backdrop_path))
+            .map((s: any) => normalizeTMDB({ ...s, media_type: 'tv' }))
+            .filter((item: MediaItem | null): item is MediaItem => Boolean(item))
+            .map((item: MediaItem) => ({ ...item, spotlightLabel: 'New Upload', statusCue: 'Uploaded today' }))
+        : [];
+
+    const onAirRaw = [
+      ...(onAirP1Res.status === 'fulfilled' ? onAirP1Res.value?.results || [] : []),
+      ...(onAirP2Res.status === 'fulfilled' ? onAirP2Res.value?.results || [] : []),
+    ];
+    const onAirItems = onAirRaw
+      .filter((s: any) => !s?.adult && (s?.poster_path || s?.backdrop_path))
+      .map((s: any) => normalizeTMDB({ ...s, media_type: 'tv' }))
+      .filter((item: MediaItem | null): item is MediaItem => Boolean(item))
+      .map((item: MediaItem) => ({ ...item, spotlightLabel: 'New Upload', statusCue: 'New episodes' }));
+
+    items = mergeApiFeedItems(todayItems, onAirItems).slice(0, 24);
+  } else {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const weekAgoSec = nowSec - 7 * 86400;
+    const query =
+      'query ($start:Int!,$end:Int!) { Page(page:1,perPage:48) { airingSchedules(airingAt_greater:$start,airingAt_lesser:$end,sort:TIME_DESC) { id episode airingAt media { id idMal type format isAdult episodes averageScore genres description startDate { year } bannerImage coverImage { extraLarge large medium } title { english romaji native userPreferred } } } } }';
+    const data = await apiJSON(
+      'https://graphql.anilist.co',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ query, variables: { start: weekAgoSec, end: nowSec } }),
+      },
+      signal
+    );
+    if (data.errors?.length) throw new Error('AniList recent uploads error');
+    const rows = Array.isArray(data?.data?.Page?.airingSchedules) ? data.data.Page.airingSchedules : [];
+    const seenIds = new Set<string>();
+    const out: MediaItem[] = [];
+    for (const row of rows) {
+      if (!row?.media || row.media.type !== 'ANIME' || row.media.isAdult) continue;
+      const episode = Number(row.episode || 0);
+      const airingMs = Number(row.airingAt || 0) * 1000;
+      const normalized = normalizeAniList({
+        ...row.media,
+        ...(episode && airingMs ? { nextAiringEpisode: { episode, airingAt: row.airingAt } } : {}),
+      });
+      if (!normalized || isAdultAnimeItem(normalized)) continue;
+      const key = String(normalized.id);
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      out.push({
+        ...normalized,
+        spotlightLabel: 'New Upload',
+        statusCue: episode && airingMs ? `Ep ${episode} · ${formatRecentUploadAge(airingMs)}` : 'New episode',
+      });
+      if (out.length >= 24) break;
+    }
+    items = out;
+  }
+
+  if (items.length && !signal?.aborted) {
+    categoryNewUploadsCache.set(kind, items);
+    writeSessionApiCache(`category-new-uploads-v1:${kind}`, items);
+    writePersistentFeedCache(`category-new-uploads-v1:${kind}`, items);
+  }
+  return items;
 }
 
 export async function fetchWeeklyAiringSchedule(signal?: AbortSignal): Promise<AiringScheduleEntry[]> {

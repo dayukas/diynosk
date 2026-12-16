@@ -5,6 +5,19 @@ import {
 } from './witanimeCacheStore.ts';
 import type { WitAnimeStreamResult } from './witanimeProxy.ts';
 
+export const TRUSTED_PUBLIC_ORIGINS = [
+  'https://diynosk.ds-yukas.workers.dev',
+  'https://diynosk.ai.studio',
+] as const;
+
+export const DEFAULT_WITANIME_RELAY_ORIGINS = 'https://diynosk.ai.studio,https://diynosk.vercel.app';
+
+export function isTrustedPublicOrigin(origin: string | null | undefined): boolean {
+  const clean = String(origin || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!clean) return false;
+  return TRUSTED_PUBLIC_ORIGINS.some((trusted) => trusted.toLowerCase() === clean);
+}
+
 export function resolveRelayTimeoutMs(relayOrigin: string): number {
   try {
     const host = new URL(relayOrigin).hostname.toLowerCase();
@@ -21,17 +34,26 @@ export function resolveRelayTimeoutMs(relayOrigin: string): number {
   return 9000;
 }
 
-export function resolveRelayOrigins(raw?: string): string[] {
+export function resolveRelayOrigins(raw?: string, selfOrigin?: string): string[] {
   const parts = String(raw || '')
     .split(/[\s,;]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+  let normalizedSelf = '';
+  if (selfOrigin) {
+    try {
+      normalizedSelf = new URL(selfOrigin).origin;
+    } catch {
+      normalizedSelf = '';
+    }
+  }
   const out: string[] = [];
   const seen = new Set<string>();
   for (const clean of parts) {
     try {
       const u = new URL(clean);
       if (u.protocol !== 'https:') continue;
+      if (normalizedSelf && u.origin === normalizedSelf) continue;
       const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
       if (
         !host ||
@@ -154,7 +176,8 @@ export async function resolveEdgeWitSourcesWithRelayAndSharedCache(opts: {
   }
 
   // 3. Query configured non-Workers relay origins (supports comma-separated multi-relay)
-  const relays = resolveRelayOrigins(opts.relayEnv);
+  const selfOrigin = url.protocol === 'https:' ? url.origin : undefined;
+  const relays = resolveRelayOrigins(opts.relayEnv, selfOrigin);
   let lastRelayedFailure: WitAnimeStreamResult | null = null;
   const checkedSlugs = new Set<string>(discoveredSlug ? [discoveredSlug] : []);
 

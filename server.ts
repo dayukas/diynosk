@@ -61,6 +61,13 @@ function parseLocalRequestUrl(req: express.Request): URL | null {
   }
 }
 
+function getIncomingExternalOrigin(req: express.Request): string | undefined {
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0]?.trim();
+  if (!rawHost) return undefined;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0]?.trim().toLowerCase();
+  return `${proto === 'http' ? 'http' : 'https'}://${rawHost}`;
+}
+
 app.use((req, res, next) => {
   const raw = req.originalUrl || req.url || '/';
   if (raw.startsWith('//api/') || raw === '//api') {
@@ -74,9 +81,10 @@ app.use((req, res, next) => {
       raw.startsWith('/api/media/proxy') ? 'GET, HEAD, OPTIONS' : 'GET, OPTIONS'
     );
     if (req.method === 'OPTIONS') {
-      if (raw.startsWith('/api/media/proxy')) {
-        res.setHeader('Access-Control-Allow-Headers', 'Range');
-      }
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        raw.startsWith('/api/media/proxy') ? 'Range, Content-Type' : 'Content-Type'
+      );
       res.status(204).end();
       return;
     }
@@ -98,6 +106,8 @@ app.get('/api/subtitles', async (req, res) => {
     const webRes = await handleSubtitleSearchRequest(url, {
       SUBDL_API_KEY: process.env.SUBDL_API_KEY,
       WYZIE_API_KEY: process.env.WYZIE_API_KEY,
+      WITANIME_RELAY_URL: process.env.WITANIME_RELAY_URL,
+      requestOrigin: getIncomingExternalOrigin(req),
     });
     await sendWebResponse(res, webRes);
   } catch {
@@ -115,6 +125,8 @@ app.get('/api/subtitles/file', async (req, res) => {
     const webRes = await handleSubtitleFileRequest(url, {
       SUBDL_API_KEY: process.env.SUBDL_API_KEY,
       WYZIE_API_KEY: process.env.WYZIE_API_KEY,
+      WITANIME_RELAY_URL: process.env.WITANIME_RELAY_URL,
+      requestOrigin: getIncomingExternalOrigin(req),
     });
     await sendWebResponse(res, webRes);
   } catch {

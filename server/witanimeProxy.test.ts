@@ -373,6 +373,15 @@ test('WitAnime stays strictly on WitAnime HTTP 403 while standalone Arabic resol
       }
       return Response.json({ play: '' });
     }
+    if (
+      url === 'https://megamax.me/iframe/TestEmbed123' ||
+      url === 'https://mp4upload.com/embed-test456.html' ||
+      url === 'https://uqload.is/e/test789' ||
+      url === 'https://uqload.is/embed-test789.html' ||
+      url === 'https://vidmoly.net/embed-lazy999.html'
+    ) {
+      return new Response('<html><head><title>Player</title></head><body>ok</body></html>', { status: 200 });
+    }
     return new Response('Not found', { status: 404 });
   }) as typeof fetch;
 
@@ -536,6 +545,9 @@ test('Anime4up episode parser upgrades .anime-first-ep shortcut URL when numbere
     }
     if (url === 'https://animee4up.com/episode/black-clover-ep-ij9wq/?a4sl_media=1') {
       return Response.json({ play: 'https://megamax.me/iframe/BlackCloverEp1' });
+    }
+    if (url === 'https://megamax.me/iframe/BlackCloverEp1') {
+      return new Response('<html><body>player</body></html>', { status: 200 });
     }
     return new Response('Not found', { status: 404 });
   }) as typeof fetch;
@@ -1048,6 +1060,9 @@ test('Arabic AR seamlessly falls back to standalone ristoanime.cc when animee4up
         { status: 200 }
       );
     }
+    if (url === 'https://mega.nz/embed/ristoEp1' || url === 'https://uqload.vc/embed-op1.html') {
+      return new Response('<html><body>player</body></html>', { status: 200 });
+    }
     return new Response('Not found', { status: 404 });
   }) as typeof fetch;
 
@@ -1360,6 +1375,12 @@ test('Arabic AR unpacks MegaMax/Uqload into ad-free direct video streams and ski
         { status: 200 }
       );
     }
+    if (url === 'https://strm2.uqload.vc/hls2/ddd1/master.m3u8') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nindex.m3u8', {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+      });
+    }
     return new Response('Not found', { status: 404 });
   }) as typeof fetch;
 
@@ -1523,6 +1544,9 @@ test('Arabic Film & Series (MySeed) parses Arabic ordinals, decodes mirrors, ski
     if (url === 'https://cdn2.cdn.makeup/dead/720/video.mp4') {
       return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/html' } });
     }
+    if (url === 'https://vidmoly.net/embed-test99.html') {
+      return new Response('<html><body>vidmoly embed</body></html>', { status: 200 });
+    }
     return new Response('Not Found', { status: 404 });
   }) as typeof fetch;
 
@@ -1548,3 +1572,302 @@ test('Arabic Film & Series (MySeed) parses Arabic ordinals, decodes mirrors, ski
     resetArabicFilmCachesForTests();
   }
 });
+
+test('https://diynosk.ai.studio is supported as a trusted public origin and WitAnime relay host in helper, subtitles, and worker.ts', async () => {
+  const {
+    DEFAULT_WITANIME_RELAY_ORIGINS,
+    isTrustedPublicOrigin,
+    resolveRelayOrigins,
+    TRUSTED_PUBLIC_ORIGINS,
+  } = await import('./witanimeEdgeHelper');
+  const { default: worker } = await import('../worker');
+
+  assert.ok(TRUSTED_PUBLIC_ORIGINS.includes('https://diynosk.ds-yukas.workers.dev'));
+  assert.ok(TRUSTED_PUBLIC_ORIGINS.includes('https://diynosk.ai.studio'));
+  assert.equal(isTrustedPublicOrigin('https://diynosk.ai.studio/'), true);
+  assert.equal(isTrustedPublicOrigin('https://diynosk.ds-yukas.workers.dev'), true);
+  assert.equal(isTrustedPublicOrigin('https://evil.example.com'), false);
+
+  assert.deepEqual(
+    resolveRelayOrigins(DEFAULT_WITANIME_RELAY_ORIGINS, 'https://diynosk.ds-yukas.workers.dev'),
+    ['https://diynosk.ai.studio', 'https://diynosk.vercel.app']
+  );
+  // Self-origin exclusion prevents relay loops if worker or node runs on https://diynosk.ai.studio
+  assert.deepEqual(
+    resolveRelayOrigins('https://diynosk.ai.studio, https://diynosk.vercel.app', 'https://diynosk.ai.studio'),
+    ['https://diynosk.vercel.app']
+  );
+
+  const prevFetch = globalThis.fetch;
+  const hitUrls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    hitUrls.push(u);
+    if (u.startsWith('https://diynosk.ai.studio/api/witanime/sources')) {
+      return Response.json({
+        available: true,
+        slug: 'one-piece',
+        episode: 7,
+        watchUrl: 'https://witanime.site/watch/one-piece/7',
+        sources: [{ id: 'mega', label: 'Mega', url: 'https://mega.nz/embed/aistudio7', quality: 'FHD', mediaType: 'iframe' }],
+        mirrors: [{ id: 'mega', label: 'Mega', quality: 'FHD', version: 'sub', lang: 'jp', url: 'https://mega.nz/embed/aistudio7' }],
+        downloads: [],
+        subtitleTracks: [{ label: 'WitAnime · العربية', url: 'https://cdn.witanime.site/ep7.vtt', lang: 'ar' }],
+      });
+    }
+    if (u.startsWith('https://diynosk.ai.studio/api/subtitles/file')) {
+      return new Response('WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nمرحبا\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/vtt; charset=utf-8' },
+      });
+    }
+    if (u.startsWith('https://cdn.witanime.site/') || u.startsWith('https://witanime.site/')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  const dummyEnv = {
+    ASSETS: { fetch: async () => new Response('ok', { status: 200 }) },
+  };
+
+  try {
+    // 1. Worker /api/health returns 200 with CORS headers
+    const healthRes = await worker.fetch(new Request('https://diynosk.ds-yukas.workers.dev/api/health'), dummyEnv);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('access-control-allow-origin'), '*');
+
+    // 2. Worker /api/subtitles OPTIONS preflight succeeds cleanly
+    const subOpts = await worker.fetch(
+      new Request('https://diynosk.ds-yukas.workers.dev/api/subtitles', { method: 'OPTIONS' }),
+      dummyEnv
+    );
+    assert.equal(subOpts.status, 204);
+    assert.equal(subOpts.headers.get('access-control-allow-origin'), '*');
+
+    // 3. Worker /api/subtitles forwards WitAnime subtitle lookup to default https://diynosk.ai.studio relay & sets CORS headers
+    const subRes = await worker.fetch(
+      new Request('https://diynosk.ds-yukas.workers.dev/api/subtitles?type=anime&title=One+Piece&witanimeSlug=one-piece&episode=7'),
+      dummyEnv
+    );
+    assert.equal(subRes.status, 200);
+    assert.equal(subRes.headers.get('access-control-allow-origin'), '*');
+    const subJson = (await subRes.json()) as { tracks: Array<{ source: string; url: string }> };
+    assert.ok(subJson.tracks.some((t) => t.source === 'WitAnime' && t.url.includes('/api/subtitles/file')));
+    assert.ok(hitUrls.some((u) => u.startsWith('https://diynosk.ai.studio/api/witanime/sources')));
+
+    // 4. Worker /api/subtitles/file falls back to WITANIME_RELAY_URL when cdn.witanime.site blocks Worker IP with 403
+    const subFileRes = await worker.fetch(
+      new Request(
+        'https://diynosk.ds-yukas.workers.dev/api/subtitles/file?url=' +
+          encodeURIComponent('https://cdn.witanime.site/ep7.vtt')
+      ),
+      dummyEnv
+    );
+    assert.equal(subFileRes.status, 200);
+    assert.equal(subFileRes.headers.get('access-control-allow-origin'), '*');
+    assert.match(await subFileRes.text(), /مرحبا/);
+    assert.ok(hitUrls.some((u) => u.startsWith('https://diynosk.ai.studio/api/subtitles/file')));
+
+    // 5. Worker /api/witanime/sources forwards cleanly to https://diynosk.ai.studio when WITANIME_RELAY_URL is configured or defaulted
+    const srcRes = await worker.fetch(
+      new Request('https://diynosk.ds-yukas.workers.dev/api/witanime/sources?title=One+Piece&format=TV&episode=7'),
+      { ...dummyEnv, WITANIME_RELAY_URL: 'https://diynosk.ai.studio' }
+    );
+    assert.equal(srcRes.status, 200);
+    assert.equal(srcRes.headers.get('access-control-allow-origin'), '*');
+    const srcJson = (await srcRes.json()) as { available: boolean; sources: Array<{ url: string }> };
+    assert.equal(srcJson.available, true);
+    assert.equal(srcJson.sources[0]?.url, 'https://mega.nz/embed/aistudio7');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('Arabic AR filters 403 administrative blocks (Sibnet Video), Sorry/not-found (Vidmoly), dead OK.ru/Uqload, and unwraps MegaMax /e/, Sendvid, and alive Vidmoly direct streams', async () => {
+  const {
+    extractSendvidMp4,
+    extractVidmolyHls,
+    parseRistoWatchServers,
+    probeArabicMirrorHealth,
+    resetAnime4upMemoryCachesForTests,
+    resolveArabicAnimeSources,
+  } = await import('./anime4upFallback');
+
+  // 1. Sibnet ("Video") and legacy dead hosts are stripped immediately from Risto watch lists
+  const parsedRisto = parseRistoWatchServers(`
+    <ul>
+      <li data-watch="https://video.sibnet.ru/shell.php?videoid=999"></li>
+      <li data-watch="https://verystream.com/e/dead99"></li>
+      <li data-watch="https://vidmoly.net/embed-dead404.html"></li>
+      <li data-watch="https://sendvid.com/embed/alive777"></li>
+    </ul>
+  `);
+  assert.equal(parsedRisto.length, 2);
+  assert.ok(!parsedRisto.some((s) => s.url.includes('sibnet') || s.url.includes('verystream')));
+
+  const prevFetch = globalThis.fetch;
+  resetAnime4upMemoryCachesForTests();
+
+  const megaMaxDirectPage = JSON.stringify({
+    version: 'inertia-v2',
+    component: 'files/mirror/video',
+    props: {
+      streams: {
+        data: [
+          {
+            label: '720p',
+            mirrors: [{ driver: 'lulustream', link: 'https://lulustream.com/e/gintama720' }],
+          },
+        ],
+      },
+    },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+    // Dead Sibnet 403 Varnish/admin block
+    if (url.includes('video.sibnet.ru')) {
+      return new Response('<h1>403 Forbidden</h1><p>Request forbidden by administrative rules.</p>', { status: 403 });
+    }
+    // Dead Vidmoly ("Sorry / This video not found!")
+    if (url === 'https://vidmoly.net/embed-dead404.html') {
+      return new Response('<html><body><h1>Sorry</h1><p>This video not found!</p></body></html>', { status: 404 });
+    }
+    // Alive Vidmoly
+    if (url === 'https://vidmoly.net/embed-alivevm.html') {
+      return new Response(
+        `<script>sources:[{file:"https://cdn.vmbox.space/hls/test/master.m3u8"}]</script>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://cdn.vmbox.space/hls/test/master.m3u8') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\nseg.m3u8', {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+      });
+    }
+    // Alive Sendvid
+    if (url === 'https://sendvid.com/embed/alive777') {
+      return new Response(`<script>var video_source = "https://videos2.sendvid.com/abc/alive777.mp4";</script>`, {
+        status: 200,
+      });
+    }
+    if (url === 'https://videos2.sendvid.com/abc/alive777.mp4') {
+      return new Response(new Uint8Array([0, 0]), { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+    }
+    // Dead OK.ru (HTTP 200 without data-options) vs alive OK.ru
+    if (url === 'https://ok.ru/videoembed/dead111') {
+      return new Response('<html><body>Автор данного видео не найден или заблокирован</body></html>', { status: 200 });
+    }
+    if (url === 'https://ok.ru/videoembed/alive222') {
+      return new Response('<html><body><div data-options="{&quot;flashvars&quot;:{}}"></div></body></html>', {
+        status: 200,
+      });
+    }
+    // Cloudflare bot challenge on dood.so should be 'challenge', not 'dead'
+    if (url === 'https://dood.so/e/cf123') {
+      return new Response('<title>Just a moment...</title>', {
+        status: 403,
+        headers: { 'cf-mitigated': 'challenge' },
+      });
+    }
+    // Dead Uqload CDN (.m3u8 returns 404)
+    if (url === 'https://uqload.vc/embed-cdead.html') {
+      return new Response(
+        `<script>sources: ["https://strm5.uqload.vc/hls2/dead/master.m3u8"]</script>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://strm5.uqload.vc/hls2/dead/master.m3u8') {
+      return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/html' } });
+    }
+
+    // Full Anime4Up integration: dead ok.ru + dead vidmoly + dead uqload CDN -> falls through to MegaMax /e/ unwrapped to /iframe/
+    if (url.startsWith('https://animee4up.com/?search_param=animes')) {
+      return new Response(
+        `<div class="anime-card-container">
+          <div class="anime-card-title"><h3><a href="https://animee4up.com/anime/gintama/">Gintama</a></h3></div>
+          <div class="anime-card-type">TV</div>
+        </div>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/anime/gintama/') {
+      return new Response(`<a href="https://animee4up.com/episode/gintama-ep-1/">الحلقة 1</a>`, { status: 200 });
+    }
+    if (url === 'https://animee4up.com/episode/gintama-ep-1/') {
+      return new Response(
+        `<script>const episodeId = 321;</script>
+        <ul id="episode-servers">
+          <li data-watch="${'1'.repeat(32)}"><bdi class="watch-server-name">MegaMax 2</bdi><span class="quality">MULTI</span></li>
+          <li data-watch="${'2'.repeat(32)}"><bdi class="watch-server-name">Uqload</bdi><span class="quality">HD</span></li>
+          <li data-watch="${'3'.repeat(32)}"><bdi class="watch-server-name">Vidmoly</bdi><span class="quality">HD</span></li>
+          <li data-watch="${'4'.repeat(32)}"><bdi class="watch-server-name">OK.ru</bdi><span class="quality">FHD</span></li>
+          <li data-watch="${'5'.repeat(32)}"><bdi class="watch-server-name">Sendvid</bdi><span class="quality">HD</span></li>
+        </ul>`,
+        { status: 200 }
+      );
+    }
+    if (url === 'https://animee4up.com/episode/gintama-ep-1/?a4sl_media=1') {
+      const b = String(init?.body || '');
+      if (b.includes('1'.repeat(32))) return Response.json({ play: 'https://megamax.me/e/GintamaEp1' });
+      if (b.includes('2'.repeat(32))) return Response.json({ play: 'https://uqload.vc/embed-cdead.html' });
+      if (b.includes('3'.repeat(32))) return Response.json({ play: 'https://vidmoly.net/embed-dead404.html' });
+      if (b.includes('4'.repeat(32))) return Response.json({ play: 'https://ok.ru/videoembed/dead111' });
+      if (b.includes('5'.repeat(32))) return Response.json({ play: 'https://sendvid.com/embed/alive777' });
+      return Response.json({ play: '' });
+    }
+    // /e/ would be encrypted, /iframe/ is unencrypted!
+    if (url === 'https://megamax.me/iframe/GintamaEp1') {
+      return new Response(`<script data-page="app" type="application/json">${megaMaxDirectPage}</script>`, {
+        status: 200,
+      });
+    }
+    if (url === 'https://lulustream.com/e/gintama720') {
+      return new Response(`<script>file:"https://cdn.tnmr.org/hls2/gintama1.m3u8"</script>`, { status: 200 });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    assert.equal(await probeArabicMirrorHealth('https://ok.ru/videoembed/dead111'), 'dead');
+    assert.equal(await probeArabicMirrorHealth('https://ok.ru/videoembed/alive222'), 'ok');
+    assert.equal(await probeArabicMirrorHealth('https://dood.so/e/cf123'), 'challenge');
+
+    const deadVm = await extractVidmolyHls('https://vidmoly.net/embed-dead404.html');
+    assert.equal(deadVm.dead, true);
+
+    const aliveVm = await extractVidmolyHls('https://vidmoly.net/embed-alivevm.html');
+    assert.equal(aliveVm.dead, false);
+    assert.equal(
+      aliveVm.directUrl,
+      '/api/media/proxy?url=https%3A%2F%2Fcdn.vmbox.space%2Fhls%2Ftest%2Fmaster.m3u8&ref=vidmoly&fmt=hls'
+    );
+
+    const aliveSv = await extractSendvidMp4('https://sendvid.com/embed/alive777');
+    assert.equal(aliveSv.dead, false);
+    assert.equal(
+      aliveSv.directUrl,
+      '/api/media/proxy?url=https%3A%2F%2Fvideos2.sendvid.com%2Fabc%2Falive777.mp4&ref=sendvid&fmt=mp4'
+    );
+
+    const res = await resolveArabicAnimeSources({
+      title: 'Gintama',
+      format: 'TV',
+      episode: 1,
+    });
+    assert.equal(res.available, true);
+    assert.equal(res.sources[0]?.id, 'megamax2_hls');
+    assert.equal(res.sources[0]?.mediaType, 'video');
+    assert.ok(res.sources.some((s) => s.id === 'sendvid' && s.mediaType === 'video'));
+    // Dead Uqload CDN, Vidmoly 404, and OK.ru dead embeds must NOT appear in sources OR mirrors
+    assert.ok(!res.sources.some((s) => ['uqload', 'vidmoly', 'ok'].includes(s.id || '')));
+    assert.ok(!res.mirrors?.some((m) => ['uqload', 'vidmoly', 'ok'].includes(m.id)));
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+

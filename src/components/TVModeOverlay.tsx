@@ -36,9 +36,11 @@ import type {
 import type { EpisodeAlert } from '../services/episodeAlerts';
 import {
   fetchAnimeReleasedCount,
+  fetchCategoryNewUploads,
   fetchDetailExtras,
   fetchTMDBSeasonEpisodes,
   fetchTMDBSeasons,
+  getCachedCategoryNewUploads,
   isAdultAnimeItem,
   searchCatalog,
   trustedArtworkUrl,
@@ -592,6 +594,34 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     () => dedupeMedia(animeItems.filter((i) => !isAdultAnimeItem(i))).slice(0, 24),
     [animeItems]
   );
+
+  const [tvTabNewUploads, setTvTabNewUploads] = useState<MediaItem[]>([]);
+
+  useEffect(() => {
+    if (!open || (activeTab !== 'movies' && activeTab !== 'series' && activeTab !== 'anime')) {
+      return;
+    }
+    const targetKind: MediaKind =
+      activeTab === 'movies' ? 'Film' : activeTab === 'series' ? 'Series' : 'Anime';
+    const warm = getCachedCategoryNewUploads(targetKind);
+    if (warm?.length) {
+      setTvTabNewUploads(warm.slice(0, 14));
+      return;
+    }
+    const fallback = newAndAiringItems.filter((i) => i.kind === targetKind).slice(0, 14);
+    setTvTabNewUploads(fallback);
+    const controller = new AbortController();
+    void fetchCategoryNewUploads(targetKind, controller.signal)
+      .then((uploads) => {
+        if (!controller.signal.aborted && uploads.length) {
+          setTvTabNewUploads(uploads.slice(0, 14));
+        }
+      })
+      .catch(() => {
+        // keep warm airing fallback on error
+      });
+    return () => controller.abort();
+  }, [open, activeTab, newAndAiringItems]);
 
   const watchingLibraryItems = useMemo(() => {
     const out: MediaItem[] = [];
@@ -1488,23 +1518,59 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
               )}
 
               {activeTab === 'movies' && (
-                <section aria-label="Movies catalog" className="space-y-5">
-                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Movies</h1>
-                  {renderPosterGrid(moviePool, 'Movies are still loading…', 'tv-movies')}
+                <section aria-label="Movies catalog" className="space-y-8">
+                  {tvTabNewUploads.length > 0 && (
+                    <TvHorizontalRail
+                      title="New Uploads"
+                      icon={<Film className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+                      items={tvTabNewUploads}
+                      keyPrefix="tv-new-movies"
+                      onFocusItem={handleFocusMedia}
+                      onSelectItem={openTvDetail}
+                    />
+                  )}
+                  <div className="space-y-5">
+                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Movies</h1>
+                    {renderPosterGrid(moviePool, 'Movies are still loading…', 'tv-movies')}
+                  </div>
                 </section>
               )}
 
               {activeTab === 'series' && (
-                <section aria-label="Series catalog" className="space-y-5">
-                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Series</h1>
-                  {renderPosterGrid(seriesPool, 'Series are still loading…', 'tv-series')}
+                <section aria-label="Series catalog" className="space-y-8">
+                  {tvTabNewUploads.length > 0 && (
+                    <TvHorizontalRail
+                      title="New Uploads"
+                      icon={<Tv className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+                      items={tvTabNewUploads}
+                      keyPrefix="tv-new-series"
+                      onFocusItem={handleFocusMedia}
+                      onSelectItem={openTvDetail}
+                    />
+                  )}
+                  <div className="space-y-5">
+                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Series</h1>
+                    {renderPosterGrid(seriesPool, 'Series are still loading…', 'tv-series')}
+                  </div>
                 </section>
               )}
 
               {activeTab === 'anime' && (
-                <section aria-label="Anime catalog" className="space-y-5">
-                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Popular &amp; Airing Anime</h1>
-                  {renderPosterGrid(animePool, 'Anime titles are still loading…', 'tv-anime-grid')}
+                <section aria-label="Anime catalog" className="space-y-8">
+                  {tvTabNewUploads.length > 0 && (
+                    <TvHorizontalRail
+                      title="New Uploads"
+                      icon={<Sparkles className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
+                      items={tvTabNewUploads}
+                      keyPrefix="tv-new-anime"
+                      onFocusItem={handleFocusMedia}
+                      onSelectItem={openTvDetail}
+                    />
+                  )}
+                  <div className="space-y-5">
+                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Popular &amp; Airing Anime</h1>
+                    {renderPosterGrid(animePool, 'Anime titles are still loading…', 'tv-anime-grid')}
+                  </div>
                 </section>
               )}
 
