@@ -70,6 +70,114 @@ async function fetchFromWitAnimeRelayOrLocal(
   return localHandler();
 }
 
+async function fetchJsonRelayFallback(
+  url: URL,
+  env: WorkerEnv,
+  localRes: Response,
+  validator: (bodyText: string) => boolean
+): Promise<Response> {
+  const localBody = await localRes.clone().text().catch(() => '');
+  if (localRes.ok && validator(localBody)) {
+    return localRes;
+  }
+
+  const selfOrigin = url.protocol === 'https:' ? url.origin : undefined;
+  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL || DEFAULT_WITANIME_RELAY_ORIGINS, selfOrigin);
+  for (const relayOrigin of relays) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), resolveRelayTimeoutMs(relayOrigin));
+    try {
+      const target = `${relayOrigin}${url.pathname}${url.search}`;
+      const relayed = await fetch(target, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!relayed.ok) continue;
+      const bodyText = await relayed.text();
+      if (validator(bodyText)) {
+        return new Response(bodyText, {
+          status: relayed.status,
+          headers: {
+            'Content-Type': relayed.headers.get('Content-Type') || 'application/json',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
+          },
+        });
+      }
+    } catch {
+      // try next relay
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return localRes;
+}
+
+async function fetchMediaProxyWithRelayFallback(
+  request: Request,
+  url: URL,
+  env: WorkerEnv
+): Promise<Response> {
+  const range = request.headers.get('Range');
+  const method = request.method === 'HEAD' ? 'HEAD' : 'GET';
+  const localRes = await handleMediaProxyRequest(url, { range, method });
+
+  if (localRes.ok || localRes.status === 206 || (localRes.status !== 403 && localRes.status < 500)) {
+    return localRes;
+  }
+
+  const selfOrigin = url.protocol === 'https:' ? url.origin : undefined;
+  const relays = resolveRelayOrigins(env.WITANIME_RELAY_URL || DEFAULT_WITANIME_RELAY_ORIGINS, selfOrigin);
+  for (const relayOrigin of relays) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(15000, resolveRelayTimeoutMs(relayOrigin)));
+    try {
+      const headers: Record<string, string> = { Accept: '*/*' };
+      if (range) headers.Range = range;
+      const relayed = await fetch(`${relayOrigin}${url.pathname}${url.search}`, {
+        method,
+        headers,
+        signal: controller.signal,
+      });
+      if (!relayed.ok && relayed.status !== 206) {
+        void relayed.body?.cancel().catch(() => {});
+        continue;
+      }
+      const outHeaders = new Headers(relayed.headers);
+      outHeaders.set('Access-Control-Allow-Origin', '*');
+      outHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      outHeaders.set('Access-Control-Allow-Headers', 'Range');
+      outHeaders.set(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition'
+      );
+      void localRes.body?.cancel().catch(() => {});
+      return new Response(method === 'HEAD' ? null : relayed.body, {
+        status: relayed.status,
+        headers: outHeaders,
+      });
+    } catch {
+      // try next relay
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return localRes;
+}
+
+function isAvailableStreamsBody(bodyText: string): boolean {
+  try {
+    const parsed = JSON.parse(bodyText);
+    return Boolean(parsed?.available && Array.isArray(parsed?.sources) && parsed.sources.length > 0);
+  } catch {
+    return false;
+  }
+}
+
 function getEdgeCache(): { match: (req: Request) => Promise<Response | undefined>; put: (req: Request, res: Response) => Promise<void> } | null {
   try {
     const cacheStorage = (globalThis as any).caches;
@@ -205,7 +313,17 @@ export default {
         });
       }
       if (request.method === 'GET') {
-        return handleDirectStreamsRequest(url);
+        return handleWithEdgeCache(
+          request,
+          url,
+          ctx,
+          async () => {
+            const localRes = await handleDirectStreamsRequest(url);
+            return fetchJsonRelayFallback(url, env, localRes, isAvailableStreamsBody);
+          },
+          (res, body) => res.ok && isAvailableStreamsBody(body),
+          300
+        );
       }
     }
 
@@ -221,10 +339,7 @@ export default {
         });
       }
       if (request.method === 'GET' || request.method === 'HEAD') {
-        return handleMediaProxyRequest(url, {
-          range: request.headers.get('Range'),
-          method: request.method,
-        });
+        return fetchMediaProxyWithRelayFallback(request, url, env);
       }
     }
 
@@ -329,7 +444,10 @@ export default {
           request,
           url,
           ctx,
-          () => handleArabicAnimeSourcesRequest(url),
+          async () => {
+            const localRes = await handleArabicAnimeSourcesRequest(url);
+            return fetchJsonRelayFallback(url, env, localRes, isAvailableStreamsBody);
+          },
           (res, body) => {
             if (!res.ok) return false;
             try {

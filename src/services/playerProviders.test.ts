@@ -333,3 +333,84 @@ test('fetchCategoryNewUploads and formatRecentUploadAge surface newest uploads a
   }
 });
 
+test('fetchArabicAnimeSources and fetchDirectStreams fall back cleanly to https://diynosk.ai.studio relay when edge returns unavailable', async () => {
+  const { fetchArabicAnimeSources, fetchDirectStreams } = await import('./catalogApi');
+  const prevFetch = globalThis.fetch;
+  const requested: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    requested.push(u);
+
+    if (u.startsWith('https://diynosk.ai.studio/api/arabic/sources')) {
+      return Response.json({
+        available: true,
+        slug: 'a4u--koori-no-jouheki-2nd-season',
+        episode: 11,
+        watchUrl: 'https://animee4up.com/episode/koori-no-jouheki-11/',
+        sources: [{ id: 'megamax_hls', label: 'MegaMax Direct', url: '/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fep11.m3u8', quality: 'FHD', mediaType: 'video' }],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+      });
+    }
+    if (u.startsWith('/api/arabic/sources')) {
+      return Response.json({
+        available: false,
+        slug: '',
+        episode: 11,
+        watchUrl: 'https://animee4up.com',
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        reason: 'Arabic hardsub mirrors are not available yet for episode 11.',
+      });
+    }
+    if (u.startsWith('https://diynosk.ai.studio/api/streams/direct')) {
+      return Response.json({
+        available: true,
+        kind: 'Film',
+        title: 'The Dark Knight',
+        sources: [{ id: 'vidrock:nova', provider: 'vidrock', providerLabel: 'VidRock', label: 'VidRock · nova', url: 'https://cdn.example.com/dk.m3u8', proxiedUrl: '/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fdk.m3u8', mediaType: 'hls', quality: '1080p' }],
+        subtitles: [],
+      });
+    }
+    if (u.startsWith('/api/streams/direct')) {
+      return Response.json({
+        available: false,
+        kind: 'Film',
+        sources: [],
+        subtitles: [],
+        reason: 'No direct downloadable stream is currently available for this episode.',
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const arRes = await fetchArabicAnimeSources({
+      title: 'The Ramparts of Ice',
+      kind: 'Anime',
+      format: 'TV',
+      episode: 11,
+      refresh: true,
+    });
+    assert.equal(arRes.available, true);
+    assert.equal(arRes.slug, 'a4u--koori-no-jouheki-2nd-season');
+    assert.ok(requested.some((u) => u.startsWith('https://diynosk.ai.studio/api/arabic/sources')));
+
+    const directRes = await fetchDirectStreams({
+      kind: 'Film',
+      tmdbId: '155',
+      title: 'The Dark Knight',
+      forceRefresh: true,
+    });
+    assert.equal(directRes.available, true);
+    assert.equal(directRes.sources[0]?.id, 'vidrock:nova');
+    assert.ok(requested.some((u) => u.startsWith('https://diynosk.ai.studio/api/streams/direct')));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+

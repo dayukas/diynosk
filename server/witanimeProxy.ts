@@ -1580,6 +1580,11 @@ export function buildSearchQueries(rawTitles: string[]): string[] {
       .replace(/\s+/g, ' ')
       .trim();
     if (noSeason.length >= 4) push(noSeason);
+    const noMovieSuffix = noSeason
+      .replace(/\b(?:the\s+movie|movie)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (noMovieSuffix.length >= 4) push(noMovieSuffix);
   }
 
   return out.slice(0, 5);

@@ -1029,11 +1029,36 @@ export async function fetchWitAnimeDetail(
   const cached = readSessionApiCache<WitAnimeDetail>(cacheKey);
   if (cached) return cached;
 
-  const detail = await apiJSON<WitAnimeDetail>(
-    `/api/witanime/anime?slug=${encodeURIComponent(cleanSlug)}`,
-    {},
-    signal
-  );
+  let detail: WitAnimeDetail | null = null;
+  try {
+    detail = await apiJSON<WitAnimeDetail>(
+      `/api/witanime/anime?slug=${encodeURIComponent(cleanSlug)}`,
+      {},
+      signal
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    detail = null;
+  }
+
+  if ((!detail || !detail.episodes?.length) && !signal?.aborted) {
+    for (const relayOrigin of resolveClientWitRelayOrigins()) {
+      if (signal?.aborted) break;
+      const relayDetail = await fetchRelayJsonWithTimeout<WitAnimeDetail>(
+        `${relayOrigin}/api/witanime/anime?slug=${encodeURIComponent(cleanSlug)}`,
+        relayOrigin,
+        signal
+      ).catch(() => null);
+      if (relayDetail?.slug && relayDetail.episodes?.length) {
+        detail = relayDetail;
+        break;
+      }
+      if (!detail && relayDetail?.slug) {
+        detail = relayDetail;
+      }
+    }
+  }
+
   if (detail?.slug) {
     writeSessionApiCache(cacheKey, detail);
     writePersistentWitStorage(`diynosk-wit-detail-v1:${cleanSlug}`, detail);
@@ -1510,6 +1535,21 @@ export async function fetchArabicAnimeSources(
       statusCode: 502,
       reason: 'Could not reach Arabic stream resolver.',
     };
+  }
+
+  if ((!result.available || !result.sources?.length) && !signal?.aborted) {
+    for (const relayOrigin of resolveClientWitRelayOrigins()) {
+      if (signal?.aborted) break;
+      const relayRes = await fetchRelayJsonWithTimeout<WitAnimeStreamResult>(
+        `${relayOrigin}/api/arabic/sources?${params.toString()}`,
+        relayOrigin,
+        signal
+      ).catch(() => null);
+      if (relayRes?.available && relayRes.sources?.length) {
+        result = relayRes;
+        break;
+      }
+    }
   }
 
   if (result.slug && titleNorm) {
@@ -2813,11 +2853,38 @@ export async function fetchDirectStreams(
     params.set('titles', opts.titles.slice(0, 5).join('||'));
   }
 
-  const data = await apiJSON<DirectStreamsResponse>(
-    `/api/streams/direct?${params.toString()}`,
-    {},
-    signal
-  );
+  let data: DirectStreamsResponse;
+  try {
+    data = await apiJSON<DirectStreamsResponse>(
+      `/api/streams/direct?${params.toString()}`,
+      {},
+      signal
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    data = {
+      available: false,
+      kind: opts.kind,
+      sources: [],
+      subtitles: [],
+      reason: 'Could not reach direct stream resolver.',
+    };
+  }
+
+  if ((!data?.available || !Array.isArray(data?.sources) || data.sources.length === 0) && !signal?.aborted) {
+    for (const relayOrigin of resolveClientWitRelayOrigins()) {
+      if (signal?.aborted) break;
+      const relayData = await fetchRelayJsonWithTimeout<DirectStreamsResponse>(
+        `${relayOrigin}/api/streams/direct?${params.toString()}`,
+        relayOrigin,
+        signal
+      ).catch(() => null);
+      if (relayData?.available && Array.isArray(relayData?.sources) && relayData.sources.length > 0) {
+        data = relayData;
+        break;
+      }
+    }
+  }
 
   const normalized: DirectStreamsResponse = {
     available: Boolean(data?.available && Array.isArray(data?.sources) && data.sources.length > 0),

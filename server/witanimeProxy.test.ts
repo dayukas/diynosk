@@ -1871,3 +1871,118 @@ test('Arabic AR filters 403 administrative blocks (Sibnet Video), Sorry/not-foun
   }
 });
 
+test('worker.ts relays /api/streams/direct, /api/arabic/sources, and blocked /api/media/proxy to https://diynosk.ai.studio, and buildSearchQueries strips The Movie suffix', async () => {
+  const { buildSearchQueries } = await import('./witanimeProxy');
+  assert.ok(buildSearchQueries(['Chainsaw Man The Movie']).includes('Chainsaw Man'));
+
+  const { default: worker } = await import('../worker');
+  const { resetAnime4upMemoryCachesForTests } = await import('./anime4upFallback');
+  resetAnime4upMemoryCachesForTests();
+
+  const prevFetch = globalThis.fetch;
+  const hitUrls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    hitUrls.push(u);
+
+    if (u.startsWith('https://diynosk.ai.studio/api/streams/direct')) {
+      return Response.json({
+        available: true,
+        kind: 'Film',
+        title: 'The Dark Knight',
+        sources: [
+          {
+            id: 'vidrock:nova',
+            provider: 'vidrock',
+            providerLabel: 'VidRock',
+            label: 'VidRock · nova (English)',
+            url: 'https://cdn.example.com/dark-knight/master.m3u8',
+            proxiedUrl: '/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fdark-knight%2Fmaster.m3u8&ref=vidrock&fmt=hls',
+            mediaType: 'hls',
+            quality: '1080p · Multi',
+          },
+        ],
+        subtitles: [],
+      });
+    }
+
+    if (u.startsWith('https://diynosk.ai.studio/api/arabic/sources')) {
+      return Response.json({
+        available: true,
+        slug: 'a4u--koori-no-jouheki-2nd-season',
+        episode: 11,
+        watchUrl: 'https://animee4up.com/episode/koori-no-jouheki-11/',
+        sources: [
+          {
+            id: 'megamax_hls',
+            label: 'MegaMax Direct',
+            url: '/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fep11.m3u8&ref=lulustream&fmt=hls',
+            quality: 'FHD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          },
+        ],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+      });
+    }
+
+    if (u.startsWith('https://diynosk.ai.studio/api/media/proxy')) {
+      return new Response('#EXTM3U\n#EXTINF:6.0,\nhttps://cdn.example.com/seg1.ts\n', {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8' },
+      });
+    }
+
+    if (u.startsWith('https://blocked-cdn.example.com/')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    // Simulate Cloudflare Worker edge failures / empty upstream results for VidRock & Anime4Up
+    return new Response('Forbidden', { status: 403 });
+  }) as typeof fetch;
+
+  const dummyEnv = {
+    ASSETS: { fetch: async () => new Response('ok', { status: 200 }) },
+    WITANIME_RELAY_URL: 'https://diynosk.ai.studio',
+  };
+
+  try {
+    const directRes = await worker.fetch(
+      new Request('https://diynosk.ds-yukas.workers.dev/api/streams/direct?kind=Film&tmdbId=155&title=The+Dark+Knight'),
+      dummyEnv
+    );
+    assert.equal(directRes.status, 200);
+    const directJson = (await directRes.json()) as { available: boolean; sources: Array<{ id: string }> };
+    assert.equal(directJson.available, true);
+    assert.equal(directJson.sources[0]?.id, 'vidrock:nova');
+    assert.ok(hitUrls.some((u) => u.startsWith('https://diynosk.ai.studio/api/streams/direct')));
+
+    const arabicRes = await worker.fetch(
+      new Request('https://diynosk.ds-yukas.workers.dev/api/arabic/sources?title=The+Ramparts+of+Ice&kind=Anime&format=TV&episode=11'),
+      dummyEnv
+    );
+    assert.equal(arabicRes.status, 200);
+    const arabicJson = (await arabicRes.json()) as { available: boolean; slug: string };
+    assert.equal(arabicJson.available, true);
+    assert.equal(arabicJson.slug, 'a4u--koori-no-jouheki-2nd-season');
+    assert.ok(hitUrls.some((u) => u.startsWith('https://diynosk.ai.studio/api/arabic/sources')));
+
+    const proxyRes = await worker.fetch(
+      new Request(
+        'https://diynosk.ds-yukas.workers.dev/api/media/proxy?url=' +
+          encodeURIComponent('https://blocked-cdn.example.com/master.m3u8') +
+          '&fmt=hls'
+      ),
+      dummyEnv
+    );
+    assert.equal(proxyRes.status, 200);
+    assert.match(await proxyRes.text(), /^#EXTM3U/);
+    assert.ok(hitUrls.some((u) => u.startsWith('https://diynosk.ai.studio/api/media/proxy')));
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+
