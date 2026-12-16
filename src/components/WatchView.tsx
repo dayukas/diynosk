@@ -113,6 +113,8 @@ interface WatchViewProps {
   watchedMap: Record<string, Record<string, number>>;
   disabledServers?: PlayerSourceId[];
   maintenanceNotice?: string;
+  isTvMode?: boolean;
+  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
   onBack: () => void;
   onUpdateTitleState: (updater: (prev: CurrentPlayerTitle) => CurrentPlayerTitle) => void;
   onProgressTick: (pos: { season?: number; episode?: number; currentTime?: number; duration?: number }, force?: boolean) => void;
@@ -128,6 +130,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   watchedMap,
   disabledServers = [],
   maintenanceNotice = '',
+  isTvMode = false,
+  onRegisterBackHandler,
   onBack,
   onUpdateTitleState,
   onProgressTick,
@@ -282,6 +286,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
   });
   const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerActiveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const episodeDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const headerBackBtnRef = useRef<HTMLButtonElement | null>(null);
+  const episodeDrawerWasOpenRef = useRef(false);
+  const playerMenuBackRef = useRef<(() => boolean) | null>(null);
   const onUpdateTitleStateRef = useRef(onUpdateTitleState);
   onUpdateTitleStateRef.current = onUpdateTitleState;
   const onShowToastRef = useRef(onShowToast);
@@ -2600,6 +2609,83 @@ export const WatchView: React.FC<WatchViewProps> = ({
     }
   }, [pseudoFullscreen]);
 
+  // Register hierarchical Back handler so Back/Esc steps cleanly through player menus, drawers, and fullscreen before exiting
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    onRegisterBackHandler(() => {
+      if (playerMenuBackRef.current?.()) {
+        return true;
+      }
+      if (episodeDrawerOpen) {
+        setEpisodeDrawerOpen(false);
+        return true;
+      }
+      if (arSubPanelOpen) {
+        setArSubPanelOpen(false);
+        return true;
+      }
+      if (downloadPanelOpen) {
+        setDownloadPanelOpen(false);
+        return true;
+      }
+      if (streamHelpOpen) {
+        setStreamHelpOpen(false);
+        return true;
+      }
+      if (pseudoFullscreen) {
+        setPseudoFullscreen(false);
+        return true;
+      }
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+        return true;
+      }
+      return false;
+    });
+    return () => onRegisterBackHandler(null);
+  }, [
+    onRegisterBackHandler,
+    episodeDrawerOpen,
+    arSubPanelOpen,
+    downloadPanelOpen,
+    streamHelpOpen,
+    pseudoFullscreen,
+  ]);
+
+  // Keep TV D-pad focus anchored cleanly on stage entry & when opening/closing the episode drawer
+  useEffect(() => {
+    if (!isTvMode) return;
+    const raf = window.requestAnimationFrame(() => {
+      const surface = stageRef.current?.querySelector<HTMLElement>('[data-player-surface="true"]');
+      const target = surface || headerBackBtnRef.current;
+      target?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isTvMode, titleIdentity]);
+
+  useEffect(() => {
+    if (episodeDrawerOpen) {
+      episodeDrawerWasOpenRef.current = true;
+      const raf = window.requestAnimationFrame(() => {
+        const target = drawerActiveBtnRef.current || drawerCloseBtnRef.current;
+        target?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (episodeDrawerWasOpenRef.current) {
+      episodeDrawerWasOpenRef.current = false;
+      const raf = window.requestAnimationFrame(() => {
+        const surface = stageRef.current?.querySelector<HTMLElement>('[data-player-surface="true"]');
+        const target =
+          episodeDrawerTriggerRef.current ||
+          surface ||
+          headerBackBtnRef.current;
+        target?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [episodeDrawerOpen]);
+
   // Keyboard shortcuts (N next ep, P prev ep, E episodes drawer, T theater, F fullscreen, S subtitles, R reload)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2896,6 +2982,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
         <div className="flex items-center gap-3 min-w-0">
           <button
+            ref={headerBackBtnRef}
             type="button"
             onClick={onBack}
             className="inline-flex min-h-[44px] xl:min-h-[46px] shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-[#121216] px-3.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
@@ -2960,6 +3047,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
           {!isFilmMode && (
             <button
+              ref={episodeDrawerTriggerRef}
               type="button"
               aria-expanded={episodeDrawerOpen}
               onClick={() => setEpisodeDrawerOpen((v) => !v)}
@@ -3036,7 +3124,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
             className={
               pseudoFullscreen
                 ? 'fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black grid place-items-center'
-                : 'relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.1] bg-[#040406] grid place-items-center shadow-[0_24px_70px_rgba(0,0,0,0.85)]'
+                : `relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.1] bg-[#040406] grid place-items-center shadow-[0_24px_70px_rgba(0,0,0,0.85)] ${
+                    isTvMode && theaterMode ? 'max-w-[min(100%,calc(78vh*16/9))] mx-auto' : ''
+                  }`
             }
           >
             {pseudoFullscreen && (
@@ -3044,7 +3134,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 type="button"
                 onClick={() => setPseudoFullscreen(false)}
                 aria-label="Exit fullscreen"
-                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/80 px-3 text-xs font-semibold text-white hover:bg-black cursor-pointer"
+                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/90 px-3.5 text-xs font-semibold text-white hover:bg-black cursor-pointer"
               >
                 <Minimize2 className="h-4 w-4" aria-hidden="true" />
                 <span>Exit</span>
@@ -3052,13 +3142,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
             )}
 
             {/* In-Stage Episode & Season Switcher Trigger (works in Split, Theater, and Fullscreen) */}
-            {!isFilmMode && !episodeDrawerOpen && (
+            {!isFilmMode && !episodeDrawerOpen && (!isTvMode || isFullscreen || pseudoFullscreen || theaterMode) && (
               <button
                 type="button"
                 onClick={() => setEpisodeDrawerOpen(true)}
                 title="Browse seasons & episodes without leaving playback (E)"
                 aria-label="Open episode and season drawer"
-                className={`absolute top-3 left-3 z-30 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/85 px-3 text-xs font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-opacity cursor-pointer ${
+                className={`absolute top-3 left-3 z-30 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-opacity cursor-pointer ${
                   isFullscreen || pseudoFullscreen || theaterMode
                     ? 'opacity-90 hover:opacity-100'
                     : 'opacity-0 focus:opacity-100 group-hover:opacity-100 lg:opacity-75 hover:opacity-100'
@@ -3079,10 +3169,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 <div
                   aria-hidden="true"
                   onClick={() => setEpisodeDrawerOpen(false)}
-                  className="absolute inset-0 z-30 bg-black/55"
+                  className="absolute inset-0 z-30 bg-black/65"
                 />
                 <div
                   role="dialog"
+                  aria-modal="true"
                   aria-label="Episode and season switcher"
                   className="absolute inset-y-0 right-0 z-40 flex w-[min(92vw,370px)] flex-col border-l border-white/[0.12] bg-[#0b0b10] shadow-[-16px_0_48px_rgba(0,0,0,0.85)]"
                 >
@@ -3094,10 +3185,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       <h3 className="truncate text-sm font-bold text-white">{currentTitle.title}</h3>
                     </div>
                     <button
+                      ref={drawerCloseBtnRef}
                       type="button"
+                      data-tv-initial="true"
                       onClick={() => setEpisodeDrawerOpen(false)}
                       aria-label="Close episode drawer"
-                      className="grid h-10 w-10 shrink-0 place-items-center rounded-lg border border-white/10 bg-[#15151d] text-[#d4ced0] hover:border-white/30 hover:text-white cursor-pointer"
+                      className="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-white/10 bg-[#15151d] text-[#d4ced0] hover:border-white/30 hover:text-white cursor-pointer"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -3253,6 +3346,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   initialResumeSeconds={lockedResumeSeconds}
                   skipSegments={skipSegments}
                   isFilmMode={isFilmMode}
+                  isTvMode={isTvMode}
                   isOfflinePlayback={Boolean(offlinePlaybackResource?.url)}
                   hasNextEpisode={Boolean(nextTarget)}
                   qualityOptions={offlinePlaybackResource?.url ? undefined : directQualityOptions}
@@ -3285,6 +3379,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   onToggleTheater={() => setTheaterMode((v) => !v)}
                   onToggleFullscreen={() => void toggleFullscreen()}
                   onNextEpisode={advanceToNextEpisode}
+                  onRegisterMenuBackHandler={(fn) => {
+                    playerMenuBackRef.current = fn;
+                  }}
                   onLoaded={handleDirectLoaded}
                   onTimeSync={handleDirectTimeSync}
                   onEnded={triggerEnded}
@@ -3441,7 +3538,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       ? 'bg-transparent [text-shadow:0_2px_6px_rgba(0,0,0,0.95),0_0_14px_rgba(0,0,0,0.9)]'
                       : arSubStyle === 'outline'
                         ? 'bg-transparent [text-shadow:-1.5px_-1.5px_0_#000,1.5px_-1.5px_0_#000,-1.5px_1.5px_0_#000,1.5px_1.5px_0_#000,0_3px_10px_rgba(0,0,0,0.96)]'
-                        : 'bg-black/82 shadow-[0_6px_24px_rgba(0,0,0,0.9)] backdrop-blur-[2px]'
+                        : 'bg-black/88 shadow-[0_6px_24px_rgba(0,0,0,0.92)]'
                   } ${
                     arSubSize === 'sm'
                       ? 'text-xs sm:text-sm xl:text-base'
@@ -3466,7 +3563,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
               <div
                 role="dialog"
                 aria-label="Up next episode"
-                className="absolute bottom-4 right-4 z-20 w-[min(90%,340px)] rounded-xl border border-white/15 bg-[#0d0d12]/95 p-3.5 backdrop-blur-xl shadow-[0_20px_50px_rgba(0,0,0,0.85)]"
+                className="absolute bottom-4 right-4 z-20 w-[min(90%,340px)] rounded-xl border border-white/15 bg-[#0d0d12] p-3.5 shadow-[0_20px_50px_rgba(0,0,0,0.85)]"
               >
                 <div className="flex items-center gap-3">
                   {nextTarget.thumb && (
@@ -3761,37 +3858,39 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  aria-expanded={downloadPanelOpen}
-                  onClick={() => setDownloadPanelOpen((prev) => !prev)}
-                  title="Download video (.MP4), save offline, or export Arabic subtitles"
-                  className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
-                    downloadPanelOpen
-                      ? 'border-[#e11d48] bg-[#e11d48] text-white'
-                      : mp4Downloading || currentOfflineRecord?.status === 'downloading'
-                        ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
-                        : currentOfflineRecord?.status === 'completed'
-                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
-                          : 'border-white/10 bg-[#16161d] text-[#d4ced0] hover:border-white/25 hover:text-white'
-                  }`}
-                >
-                  {resolvingDownload ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  ) : currentOfflineRecord?.status === 'completed' ? (
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                  <span>
-                    {mp4Downloading
-                      ? `MP4 ${mp4ProgressPercent}%`
-                      : currentOfflineRecord?.status === 'downloading'
-                        ? `Offline ${currentOfflineRecord.progressPercent}%`
-                        : 'Download'}
-                  </span>
-                  <ChevronDown className={`h-3 w-3 transition-transform ${downloadPanelOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
-                </button>
+                {!isTvMode && (
+                  <button
+                    type="button"
+                    aria-expanded={downloadPanelOpen}
+                    onClick={() => setDownloadPanelOpen((prev) => !prev)}
+                    title="Download video (.MP4), save offline, or export Arabic subtitles"
+                    className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                      downloadPanelOpen
+                        ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                        : mp4Downloading || currentOfflineRecord?.status === 'downloading'
+                          ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                          : currentOfflineRecord?.status === 'completed'
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
+                            : 'border-white/10 bg-[#16161d] text-[#d4ced0] hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    {resolvingDownload ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : currentOfflineRecord?.status === 'completed' ? (
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {mp4Downloading
+                        ? `MP4 ${mp4ProgressPercent}%`
+                        : currentOfflineRecord?.status === 'downloading'
+                          ? `Offline ${currentOfflineRecord.progressPercent}%`
+                          : 'Download'}
+                    </span>
+                    <ChevronDown className={`h-3 w-3 transition-transform ${downloadPanelOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -3810,7 +3909,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             </div>
 
-            {downloadPanelOpen && (
+            {!isTvMode && downloadPanelOpen && (
               <div
                 role="region"
                 aria-label="Download options"

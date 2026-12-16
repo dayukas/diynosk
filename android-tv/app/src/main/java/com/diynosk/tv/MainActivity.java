@@ -20,6 +20,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -89,6 +90,7 @@ public class MainActivity extends ComponentActivity {
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
         webView.setScrollBarStyle(View.SCROLLBARS_OUTSIDE_OVERLAY);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
         fullscreenContainer = new FrameLayout(this);
         fullscreenContainer.setBackgroundColor(Color.BLACK);
@@ -219,8 +221,13 @@ public class MainActivity extends ComponentActivity {
         String ua = settings.getUserAgentString();
         if (ua != null) {
             String cleanUa = ua.replace("; wv", "");
-            if (isTelevisionDevice() && !cleanUa.toLowerCase().contains("android tv")) {
-                cleanUa = cleanUa + " Android TV DIYNOSK-TV";
+            if (isTelevisionDevice()) {
+                if (!cleanUa.toLowerCase().contains("android tv")) {
+                    cleanUa = cleanUa + " Android TV";
+                }
+                if (!cleanUa.contains("DIYNOSK-TV")) {
+                    cleanUa = cleanUa + " DIYNOSK-TV";
+                }
             }
             settings.setUserAgentString(cleanUa);
         }
@@ -242,9 +249,14 @@ public class MainActivity extends ComponentActivity {
         return lower.equals("diynosk.ds-yukas.workers.dev")
                 || lower.equals("diynosk.ai.studio")
                 || lower.equals("accounts.google.com")
+                || lower.equals("accounts.youtube.com")
+                || lower.equals("myaccount.google.com")
+                || lower.equals("gds.google.com")
                 || lower.equals("apis.google.com")
                 || lower.equals("firebaseapp.com")
-                || lower.endsWith(".firebaseapp.com");
+                || lower.endsWith(".firebaseapp.com")
+                || lower.equals("web.app")
+                || lower.endsWith(".web.app");
     }
 
     private void configureWebViewClients() {
@@ -378,6 +390,34 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    private void performFallbackBackNavigation() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+            return;
+        }
+
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastBackPressedAtMs <= EXIT_CONFIRM_WINDOW_MS) {
+            if (exitToast != null) {
+                exitToast.cancel();
+                exitToast = null;
+            }
+            finish();
+            return;
+        }
+
+        lastBackPressedAtMs = now;
+        if (exitToast != null) {
+            exitToast.cancel();
+        }
+        exitToast = Toast.makeText(
+                MainActivity.this,
+                "Press back again to exit",
+                Toast.LENGTH_SHORT
+        );
+        exitToast.show();
+    }
+
     private void registerBackNavigationCallback() {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -394,31 +434,23 @@ public class MainActivity extends ComponentActivity {
                     webView.loadUrl(HOME_URL);
                     return;
                 }
-                if (webView != null && webView.canGoBack()) {
-                    webView.goBack();
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "(function(){try{return Boolean(window.__diynoskHandleBack&&window.__diynoskHandleBack());}catch(e){return false;}})()",
+                            new ValueCallback<String>() {
+                                @Override
+                                public void onReceiveValue(String value) {
+                                    if ("true".equals(value)) {
+                                        return;
+                                    }
+                                    performFallbackBackNavigation();
+                                }
+                            }
+                    );
                     return;
                 }
 
-                long now = SystemClock.elapsedRealtime();
-                if (now - lastBackPressedAtMs <= EXIT_CONFIRM_WINDOW_MS) {
-                    if (exitToast != null) {
-                        exitToast.cancel();
-                        exitToast = null;
-                    }
-                    finish();
-                    return;
-                }
-
-                lastBackPressedAtMs = now;
-                if (exitToast != null) {
-                    exitToast.cancel();
-                }
-                exitToast = Toast.makeText(
-                        MainActivity.this,
-                        "Press back again to exit",
-                        Toast.LENGTH_SHORT
-                );
-                exitToast.show();
+                performFallbackBackNavigation();
             }
         });
     }

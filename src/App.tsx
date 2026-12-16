@@ -281,6 +281,7 @@ export default function App() {
     typeof window !== 'undefined' && detectTvBrowser(loadTvModePreference())
   );
   const tvBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const playerBackHandlerRef = useRef<(() => boolean) | null>(null);
 
   // Firebase Cloud Account Sync & Owner Studio state
   const [user, setUser] = useState<User | null>(null);
@@ -1390,6 +1391,16 @@ export default function App() {
               // Keep cached/default config when offline
             });
 
+          void fb
+            .completeGoogleRedirectSignIn()
+            .then((redirectUser) => {
+              if (!active || !redirectUser) return;
+              showToast('Signed in · Syncing library across devices');
+            })
+            .catch(() => {
+              // Ignore failed or absent redirect result
+            });
+
           unsub = fb.observeAuth((nextUser) => {
             setUser(nextUser);
             setAuthChecked(true);
@@ -1611,8 +1622,10 @@ export default function App() {
     setAuthBusy(true);
     try {
       const fb = await loadFirebaseModule();
-      await fb.signInWithGoogle();
-      showToast('Signed in · Syncing library across devices');
+      const signedInUser = await fb.signInWithGoogle();
+      if (signedInUser) {
+        showToast('Signed in · Syncing library across devices');
+      }
     } catch (err: any) {
       const code = String(err?.code || '');
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
@@ -2267,6 +2280,9 @@ export default function App() {
       return true;
     }
     if (viewMode === 'player') {
+      if (playerBackHandlerRef.current?.()) {
+        return true;
+      }
       handlePlayerBack();
       return true;
     }
@@ -2314,6 +2330,17 @@ export default function App() {
     isSearchActive,
     isFilteringHome,
   ]);
+
+  const latestHandleSpatialBackRef = useRef(handleSpatialBack);
+  latestHandleSpatialBackRef.current = handleSpatialBack;
+
+  useEffect(() => {
+    const win = window as Window & { __diynoskHandleBack?: () => boolean };
+    win.__diynoskHandleBack = () => latestHandleSpatialBackRef.current();
+    return () => {
+      delete win.__diynoskHandleBack;
+    };
+  }, []);
 
   useSpatialNavigation(handleSpatialBack, siteConfig.enableTvMode ? openTvMode : undefined);
 
@@ -2735,13 +2762,18 @@ export default function App() {
                 ? homeGenre
                 : 'Browse titles';
 
-  const tvActive =
+  const tvMounted =
     siteConfig.enableTvMode &&
     tvOverlayOpen &&
     !routeHydrating &&
-    viewMode !== 'player' &&
     viewMode !== 'detail' &&
     viewMode !== 'owner';
+
+  const tvActive = tvMounted && viewMode !== 'player';
+
+  const isTvExperience =
+    siteConfig.enableTvMode &&
+    (tvOverlayOpen || detectTvBrowser(loadTvModePreference()));
 
   return (
     <div
@@ -4058,6 +4090,10 @@ export default function App() {
             watchedMap={watchedMap}
             disabledServers={siteConfig.disabledServers}
             maintenanceNotice={siteConfig.maintenanceNotice}
+            isTvMode={isTvExperience}
+            onRegisterBackHandler={(fn) => {
+              playerBackHandlerRef.current = fn;
+            }}
             onBack={handlePlayerBack}
             onUpdateTitleState={handleUpdatePlayerTitleState}
             onProgressTick={handlePlayerProgressTick}
@@ -4261,9 +4297,12 @@ export default function App() {
           />
         )}
 
-        {tvActive && (
+        {tvMounted && (
           <TVModeOverlay
             open={tvOverlayOpen}
+            suspended={viewMode !== 'home'}
+            user={user}
+            authBusy={authBusy}
             continueEntries={continueEntries}
             episodeAlerts={visibleEpisodeAlerts}
             trendingItems={tmdbItems}
@@ -4285,6 +4324,8 @@ export default function App() {
             onPlayItem={(item) => openPlayer(item)}
             onOpenTrailer={(item) => setTrailerItem(item)}
             onSurpriseMe={pickSurpriseTitle}
+            onSignIn={() => void handleSignIn()}
+            onSignOut={() => void handleSignOut()}
             onShowToast={showToast}
             onRegisterBackHandler={(fn) => {
               tvBackHandlerRef.current = fn;

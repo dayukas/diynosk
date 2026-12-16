@@ -1,5 +1,14 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  getAuth,
+  getRedirectResult,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -47,6 +56,7 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -254,9 +264,63 @@ export function mergeCloudAndLocalLibrary(
   };
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+const TV_WEBVIEW_UA_RE = /\b(DIYNOSK-TV|Android TV|GoogleTV|SMART-TV|SmartTV|Tizen|Web0S|webOS|NetCast|BRAVIA|AFT[A-Z0-9]*|FireTV|TV Bro|BrowseHere)\b/i;
+const PENDING_REDIRECT_SIGNIN_KEY = 'diynosk-pending-google-redirect-v1';
+
+export function shouldPreferRedirectSignIn(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return TV_WEBVIEW_UA_RE.test(navigator.userAgent || '');
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  if (shouldPreferRedirectSignIn()) {
+    try {
+      sessionStorage.setItem(PENDING_REDIRECT_SIGNIN_KEY, '1');
+    } catch {
+      // ignore storage failure
+    }
+    await signInWithRedirect(auth, googleProvider);
+    return null;
+  }
+
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err: unknown) {
+    const code = typeof err === 'object' && err !== null ? String((err as { code?: unknown }).code || '') : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/web-storage-unsupported'
+    ) {
+      try {
+        sessionStorage.setItem(PENDING_REDIRECT_SIGNIN_KEY, '1');
+      } catch {
+        // ignore storage failure
+      }
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function completeGoogleRedirectSignIn(): Promise<User | null> {
+  let hadPending = false;
+  try {
+    hadPending = sessionStorage.getItem(PENDING_REDIRECT_SIGNIN_KEY) === '1';
+  } catch {
+    hadPending = false;
+  }
+  const res = await getRedirectResult(auth);
+  if (hadPending) {
+    try {
+      sessionStorage.removeItem(PENDING_REDIRECT_SIGNIN_KEY);
+    } catch {
+      // ignore storage failure
+    }
+  }
+  return res?.user || null;
 }
 
 export async function signOutAccount(): Promise<void> {

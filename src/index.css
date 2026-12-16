@@ -153,6 +153,12 @@ body {
   contain-intrinsic-size: 360px;
 }
 
+[data-tv-root="true"] .home-section {
+  content-visibility: visible;
+  contain: none;
+  contain-intrinsic-size: auto;
+}
+
 @keyframes heart-pop {
   0% {
     transform: scale(0.82);

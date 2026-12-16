@@ -1,16 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
   Bell,
   Bookmark,
   Check,
+  Cloud,
+  Delete,
   Film,
   Flame,
   Heart,
   History,
   Home,
   Info,
+  Keyboard,
   Layers,
+  LogIn,
+  LogOut,
   Mic,
   Play,
   PlayCircle,
@@ -21,6 +27,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Tv,
+  User as UserIcon,
   X,
 } from 'lucide-react';
 import type {
@@ -57,6 +64,9 @@ type TVTab = 'home' | 'movies' | 'series' | 'anime' | 'library' | 'search';
 
 interface TVModeOverlayProps {
   open: boolean;
+  suspended?: boolean;
+  user?: User | null;
+  authBusy?: boolean;
   continueEntries: ContinueProgressEntry[];
   episodeAlerts: EpisodeAlert[];
   trendingItems: MediaItem[];
@@ -78,6 +88,8 @@ interface TVModeOverlayProps {
   onPlayItem: (item: MediaItem) => void;
   onOpenTrailer: (item: MediaItem) => void;
   onSurpriseMe: () => MediaItem | null;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
   onShowToast?: (msg: string) => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
   onClose: () => void;
@@ -94,6 +106,13 @@ const TV_SEARCH_QUICK_TERMS = [
   'Dune',
   'Inception',
   'One Piece',
+];
+
+const TV_KEYBOARD_ROWS = [
+  ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+  ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+  ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', '-'],
+  ['Z', 'X', 'C', 'V', 'B', 'N', 'M'],
 ];
 
 const ANIME_EP_CHUNK = 48;
@@ -119,14 +138,15 @@ function formatClockTime(date: Date): string {
 }
 
 // Isolated clock component so 30s ticks never re-render rails or cards
-const TvClock: React.FC = React.memo(() => {
+const TvClock: React.FC<{ active: boolean }> = React.memo(({ active }) => {
   const [label, setLabel] = useState(() => formatClockTime(new Date()));
 
   useEffect(() => {
+    if (!active) return;
     setLabel(formatClockTime(new Date()));
     const id = window.setInterval(() => setLabel(formatClockTime(new Date())), 30000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [active]);
 
   if (!label) return null;
   return (
@@ -466,6 +486,9 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
 
 export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   open,
+  suspended = false,
+  user = null,
+  authBusy = false,
   continueEntries,
   episodeAlerts,
   trendingItems,
@@ -487,23 +510,33 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   onPlayItem,
   onOpenTrailer,
   onSurpriseMe,
+  onSignIn,
+  onSignOut,
   onShowToast,
   onRegisterBackHandler,
   onClose,
 }) => {
+  const isVisible = open && !suspended;
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const accountBtnRef = useRef<HTMLButtonElement | null>(null);
+  const accountModalCloseRef = useRef<HTMLButtonElement | null>(null);
+  const accountModalActionRef = useRef<HTMLButtonElement | null>(null);
   const spotlightTimerRef = useRef<number | null>(null);
+  const wasSuspendedRef = useRef(false);
+  const wasAccountOpenRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<TVTab>('home');
   const [spotlight, setSpotlight] = useState<SpotlightTarget | null>(null);
   const [detailHistory, setDetailHistory] = useState<MediaItem[]>([]);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
 
   // Search state
   const [tvQuery, setTvQuery] = useState('');
   const [tvSearchType, setTvSearchType] = useState<'All' | MediaKind>('All');
   const [tvSearchResults, setTvSearchResults] = useState<MediaItem[]>([]);
   const [tvSearchLoading, setTvSearchLoading] = useState(false);
+  const [showTvKeyboard, setShowTvKeyboard] = useState(true);
 
   // In-TV Title Detail / Episode Picker state
   const [seriesSeasons, setSeriesSeasons] = useState<TMDBSeason[]>([]);
@@ -598,7 +631,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   const [tvTabNewUploads, setTvTabNewUploads] = useState<MediaItem[]>([]);
 
   useEffect(() => {
-    if (!open || (activeTab !== 'movies' && activeTab !== 'series' && activeTab !== 'anime')) {
+    if (!isVisible || (activeTab !== 'movies' && activeTab !== 'series' && activeTab !== 'anime')) {
       return;
     }
     const targetKind: MediaKind =
@@ -621,7 +654,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
         // keep warm airing fallback on error
       });
     return () => controller.abort();
-  }, [open, activeTab, newAndAiringItems]);
+  }, [isVisible, activeTab, newAndAiringItems]);
 
   const watchingLibraryItems = useMemo(() => {
     const out: MediaItem[] = [];
@@ -659,8 +692,12 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
 
   // Register TV-internal Back navigation so D-pad Back steps cleanly inside TV Mode first
   useEffect(() => {
-    if (!open || !onRegisterBackHandler) return;
+    if (!isVisible || !onRegisterBackHandler) return;
     onRegisterBackHandler(() => {
+      if (accountModalOpen) {
+        setAccountModalOpen(false);
+        return true;
+      }
       if (detailHistory.length > 0) {
         setDetailHistory((prev) => prev.slice(0, -1));
         return true;
@@ -672,11 +709,37 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       return false;
     });
     return () => onRegisterBackHandler(null);
-  }, [open, onRegisterBackHandler, detailHistory.length, activeTab]);
+  }, [isVisible, onRegisterBackHandler, accountModalOpen, detailHistory.length, activeTab]);
 
-  // Lock body scroll & focus primary TV anchor cleanly when opening, switching tabs, or opening/closing detail
+  // Manage focus when opening/closing TV Account modal
   useEffect(() => {
-    if (!open) return;
+    if (!isVisible) return;
+    if (accountModalOpen) {
+      wasAccountOpenRef.current = true;
+      const raf = window.requestAnimationFrame(() => {
+        const target = accountModalActionRef.current || accountModalCloseRef.current;
+        target?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (wasAccountOpenRef.current) {
+      wasAccountOpenRef.current = false;
+      const raf = window.requestAnimationFrame(() => {
+        accountBtnRef.current?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [isVisible, accountModalOpen]);
+
+  // Lock body scroll & focus primary TV anchor cleanly when opening, returning from player, switching tabs, or opening/closing detail
+  useEffect(() => {
+    if (!isVisible) {
+      if (open && suspended) wasSuspendedRef.current = true;
+      return;
+    }
+    const returningFromPlayer = wasSuspendedRef.current;
+    wasSuspendedRef.current = false;
+
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     document.documentElement.setAttribute('data-input-mode', 'keyboard');
@@ -684,7 +747,9 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     const raf = window.requestAnimationFrame(() => {
       const root = overlayRef.current;
       if (!root) return;
-      root.scrollTo({ top: 0, behavior: 'auto' });
+      if (!returningFromPlayer) {
+        root.scrollTo({ top: 0, behavior: 'auto' });
+      }
       const initial =
         root.querySelector<HTMLElement>('[data-tv-initial="true"]') ||
         root.querySelector<HTMLElement>('[aria-current="page"]') ||
@@ -696,7 +761,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       window.cancelAnimationFrame(raf);
       document.body.style.overflow = prevOverflow;
     };
-  }, [open, currentDetail?.title, activeTab]);
+  }, [isVisible, open, suspended, currentDetail?.title, activeTab]);
 
   // Hydrate TV Title Detail episodes & recommendations
   useEffect(() => {
@@ -801,7 +866,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
 
   // Live debounced search inside TV Mode
   useEffect(() => {
-    if (!open || activeTab !== 'search') return;
+    if (!isVisible || activeTab !== 'search') return;
     const q = tvQuery.trim();
     if (!q) {
       setTvSearchResults([]);
@@ -830,9 +895,44 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, activeTab, tvQuery, tvSearchType]);
+  }, [isVisible, activeTab, tvQuery, tvSearchType]);
 
   if (!open) return null;
+
+  const handleOpenSpotlightDetail = () => {
+    if (!effectiveSpotlight) return;
+    if (effectiveSpotlight.kind === 'media') {
+      openTvDetail(effectiveSpotlight.item);
+      return;
+    }
+    const e = effectiveSpotlight.entry;
+    const matched = libraryLookup.get(e.title);
+    if (matched) {
+      openTvDetail(matched);
+      return;
+    }
+    openTvDetail({
+      id: e.apiId || e.anilistId || e.witanimeSlug || e.title,
+      apiId: e.apiId,
+      anilistId: e.anilistId,
+      malId: e.malId,
+      tmdbId: e.tmdbId,
+      tmdbSeason: e.tmdbSeason,
+      tmdbEpisodeOffset: e.tmdbEpisodeOffset,
+      tmdbMediaType: e.tmdbMediaType,
+      witanimeSlug: e.witanimeSlug,
+      format: e.format,
+      title: e.title,
+      kind: e.kind,
+      poster: e.poster || '',
+      backdrop: e.backdrop,
+      overview: e.overview,
+      year: e.year,
+      genres: e.genres,
+      source: e.source || 'TMDB',
+      altTitles: e.altTitles,
+    });
+  };
 
   const activeBackdropSource = currentDetail
     ? currentDetail.backdrop || currentDetail.poster || ''
@@ -1313,11 +1413,16 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     );
   };
 
+  const firstName = user?.displayName?.trim().split(/\s+/)[0] || 'Account';
+
   return (
     <div
       ref={overlayRef}
-      role="dialog"
-      aria-modal="true"
+      data-tv-root="true"
+      hidden={!isVisible}
+      role={isVisible ? 'dialog' : undefined}
+      aria-modal={isVisible ? 'true' : undefined}
+      aria-hidden={!isVisible || undefined}
       aria-label="TV Mode 10-foot cinema interface"
       className="fixed inset-0 z-50 overflow-y-auto bg-[#070709] text-white"
     >
@@ -1392,7 +1497,35 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
           </nav>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <TvClock />
+            <TvClock active={isVisible} />
+
+            {onSignIn && (
+              <button
+                ref={accountBtnRef}
+                type="button"
+                onClick={() => setAccountModalOpen(true)}
+                aria-label={user ? `Cloud account ${firstName}` : 'Sign in for cloud sync'}
+                className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl border px-3.5 text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  user
+                    ? 'border-[#e11d48]/45 bg-[#171117] text-white hover:border-[#fb7185]'
+                    : 'border-white/[0.14] bg-[#14141c] text-[#e4dfe0] hover:border-[#fb7185]/70 hover:text-white'
+                }`}
+              >
+                {user?.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="h-5 w-5 rounded-full object-cover"
+                  />
+                ) : user ? (
+                  <UserIcon className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+                ) : (
+                  <LogIn className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">{user ? firstName : 'Sign In'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -1487,16 +1620,14 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                           <span>{effectiveSpotlight.kind === 'continue' ? 'Resume Now' : 'Play Now'}</span>
                         </button>
 
-                        {effectiveSpotlight.kind === 'media' && (
-                          <button
-                            type="button"
-                            onClick={() => openTvDetail(effectiveSpotlight.item)}
-                            className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-6 text-base xl:text-lg font-semibold text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
-                          >
-                            <Info className="h-5 w-5 text-[#d4ced0]" aria-hidden="true" />
-                            <span>Episodes &amp; Details</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={handleOpenSpotlightDetail}
+                          className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-6 text-base xl:text-lg font-semibold text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
+                        >
+                          <Info className="h-5 w-5 text-[#d4ced0]" aria-hidden="true" />
+                          <span>Episodes &amp; Details</span>
+                        </button>
                       </div>
                     )}
                   </section>
@@ -1576,7 +1707,40 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
 
               {activeTab === 'library' && (
                 <section aria-label="Your library" className="space-y-8">
-                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">My TV Library</h1>
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">My TV Library</h1>
+                    {user && onSignIn && (
+                      <button
+                        type="button"
+                        onClick={() => setAccountModalOpen(true)}
+                        className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#e11d48]/40 bg-[#171117] px-4 text-sm font-semibold text-white hover:border-[#fb7185] transition-colors cursor-pointer"
+                      >
+                        <Cloud className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
+                        <span>Synced as {firstName}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!user && onSignIn && (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-[#e11d48]/35 bg-[#120e15] px-6 py-5">
+                      <div className="space-y-1">
+                        <h2 className="font-display text-lg font-bold text-white">Sign in to sync across devices</h2>
+                        <p className="text-sm text-[#b5afb2]">
+                          Save your Watch Later, Favorites, and Continue Watching progress across your TV, phone, and computer.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => onSignIn()}
+                        className="inline-flex min-h-[48px] shrink-0 items-center gap-2.5 rounded-xl bg-[#e11d48] px-6 text-sm font-bold text-white hover:bg-[#be123c] disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        <LogIn className="h-4 w-4" aria-hidden="true" />
+                        <span>{authBusy ? 'Signing in…' : 'Sign in with Google'}</span>
+                      </button>
+                    </div>
+                  )}
+
                   {watchingLibraryItems.length === 0 &&
                   laterLibraryItems.length === 0 &&
                   favoriteLibraryItems.length === 0 ? (
@@ -1640,6 +1804,20 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                       />
                       <button
                         type="button"
+                        onClick={() => setShowTvKeyboard((v) => !v)}
+                        aria-pressed={showTvKeyboard}
+                        aria-label={showTvKeyboard ? 'Hide on-screen keyboard' : 'Show on-screen keyboard'}
+                        title={showTvKeyboard ? 'Hide on-screen keyboard' : 'Show on-screen keyboard'}
+                        className={`grid h-10 w-10 shrink-0 place-items-center rounded-lg transition-colors cursor-pointer ${
+                          showTvKeyboard
+                            ? 'bg-white/14 text-white'
+                            : 'text-[#a8a2a5] hover:bg-white/[0.08] hover:text-white'
+                        }`}
+                      >
+                        <Keyboard className="h-5 w-5" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={toggleTvVoice}
                         aria-pressed={tvVoiceListening}
                         aria-label={tvVoiceListening ? 'Stop voice search' : 'Search by voice'}
@@ -1685,6 +1863,59 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                       ))}
                     </div>
                   </div>
+
+                  {showTvKeyboard && (
+                    <div
+                      role="group"
+                      aria-label="On-screen TV keyboard"
+                      className="rounded-2xl border border-white/[0.1] bg-[#0f0f15] p-3.5 sm:p-4 space-y-2"
+                    >
+                      {TV_KEYBOARD_ROWS.map((row, rowIdx) => (
+                        <div key={rowIdx} className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                          {row.map((ch) => (
+                            <button
+                              key={ch}
+                              type="button"
+                              onClick={() => setTvQuery((prev) => `${prev}${ch.toLowerCase()}`)}
+                              className="min-h-[44px] min-w-[44px] flex-1 max-w-[64px] rounded-xl border border-white/[0.1] bg-[#16161f] text-sm sm:text-base font-bold text-white hover:border-[#fb7185] hover:bg-[#211922] transition-colors cursor-pointer"
+                            >
+                              {ch}
+                            </button>
+                          ))}
+                          {rowIdx === TV_KEYBOARD_ROWS.length - 1 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setTvQuery((prev) => `${prev} `)}
+                                className="min-h-[44px] px-5 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185] hover:text-white transition-colors cursor-pointer"
+                              >
+                                Space
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Backspace"
+                                onClick={() => setTvQuery((prev) => prev.slice(0, -1))}
+                                className="inline-flex min-h-[44px] items-center gap-1.5 px-4 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185] hover:text-white transition-colors cursor-pointer"
+                              >
+                                <Delete className="h-4 w-4" aria-hidden="true" />
+                                <span>Del</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  stopTvVoice();
+                                  setTvQuery('');
+                                }}
+                                className="min-h-[44px] px-4 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#fda4af] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {!tvQuery.trim() ? (
                     <div className="space-y-3">
@@ -1733,6 +1964,143 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
           <span className="text-[#8e888a]">10-foot cinema launcher</span>
         </footer>
       </div>
+
+      {/* TV Account & Cloud Sync Modal (solid opaque surface — zero GPU blur glitches) */}
+      {accountModalOpen && isVisible && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="TV Account and Cloud Sync"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/84 p-6"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAccountModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-white/[0.14] bg-[#0e0e15] p-6 sm:p-8 shadow-2xl space-y-6">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="grid h-11 w-11 place-items-center rounded-xl border border-[#e11d48]/45 bg-[#e11d48]/18 text-[#fb7185]">
+                  <Cloud className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h2 className="font-display text-xl font-bold text-white">
+                    {user ? 'Cloud Account' : 'Sign In to DIYNOSK TV'}
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#9e989a]">
+                    {user ? 'Syncing library across TV & web' : 'Keep your watchlist and progress in sync'}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                ref={accountModalCloseRef}
+                type="button"
+                onClick={() => setAccountModalOpen(false)}
+                aria-label="Close account dialog"
+                className="grid h-11 w-11 place-items-center rounded-xl border border-white/[0.12] bg-[#16161f] text-[#d4ced0] hover:border-white/40 hover:text-white cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {user ? (
+              <div className="space-y-5">
+                <div className="flex items-center gap-4 rounded-xl border border-white/[0.08] bg-[#14141d] p-4">
+                  {user.photoURL ? (
+                    <img
+                      src={user.photoURL}
+                      alt={user.displayName || 'Account avatar'}
+                      referrerPolicy="no-referrer"
+                      className="h-14 w-14 rounded-full object-cover border border-white/15"
+                    />
+                  ) : (
+                    <div className="grid h-14 w-14 place-items-center rounded-full bg-[#e11d48]/20 text-xl font-bold text-[#fb7185]">
+                      {firstName.slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-base font-bold text-white">{user.displayName || 'DIYNOSK Viewer'}</p>
+                    {user.email && <p className="truncate text-sm text-[#9e989a]">{user.email}</p>}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3 text-center">
+                  <div className="rounded-xl border border-white/[0.08] bg-[#14141d] p-3">
+                    <p className="text-lg font-bold text-white tabular-nums">{continueEntries.length}</p>
+                    <p className="text-xs text-[#9e989a]">In Progress</p>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.08] bg-[#14141d] p-3">
+                    <p className="text-lg font-bold text-white tabular-nums">{favoritesSet.size}</p>
+                    <p className="text-xs text-[#9e989a]">Favorites</p>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.08] bg-[#14141d] p-3">
+                    <p className="text-lg font-bold text-white tabular-nums">{laterSet.size}</p>
+                    <p className="text-xs text-[#9e989a]">Watch Later</p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setAccountModalOpen(false)}
+                    className="min-h-[48px] rounded-xl border border-white/15 bg-white/[0.06] px-5 text-sm font-semibold text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
+                  >
+                    Done
+                  </button>
+                  {onSignOut && (
+                    <button
+                      ref={accountModalActionRef}
+                      type="button"
+                      disabled={authBusy}
+                      data-tv-initial="true"
+                      onClick={() => {
+                        setAccountModalOpen(false);
+                        onSignOut();
+                      }}
+                      className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-[#e11d48]/45 bg-[#e11d48]/18 px-5 text-sm font-bold text-white hover:bg-[#e11d48] disabled:opacity-60 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="h-4 w-4" aria-hidden="true" />
+                      <span>{authBusy ? 'Signing out…' : 'Sign Out'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                <p className="text-sm sm:text-base leading-relaxed text-[#c5bfc2]">
+                  Sign in with your Google account to sync Continue Watching, Watch Later, Favorites, and watched episodes across your TV, phone, and computer.
+                </p>
+
+                <div className="flex flex-wrap items-center justify-end gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setAccountModalOpen(false)}
+                    className="min-h-[48px] rounded-xl border border-white/15 bg-white/[0.06] px-5 text-sm font-semibold text-[#d4ced0] hover:bg-white/[0.12] hover:text-white transition-colors cursor-pointer"
+                  >
+                    Not Now
+                  </button>
+                  {onSignIn && (
+                    <button
+                      ref={accountModalActionRef}
+                      type="button"
+                      disabled={authBusy}
+                      data-tv-initial="true"
+                      onClick={() => {
+                        setAccountModalOpen(false);
+                        onSignIn();
+                      }}
+                      className="inline-flex min-h-[48px] items-center gap-2.5 rounded-xl bg-[#e11d48] px-6 text-sm font-bold text-white hover:bg-[#be123c] disabled:opacity-60 transition-colors cursor-pointer"
+                    >
+                      <LogIn className="h-4 w-4" aria-hidden="true" />
+                      <span>{authBusy ? 'Connecting…' : 'Sign in with Google'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

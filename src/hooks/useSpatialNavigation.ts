@@ -16,13 +16,13 @@ interface FocusCandidate {
 
 function getVisibleRect(el: HTMLElement): DOMRect | null {
   if (el.getAttribute('aria-hidden') === 'true') return null;
+  if (el.closest('[aria-hidden="true"], [inert], [data-tv-inert="true"]')) return null;
   // Cheap geometry check first: display:none or unmounted elements have 0x0 rect without calling getComputedStyle
   const rect = el.getBoundingClientRect();
   if (rect.width < 4 || rect.height < 4) return null;
-  if (el.closest('[aria-hidden="true"]')) return null;
-  // Skip elements explicitly hidden via visibility
+  // Skip elements explicitly hidden via visibility, opacity, or pointer-events
   const style = window.getComputedStyle(el);
-  if (style.visibility === 'hidden' || style.pointerEvents === 'none') {
+  if (style.visibility === 'hidden' || style.pointerEvents === 'none' || style.opacity === '0') {
     return null;
   }
   return rect;
@@ -30,6 +30,7 @@ function getVisibleRect(el: HTMLElement): DOMRect | null {
 
 function isElementVisibleQuick(el: HTMLElement): boolean {
   if (el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.closest('[aria-hidden="true"], [inert], [data-tv-inert="true"]')) return false;
   const rect = el.getBoundingClientRect();
   return rect.width >= 4 && rect.height >= 4;
 }
@@ -439,7 +440,12 @@ export function useSpatialNavigation(
         key === 'Backspace' ||
         key === 'BrowserBack' ||
         key === 'GoBack' ||
-        key === 'XF86Back';
+        key === 'XF86Back' ||
+        key === 'MediaPlayPause' ||
+        key === 'MediaPlay' ||
+        key === 'MediaPause' ||
+        key === 'MediaFastForward' ||
+        key === 'MediaRewind';
 
       if (isNavKey) {
         focusManager.setInputMode('keyboard');
@@ -472,13 +478,23 @@ export function useSpatialNavigation(
         return;
       }
 
-      // Preserve native caret/number/dropdown behavior inside form controls
+      // Preserve left/right scrubbing when user is focused directly on a video timeline slider or player surface
+      if (
+        (activeEl?.getAttribute('role') === 'slider' ||
+          activeEl?.hasAttribute('data-player-surface')) &&
+        (key === 'ArrowLeft' || key === 'ArrowRight')
+      ) {
+        return;
+      }
+
+      // Preserve native caret/number/range/dropdown behavior inside form controls
       if (activeEl instanceof HTMLTextAreaElement) return;
       if (activeEl instanceof HTMLSelectElement && (key === 'ArrowUp' || key === 'ArrowDown')) return;
       if (activeEl instanceof HTMLInputElement) {
         const t = activeEl.type;
         if (t === 'number' && (key === 'ArrowUp' || key === 'ArrowDown')) return;
-        if ((key === 'ArrowLeft' || key === 'ArrowRight') && t !== 'checkbox' && t !== 'radio') {
+        if (t === 'range' && (key === 'ArrowLeft' || key === 'ArrowRight')) return;
+        if ((key === 'ArrowLeft' || key === 'ArrowRight') && t !== 'checkbox' && t !== 'radio' && t !== 'range') {
           const val = activeEl.value || '';
           const start = activeEl.selectionStart ?? 0;
           const end = activeEl.selectionEnd ?? 0;

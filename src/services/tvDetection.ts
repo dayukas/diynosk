@@ -16,7 +16,7 @@ export interface TvDetectionContext {
 }
 
 const TV_UA_RE =
-  /(?:\b(?:SmartTV|SMART-TV|Tizen|Web0S|webOS|NetCast|BRAVIA|Android TV|GoogleTV|Google TV|AFT[A-Z0-9]*|FireTV|Fire TV|CrKey|Roku|Xbox|PlayStation|PLAYSTATION|Nintendo|Viera|HbbTV|Hisense|VIDAA|TitanOS|Whale|Zeasn|Foxxum|PhilipsTV|Philips|NetTV|NetRange|SmartHub|MIBOX|MiBOX|SHIELD|TV Bro|BrowseHere|Odin|Zeus|VIZIO|AQUOS|AppleTV|Apple TV|Large Screen|TVSafari|Opera TV|DTV|SRAF|KAIOS)\b|Silk\/)/i;
+  /(?:\b(?:DIYNOSK-TV|SmartTV|SMART-TV|Tizen|Web0S|webOS|NetCast|BRAVIA|Android TV|GoogleTV|Google TV|AFT[A-Z0-9]*|FireTV|Fire TV|CrKey|Roku|Xbox|PlayStation|PLAYSTATION|Nintendo|Viera|HbbTV|Hisense|VIDAA|TitanOS|Whale|Zeasn|Foxxum|PhilipsTV|Philips|NetTV|NetRange|SmartHub|MIBOX|MiBOX|SHIELD|TV Bro|BrowseHere|Odin|Zeus|VIZIO|AQUOS|AppleTV|Apple TV|Large Screen|TVSafari|Opera TV|DTV|SRAF|KAIOS)\b|Silk\/)/i;
 
 export function evaluateTvBrowser(ctx: TvDetectionContext): boolean {
   const path = (ctx.pathname || '/').replace(/\/+$/, '') || '/';
@@ -56,7 +56,7 @@ export function evaluateTvBrowser(ctx: TvDetectionContext): boolean {
     const looksLikePhoneWithSilk =
       /\bMobile\b/i.test(ua) &&
       ctx.maxTouchPoints > 0 &&
-      !/\b(AFT|BRAVIA|Tizen|webOS|Web0S|SmartTV|SMART-TV|Android TV|GoogleTV|Xbox|PlayStation)\b/i.test(
+      !/\b(DIYNOSK-TV|AFT|BRAVIA|Tizen|webOS|Web0S|SmartTV|SMART-TV|Android TV|GoogleTV|Xbox|PlayStation)\b/i.test(
         ua
       );
     if (!looksLikePhoneWithSilk) {

@@ -54,7 +54,7 @@ export const TrailerModal: React.FC<TrailerModalProps> = ({ item, onClose, onOpe
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/92 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="trailerModalTitle"
@@ -74,6 +74,7 @@ export const TrailerModal: React.FC<TrailerModalProps> = ({ item, onClose, onOpe
 
           <button
             type="button"
+            data-tv-initial="true"
             onClick={onClose}
             aria-label="Close trailer"
             className="grid h-11 w-11 md:h-9 md:w-9 xl:h-10 xl:w-10 place-items-center rounded-lg text-[#b5afb2] hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer shrink-0"
