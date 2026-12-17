@@ -1397,8 +1397,12 @@ export default function App() {
               if (!active || !redirectUser) return;
               showToast('Signed in · Syncing library across devices');
             })
-            .catch(() => {
-              // Ignore failed or absent redirect result
+            .catch((err: any) => {
+              if (!active) return;
+              const code = String(err?.code || '');
+              if (code === 'auth/unauthorized-domain') {
+                showToast(`Sign-in unavailable on ${window.location.hostname} until domain is authorized in Firebase.`);
+              }
             });
 
           unsub = fb.observeAuth((nextUser) => {
@@ -1630,6 +1634,10 @@ export default function App() {
       const code = String(err?.code || '');
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         // User dismissed popup
+      } else if (code === 'auth/unauthorized-domain') {
+        showToast(`Sign-in blocked on ${window.location.hostname}. Authorize this domain in Firebase Auth.`);
+      } else if (code === 'auth/popup-blocked') {
+        showToast('Popup blocked by browser. Allow popups or try again.');
       } else {
         showToast('Google sign-in failed. Please try again.');
       }

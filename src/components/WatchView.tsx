@@ -2979,8 +2979,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
       aria-label="Watch title"
     >
       {/* Clean Theater Header */}
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="mb-4 xl:mb-5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
+        <div className="flex items-center gap-3 min-w-0 lg:max-w-[38vw] xl:max-w-[46vw]">
           <button
             ref={headerBackBtnRef}
             type="button"
@@ -2997,7 +2997,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
               <span aria-hidden="true" className="text-white/25">
                 ·
               </span>
-              <span>{episodeLabel}</span>
+              <span className="truncate">{episodeLabel}</span>
             </div>
             <h1 className="font-display text-lg sm:text-xl xl:text-2xl font-bold text-white truncate">
               {currentTitle.title}

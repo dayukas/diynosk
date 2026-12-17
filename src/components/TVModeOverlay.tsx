@@ -241,7 +241,7 @@ const TvHorizontalRail: React.FC<TvHorizontalRailProps> = React.memo(
         </div>
         <div
           data-tv-rail="true"
-          className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-3 px-2 -mx-2"
+          className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-4 px-4 -mx-4"
         >
           {items.map((item) => (
             <TvPosterCard
@@ -408,7 +408,7 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
             </div>
             <div
               data-tv-rail="true"
-              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-3 px-2 -mx-2"
+              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-4 px-4 -mx-4"
             >
               {visibleAlerts.map((alert) => (
                 <TvAlertCard
@@ -430,7 +430,7 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
             </div>
             <div
               data-tv-rail="true"
-              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-3 px-2 -mx-2"
+              className="flex gap-4 xl:gap-5 overflow-x-auto no-scrollbar py-4 px-4 -mx-4"
             >
               {visibleContinue.map((entry) => (
                 <TvContinueCard
@@ -912,25 +912,23 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       return;
     }
     openTvDetail({
-      id: e.apiId || e.anilistId || e.witanimeSlug || e.title,
+      id: e.id || e.apiId || e.anilistId || e.witanimeSlug || e.title,
       apiId: e.apiId,
       anilistId: e.anilistId,
       malId: e.malId,
-      tmdbId: e.tmdbId,
-      tmdbSeason: e.tmdbSeason,
-      tmdbEpisodeOffset: e.tmdbEpisodeOffset,
-      tmdbMediaType: e.tmdbMediaType,
       witanimeSlug: e.witanimeSlug,
+      witanimeUrl: e.witanimeUrl,
       format: e.format,
       title: e.title,
       kind: e.kind,
+      rating: e.rating || '',
       poster: e.poster || '',
-      backdrop: e.backdrop,
-      overview: e.overview,
-      year: e.year,
-      genres: e.genres,
+      backdrop: e.backdrop || e.poster || '',
+      overview: e.overview || '',
+      year: e.year || '',
+      genres: e.genres || [],
+      episodes: e.episodes || undefined,
       source: e.source || 'TMDB',
-      altTitles: e.altTitles,
     });
   };
 
@@ -1012,7 +1010,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       );
     }
     return (
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 xl:gap-5">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 xl:gap-5 py-2">
         {items.map((item) => (
           <TvPosterCard
             key={`${keyPrefix}:${item.kind}:${item.apiId || item.anilistId || item.id || item.title}`}
@@ -1093,10 +1091,29 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
           </span>
         </div>
 
-        {/* 10-foot Hero Detail Header (solid surface without GPU blur stall) */}
-        <section className="flex flex-col lg:flex-row gap-7 rounded-2xl border border-white/[0.1] bg-[#0e0e14]/94 p-6 sm:p-8 xl:p-10">
+        {/* 10-foot Hero Detail Header (solid layered vignette without GPU blur stall) */}
+        <section className="relative overflow-hidden flex flex-col lg:flex-row gap-7 rounded-2xl border border-white/[0.12] bg-[#0b0b11] p-6 sm:p-8 xl:p-10 shadow-[0_24px_60px_rgba(0,0,0,0.65)]">
+          {spotlightBackdrop && (
+            <div className="pointer-events-none absolute inset-y-0 right-0 w-full lg:w-[68%] overflow-hidden">
+              <img
+                src={spotlightBackdrop}
+                alt=""
+                decoding="async"
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover object-center opacity-50"
+              />
+              <div
+                className="absolute inset-0"
+                style={{
+                  background:
+                    'linear-gradient(90deg, #0b0b11 0%, rgba(11,11,17,0.92) 34%, rgba(11,11,17,0.52) 72%, rgba(11,11,17,0.82) 100%), linear-gradient(180deg, rgba(11,11,17,0.25) 0%, rgba(11,11,17,0.9) 100%)',
+                }}
+              />
+            </div>
+          )}
+
           {detailPoster && (
-            <div className="w-[150px] sm:w-[180px] xl:w-[210px] shrink-0 overflow-hidden rounded-xl border border-white/[0.12] bg-[#171720] self-start shadow-2xl">
+            <div className="relative z-10 w-[150px] sm:w-[180px] xl:w-[210px] shrink-0 overflow-hidden rounded-xl border border-white/[0.14] bg-[#171720] self-start shadow-2xl">
               <img
                 src={detailPoster}
                 alt={item.title}
@@ -1107,7 +1124,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
             </div>
           )}
 
-          <div className="min-w-0 flex-1 flex flex-col justify-between space-y-5">
+          <div className="relative z-10 min-w-0 flex-1 flex flex-col justify-between space-y-5">
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm xl:text-base font-medium text-[#d4ced0] tabular-nums">
                 {detailMeta.map((part, idx) => (
@@ -1229,7 +1246,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="font-display text-xl xl:text-2xl font-bold text-white">Episodes</h2>
               {seriesSeasons.length > 0 && (
-                <div data-tv-rail="true" className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar py-1">
+                <div data-tv-rail="true" className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar py-2.5 px-2 -mx-2">
                   {seriesSeasons.map((s) => {
                     const active = activeSeason === s.season_number;
                     return (
@@ -1327,7 +1344,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
               </h2>
 
               {animeChunks.length > 1 && (
-                <div data-tv-rail="true" className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar py-1">
+                <div data-tv-rail="true" className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar py-2.5 px-2 -mx-2">
                   {animeChunks.map((chunk) => {
                     const active = animeRangeStart === chunk.start;
                     return (
@@ -1448,16 +1465,16 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
 
       <div className="relative z-10 mx-auto flex min-h-full max-w-[1680px] flex-col justify-between px-6 py-5 sm:px-10 sm:py-7 xl:px-14 xl:py-8">
         {/* Top 10-Foot Header & Category Rail */}
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="grid h-10 w-10 place-items-center rounded-xl border border-[#e11d48]/45 bg-[#e11d48]/18 text-[#fb7185]">
-              <Tv className="h-5 w-5" aria-hidden="true" />
+        <header className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5 lg:gap-3 border-b border-white/[0.08] pb-4">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="grid h-9 w-9 xl:h-10 xl:w-10 place-items-center rounded-xl border border-[#e11d48]/45 bg-[#e11d48]/18 text-[#fb7185]">
+              <Tv className="h-4 w-4 xl:h-5 xl:w-5" aria-hidden="true" />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="font-display text-xl xl:text-2xl font-extrabold tracking-[0.14em] text-white whitespace-nowrap">
+            <div className="flex items-baseline gap-1.5">
+              <span className="font-display text-lg lg:text-xl xl:text-2xl font-extrabold tracking-[0.14em] text-white whitespace-nowrap">
                 DIYNOSK
               </span>
-              <span className="text-xs font-bold uppercase tracking-[0.16em] text-[#fb7185] whitespace-nowrap">
+              <span className="text-[11px] xl:text-xs font-bold uppercase tracking-[0.16em] text-[#fb7185] whitespace-nowrap">
                 TV
               </span>
             </div>
@@ -1483,9 +1500,9 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                     }
                   }}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`inline-flex min-h-[42px] xl:min-h-[44px] items-center gap-2 rounded-lg px-4 text-sm xl:text-base font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`inline-flex min-h-[42px] xl:min-h-[44px] items-center gap-1.5 xl:gap-2 rounded-lg px-2.5 lg:px-3 xl:px-4 text-xs lg:text-sm xl:text-base font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     isActive
-                      ? 'bg-[#e11d48] text-white'
+                      ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.35)]'
                       : 'text-[#b5afb2] hover:bg-white/[0.08] hover:text-white'
                   }`}
                 >
@@ -1496,7 +1513,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <TvClock active={isVisible} />
 
             {onSignIn && (
@@ -1505,7 +1522,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                 type="button"
                 onClick={() => setAccountModalOpen(true)}
                 aria-label={user ? `Cloud account ${firstName}` : 'Sign in for cloud sync'}
-                className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl border px-3.5 text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl border px-3 xl:px-3.5 text-xs lg:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   user
                     ? 'border-[#e11d48]/45 bg-[#171117] text-white hover:border-[#fb7185]'
                     : 'border-white/[0.14] bg-[#14141c] text-[#e4dfe0] hover:border-[#fb7185]/70 hover:text-white'
@@ -1536,18 +1553,21 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                   setDetailHistory([picked]);
                 }
               }}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-white/[0.14] bg-[#14141c] px-4 text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              aria-label="Surprise Me with a random title"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-white/[0.14] bg-[#14141c] px-3 xl:px-3.5 text-xs lg:text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <Shuffle className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
-              <span className="hidden md:inline">Surprise Me</span>
+              <span className="hidden xl:inline">Surprise Me</span>
+              <span className="hidden md:inline xl:hidden">Surprise</span>
             </button>
 
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-white/[0.14] bg-[#14141c] px-4 text-sm font-medium text-[#e4dfe0] hover:border-white/40 hover:bg-[#1f1f2a] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              aria-label="Exit TV Mode to standard view"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-white/[0.14] bg-[#14141c] px-3 xl:px-3.5 text-xs lg:text-sm font-medium text-[#e4dfe0] hover:border-white/40 hover:bg-[#1f1f2a] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
-              <span>Standard View</span>
+              <span className="hidden sm:inline">Exit TV</span>
               <X className="h-4 w-4 text-[#a8a2a6]" aria-hidden="true" />
             </button>
           </div>
@@ -1561,17 +1581,36 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
             <>
               {activeTab === 'home' && (
                 <>
-                  {/* Fixed-height Stable Spotlight Stage (solid tinted surface, zero backdrop-blur stall) */}
+                  {/* Cinema Split-Bleed Spotlight Stage (smooth linear vignette, zero backdrop-blur stall) */}
                   <section
                     aria-label="Focused title preview"
-                    className="flex min-h-[240px] xl:min-h-[270px] flex-col lg:flex-row lg:items-end justify-between gap-6 rounded-2xl border border-white/[0.1] bg-[#0c0c12]/90 p-6 sm:p-8 xl:p-10"
+                    className="relative overflow-hidden flex min-h-[260px] xl:min-h-[300px] flex-col lg:flex-row lg:items-end justify-between gap-6 rounded-2xl border border-white/[0.12] bg-[#0b0b11] p-6 sm:p-8 xl:p-10 shadow-[0_24px_60px_rgba(0,0,0,0.65)]"
                   >
-                    <div className="max-w-[760px] space-y-3">
+                    {spotlightBackdrop && (
+                      <div className="pointer-events-none absolute inset-y-0 right-0 w-full lg:w-[66%] overflow-hidden">
+                        <img
+                          src={spotlightBackdrop}
+                          alt=""
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover object-center opacity-75"
+                        />
+                        <div
+                          className="absolute inset-0"
+                          style={{
+                            background:
+                              'radial-gradient(ellipse at 72% 30%, rgba(225,29,72,0.14), transparent 55%), linear-gradient(90deg, #0b0b11 0%, rgba(11,11,17,0.94) 28%, rgba(11,11,17,0.42) 72%, rgba(11,11,17,0.72) 100%), linear-gradient(180deg, rgba(11,11,17,0.12) 0%, rgba(11,11,17,0.88) 100%)',
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    <div className="relative z-10 max-w-[700px] space-y-3">
                       <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm xl:text-base font-semibold text-[#fb7185] tabular-nums">
                         {spotlightMetaParts.map((part, i) => (
                           <React.Fragment key={`${part}-${i}`}>
                             {i > 0 && <span aria-hidden="true" className="text-white/30">·</span>}
-                            <span className={i === 0 ? 'text-[#fb7185]' : 'text-[#d4ced0]'}>{part}</span>
+                            <span className={i === 0 ? 'text-[#fb7185]' : 'text-[#e4dfe0]'}>{part}</span>
                           </React.Fragment>
                         ))}
                         {effectiveSpotlight?.kind === 'media' && effectiveSpotlight.item.rating && (
@@ -1585,11 +1624,11 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                         )}
                       </div>
 
-                      <h1 className="font-display text-3xl sm:text-4xl xl:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance] line-clamp-2">
+                      <h1 className="font-display text-3xl sm:text-4xl xl:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance] line-clamp-2 drop-shadow-[0_2px_12px_rgba(0,0,0,0.85)]">
                         {spotlightTitle}
                       </h1>
 
-                      <p className="text-sm sm:text-base xl:text-lg text-[#b5afb2] line-clamp-2 max-w-[62ch]">
+                      <p className="text-sm sm:text-base xl:text-lg text-[#d4ced0] line-clamp-2 max-w-[58ch] drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
                         {spotlightDesc}
                       </p>
 
@@ -1603,7 +1642,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                     </div>
 
                     {effectiveSpotlight && (
-                      <div className="flex flex-wrap items-center gap-3 shrink-0">
+                      <div className="relative z-10 flex flex-wrap items-center gap-3 shrink-0">
                         <button
                           type="button"
                           data-tv-initial="true"
@@ -1614,7 +1653,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                               onPlayItem(effectiveSpotlight.item);
                             }
                           }}
-                          className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2.5 rounded-xl bg-[#e11d48] px-7 text-base xl:text-lg font-bold text-white hover:bg-[#be123c] transition-colors cursor-pointer"
+                          className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2.5 rounded-xl bg-[#e11d48] px-7 text-base xl:text-lg font-bold text-white shadow-[0_10px_28px_rgba(225,29,72,0.42)] hover:bg-[#be123c] transition-colors cursor-pointer"
                         >
                           <Play className="h-5 w-5 fill-current" aria-hidden="true" />
                           <span>{effectiveSpotlight.kind === 'continue' ? 'Resume Now' : 'Play Now'}</span>
@@ -1623,7 +1662,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                         <button
                           type="button"
                           onClick={handleOpenSpotlightDetail}
-                          className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-6 text-base xl:text-lg font-semibold text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
+                          className="inline-flex min-h-[52px] xl:min-h-[56px] items-center gap-2 rounded-xl border border-white/20 bg-[#14141d]/95 px-6 text-base xl:text-lg font-semibold text-white hover:border-white/45 hover:bg-[#1e1e2b] transition-colors cursor-pointer"
                         >
                           <Info className="h-5 w-5 text-[#d4ced0]" aria-hidden="true" />
                           <span>Episodes &amp; Details</span>
@@ -1868,16 +1907,16 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                     <div
                       role="group"
                       aria-label="On-screen TV keyboard"
-                      className="rounded-2xl border border-white/[0.1] bg-[#0f0f15] p-3.5 sm:p-4 space-y-2"
+                      className="mx-auto w-full max-w-[920px] rounded-2xl border border-white/[0.1] bg-[#0f0f15] p-4 space-y-2.5"
                     >
                       {TV_KEYBOARD_ROWS.map((row, rowIdx) => (
-                        <div key={rowIdx} className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                        <div key={rowIdx} className="flex flex-wrap items-center justify-center gap-2">
                           {row.map((ch) => (
                             <button
                               key={ch}
                               type="button"
                               onClick={() => setTvQuery((prev) => `${prev}${ch.toLowerCase()}`)}
-                              className="min-h-[44px] min-w-[44px] flex-1 max-w-[64px] rounded-xl border border-white/[0.1] bg-[#16161f] text-sm sm:text-base font-bold text-white hover:border-[#fb7185] hover:bg-[#211922] transition-colors cursor-pointer"
+                              className="min-h-[46px] min-w-[44px] flex-1 max-w-[68px] rounded-xl border border-white/[0.1] bg-[#16161f] text-sm sm:text-base font-bold text-white hover:border-[#fb7185] hover:bg-[#211922] transition-colors cursor-pointer"
                             >
                               {ch}
                             </button>
@@ -1887,7 +1926,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setTvQuery((prev) => `${prev} `)}
-                                className="min-h-[44px] px-5 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185] hover:text-white transition-colors cursor-pointer"
+                                className="min-h-[46px] px-5 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185] hover:text-white transition-colors cursor-pointer"
                               >
                                 Space
                               </button>
@@ -1895,7 +1934,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                                 type="button"
                                 aria-label="Backspace"
                                 onClick={() => setTvQuery((prev) => prev.slice(0, -1))}
-                                className="inline-flex min-h-[44px] items-center gap-1.5 px-4 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185] hover:text-white transition-colors cursor-pointer"
+                                className="inline-flex min-h-[46px] items-center gap-1.5 px-4 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#e4dfe0] hover:border-[#fb7185] hover:text-white transition-colors cursor-pointer"
                               >
                                 <Delete className="h-4 w-4" aria-hidden="true" />
                                 <span>Del</span>
@@ -1906,7 +1945,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                                   stopTvVoice();
                                   setTvQuery('');
                                 }}
-                                className="min-h-[44px] px-4 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#fda4af] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
+                                className="min-h-[46px] px-4 rounded-xl border border-white/[0.1] bg-[#16161f] text-sm font-semibold text-[#fda4af] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
                               >
                                 Clear
                               </button>

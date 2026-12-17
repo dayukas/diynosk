@@ -58,10 +58,12 @@ import javax.net.ssl.HttpsURLConnection;
 public class MainActivity extends ComponentActivity {
 
     private static final String HOME_URL = "https://diynosk.ds-yukas.workers.dev/";
+    private static final String FALLBACK_URL = "https://diynosk.ai.studio/";
     private static final int BG_COLOR = 0xFF09090B;
     private static final int ACCENT_COLOR = 0xFFE11D48;
     private static final long EXIT_CONFIRM_WINDOW_MS = 2000L;
 
+    private String currentEntryUrl = HOME_URL;
     private FrameLayout rootLayout;
     private FrameLayout fullscreenContainer;
     private LinearLayout errorOverlay;
@@ -150,6 +152,14 @@ public class MainActivity extends ComponentActivity {
         subParams.topMargin = Math.round(10 * getResources().getDisplayMetrics().density);
         subParams.bottomMargin = Math.round(24 * getResources().getDisplayMetrics().density);
 
+        float density = getResources().getDisplayMetrics().density;
+        int hPad = Math.round(28 * density);
+        int vPad = Math.round(12 * density);
+
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setGravity(Gravity.CENTER);
+
         Button retryBtn = new Button(this);
         retryBtn.setText("Retry");
         retryBtn.setTextColor(Color.WHITE);
@@ -157,27 +167,58 @@ public class MainActivity extends ComponentActivity {
         retryBtn.setAllCaps(false);
         retryBtn.setFocusable(true);
         retryBtn.setFocusableInTouchMode(true);
-        int hPad = Math.round(28 * getResources().getDisplayMetrics().density);
-        int vPad = Math.round(12 * getResources().getDisplayMetrics().density);
         retryBtn.setPadding(hPad, vPad, hPad, vPad);
 
         GradientDrawable btnBg = new GradientDrawable();
         btnBg.setColor(ACCENT_COLOR);
-        btnBg.setCornerRadius(12 * getResources().getDisplayMetrics().density);
+        btnBg.setCornerRadius(12 * density);
         retryBtn.setBackground(btnBg);
         retryBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 errorOverlay.setVisibility(View.GONE);
                 webView.setVisibility(View.VISIBLE);
-                webView.loadUrl(HOME_URL);
+                webView.loadUrl(currentEntryUrl);
                 webView.requestFocus();
             }
         });
 
+        Button mirrorBtn = new Button(this);
+        mirrorBtn.setText("Open diynosk.ai.studio");
+        mirrorBtn.setTextColor(0xFFF3F1F1);
+        mirrorBtn.setTextSize(15);
+        mirrorBtn.setAllCaps(false);
+        mirrorBtn.setFocusable(true);
+        mirrorBtn.setFocusableInTouchMode(true);
+        mirrorBtn.setPadding(hPad, vPad, hPad, vPad);
+
+        GradientDrawable mirrorBg = new GradientDrawable();
+        mirrorBg.setColor(0xFF1A1A24);
+        mirrorBg.setStroke(Math.round(1.5f * density), 0x44FFFFFF);
+        mirrorBg.setCornerRadius(12 * density);
+        mirrorBtn.setBackground(mirrorBg);
+        LinearLayout.LayoutParams mirrorParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        mirrorParams.leftMargin = Math.round(14 * density);
+        mirrorBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                currentEntryUrl = currentEntryUrl.equals(FALLBACK_URL) ? HOME_URL : FALLBACK_URL;
+                errorOverlay.setVisibility(View.GONE);
+                webView.setVisibility(View.VISIBLE);
+                webView.loadUrl(currentEntryUrl);
+                webView.requestFocus();
+            }
+        });
+
+        actionsRow.addView(retryBtn);
+        actionsRow.addView(mirrorBtn, mirrorParams);
+
         container.addView(title);
         container.addView(subtitle, subParams);
-        container.addView(retryBtn);
+        container.addView(actionsRow);
         return container;
     }
 
@@ -292,7 +333,10 @@ public class MainActivity extends ComponentActivity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request.isForMainFrame()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                        && request.isForMainFrame()
+                        && request.getUrl() != null
+                        && isAllowedMainFrameHost(request.getUrl())) {
                     showErrorScreen();
                 }
             }
@@ -301,7 +345,7 @@ public class MainActivity extends ComponentActivity {
             @SuppressWarnings("deprecation")
             public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
                 super.onReceivedError(view, errorCode, description, failingUrl);
-                if (failingUrl != null && failingUrl.startsWith(HOME_URL)) {
+                if (failingUrl != null && isAllowedMainFrameHost(Uri.parse(failingUrl))) {
                     showErrorScreen();
                 }
             }
@@ -355,8 +399,11 @@ public class MainActivity extends ComponentActivity {
     private void showErrorScreen() {
         webView.setVisibility(View.GONE);
         errorOverlay.setVisibility(View.VISIBLE);
-        if (errorOverlay.getChildCount() >= 3) {
-            errorOverlay.getChildAt(2).requestFocus();
+        if (errorOverlay.getChildCount() >= 3 && errorOverlay.getChildAt(2) instanceof ViewGroup) {
+            ViewGroup actions = (ViewGroup) errorOverlay.getChildAt(2);
+            if (actions.getChildCount() > 0) {
+                actions.getChildAt(0).requestFocus();
+            }
         }
     }
 
@@ -431,7 +478,7 @@ public class MainActivity extends ComponentActivity {
                 if (errorOverlay.getVisibility() == View.VISIBLE) {
                     errorOverlay.setVisibility(View.GONE);
                     webView.setVisibility(View.VISIBLE);
-                    webView.loadUrl(HOME_URL);
+                    webView.loadUrl(currentEntryUrl);
                     return;
                 }
                 if (webView != null) {
