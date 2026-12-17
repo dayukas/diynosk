@@ -57,13 +57,10 @@ import javax.net.ssl.HttpsURLConnection;
 
 public class MainActivity extends ComponentActivity {
 
-    private static final String HOME_URL = "https://diynosk.ds-yukas.workers.dev/";
-    private static final String FALLBACK_URL = "https://diynosk.ai.studio/";
+    private static final String HOME_URL = "https://diynosk.ai.studio/";
     private static final int BG_COLOR = 0xFF09090B;
     private static final int ACCENT_COLOR = 0xFFE11D48;
     private static final long EXIT_CONFIRM_WINDOW_MS = 2000L;
-
-    private String currentEntryUrl = HOME_URL;
     private FrameLayout rootLayout;
     private FrameLayout fullscreenContainer;
     private LinearLayout errorOverlay;
@@ -178,43 +175,12 @@ public class MainActivity extends ComponentActivity {
             public void onClick(View v) {
                 errorOverlay.setVisibility(View.GONE);
                 webView.setVisibility(View.VISIBLE);
-                webView.loadUrl(currentEntryUrl);
-                webView.requestFocus();
-            }
-        });
-
-        Button mirrorBtn = new Button(this);
-        mirrorBtn.setText("Open diynosk.ai.studio");
-        mirrorBtn.setTextColor(0xFFF3F1F1);
-        mirrorBtn.setTextSize(15);
-        mirrorBtn.setAllCaps(false);
-        mirrorBtn.setFocusable(true);
-        mirrorBtn.setFocusableInTouchMode(true);
-        mirrorBtn.setPadding(hPad, vPad, hPad, vPad);
-
-        GradientDrawable mirrorBg = new GradientDrawable();
-        mirrorBg.setColor(0xFF1A1A24);
-        mirrorBg.setStroke(Math.round(1.5f * density), 0x44FFFFFF);
-        mirrorBg.setCornerRadius(12 * density);
-        mirrorBtn.setBackground(mirrorBg);
-        LinearLayout.LayoutParams mirrorParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        mirrorParams.leftMargin = Math.round(14 * density);
-        mirrorBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                currentEntryUrl = currentEntryUrl.equals(FALLBACK_URL) ? HOME_URL : FALLBACK_URL;
-                errorOverlay.setVisibility(View.GONE);
-                webView.setVisibility(View.VISIBLE);
-                webView.loadUrl(currentEntryUrl);
+                webView.loadUrl(HOME_URL);
                 webView.requestFocus();
             }
         });
 
         actionsRow.addView(retryBtn);
-        actionsRow.addView(mirrorBtn, mirrorParams);
 
         container.addView(title);
         container.addView(subtitle, subParams);
@@ -287,8 +253,7 @@ public class MainActivity extends ComponentActivity {
         String host = uri.getHost();
         if (host == null) return false;
         String lower = host.toLowerCase();
-        return lower.equals("diynosk.ds-yukas.workers.dev")
-                || lower.equals("diynosk.ai.studio")
+        return lower.equals("diynosk.ai.studio")
                 || lower.equals("accounts.google.com")
                 || lower.equals("accounts.youtube.com")
                 || lower.equals("myaccount.google.com")
@@ -478,7 +443,7 @@ public class MainActivity extends ComponentActivity {
                 if (errorOverlay.getVisibility() == View.VISIBLE) {
                     errorOverlay.setVisibility(View.GONE);
                     webView.setVisibility(View.VISIBLE);
-                    webView.loadUrl(currentEntryUrl);
+                    webView.loadUrl(HOME_URL);
                     return;
                 }
                 if (webView != null) {
@@ -555,8 +520,7 @@ public class MainActivity extends ComponentActivity {
             if (scheme == null || host == null) return false;
             String lowerHost = host.toLowerCase();
             if ("https".equalsIgnoreCase(scheme)) {
-                return lowerHost.equals("diynosk.ds-yukas.workers.dev")
-                        || lowerHost.equals("diynosk.ai.studio")
+                return lowerHost.equals("diynosk.ai.studio")
                         || lowerHost.endsWith(".run.app")
                         || lowerHost.endsWith(".vercel.app");
             }
