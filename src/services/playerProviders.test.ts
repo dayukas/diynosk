@@ -5,6 +5,9 @@ import {
   getNextPlayableFallbackSource,
   getOrderedSourcesForKind,
   getPlayerSourceInfo,
+  isAnimeCompatibleTitle,
+  isAsyncAnimeServerForKind,
+  isSourceVisibleForKind,
   PLAYER_SOURCE_ORDER,
   shouldAutoFallbackWitAnimeBlock,
 } from './playerProviders';
@@ -192,21 +195,82 @@ test('getNextPlayableFallbackSource selects async Arabic server after WitAnime i
   assert.ok(withArabicAndVidyDisabled?.info.url.includes('vidrift.net/embed/anilist/21/1'));
 });
 
-test('DEFAULT_SITE_CONFIG hides WitAnime by default and restores it first when owner removes it from disabledServers', async () => {
+test('DEFAULT_SITE_CONFIG enables WitAnime as primary anime server and respects owner disable toggle', async () => {
   const { DEFAULT_SITE_CONFIG } = await import('./owner');
-  assert.equal(DEFAULT_SITE_CONFIG.defaultAnimeServer, 'arabic');
-  assert.ok(DEFAULT_SITE_CONFIG.disabledServers.includes('witanime'));
+  assert.equal(DEFAULT_SITE_CONFIG.defaultAnimeServer, 'witanime');
+  assert.ok(!DEFAULT_SITE_CONFIG.disabledServers.includes('witanime'));
 
   const visitorAnimeOrder = getOrderedSourcesForKind('Anime', DEFAULT_SITE_CONFIG.disabledServers);
-  assert.ok(!visitorAnimeOrder.includes('witanime'));
-  assert.equal(visitorAnimeOrder[0], 'arabic');
+  assert.equal(visitorAnimeOrder[0], 'witanime');
+  assert.equal(visitorAnimeOrder[1], 'arabic');
 
-  const ownerRestoredOrder = getOrderedSourcesForKind(
-    'Anime',
-    DEFAULT_SITE_CONFIG.disabledServers.filter((id) => id !== 'witanime')
+  const ownerDisabledOrder = getOrderedSourcesForKind('Anime', ['witanime']);
+  assert.ok(!ownerDisabledOrder.includes('witanime'));
+  assert.equal(ownerDisabledOrder[0], 'arabic');
+});
+
+test('TMDB-sourced Japanese anime exposes and defaults WitAnime while keeping TMDB Series servers intact', () => {
+  const tmdbAnime: CurrentPlayerTitle = {
+    title: 'Jujutsu Kaisen',
+    kind: 'Series',
+    source: 'TMDB',
+    apiId: '95479',
+    anilistId: '',
+    malId: '',
+    format: '',
+    overview: '',
+    genres: ['Animation', 'Action & Adventure'],
+    originLanguage: 'ja',
+    year: '2020',
+    rating: '8.6',
+    poster: '',
+    backdrop: '',
+    season: 2,
+    episode: 5,
+    episodes: 23,
+    watchedSeconds: 0,
+    durationSeconds: 0,
+    resumePending: false,
+    sourceProvider: 'witanime',
+  };
+
+  assert.equal(isAnimeCompatibleTitle(tmdbAnime), true);
+  assert.equal(isSourceVisibleForKind('witanime', tmdbAnime.kind, tmdbAnime), true);
+  assert.equal(isAsyncAnimeServerForKind('witanime', tmdbAnime.kind, tmdbAnime), true);
+
+  const ordered = getOrderedSourcesForKind(tmdbAnime.kind, [], tmdbAnime);
+  assert.equal(ordered[0], 'witanime');
+  assert.ok(ordered.includes('arabic'));
+  assert.ok(ordered.includes('vidy'));
+  assert.ok(ordered.includes('vidfast'));
+
+  const witInfo = getPlayerSourceInfo('witanime', tmdbAnime, 'sub', {
+    witanimeEmbedUrl: 'https://cdn.example.com/jjk-s2e5.mp4',
+    witanimeMediaType: 'video',
+  });
+  assert.equal(witInfo.label, 'WitAnime');
+  assert.equal(witInfo.url, 'https://cdn.example.com/jjk-s2e5.mp4');
+  assert.equal(witInfo.mediaType, 'video');
+
+  const tmdbSeriesInfo = getPlayerSourceInfo('vidcore', tmdbAnime);
+  assert.equal(
+    tmdbSeriesInfo.url,
+    'https://vidcore.org/embed/tv/95479/2/5?theme=E11D48&autoplay=false'
   );
-  assert.equal(ownerRestoredOrder[0], 'witanime');
-  assert.equal(ownerRestoredOrder[1], 'arabic');
+
+  const westernAnimation: CurrentPlayerTitle = {
+    ...tmdbAnime,
+    title: 'Toy Story',
+    kind: 'Film',
+    apiId: '862',
+    genres: ['Animation', 'Family'],
+    originLanguage: 'en',
+    season: 1,
+    episode: 1,
+  };
+  assert.equal(isAnimeCompatibleTitle(westernAnimation), false);
+  assert.equal(isSourceVisibleForKind('witanime', westernAnimation.kind, westernAnimation), false);
+  assert.equal(getOrderedSourcesForKind(westernAnimation.kind, [], westernAnimation)[0], 'arabic');
 });
 
 test('resolveClientWitRelayOrigins supports https://diynosk.ai.studio via VITE_WITANIME_RELAY_URL and default fallback', async () => {
@@ -414,32 +478,33 @@ test('fetchArabicAnimeSources and fetchDirectStreams fall back cleanly to https:
   }
 });
 
-test('sanitizeSiteConfig hides WitAnime on pre-cutoff legacy docs while preserving post-cutoff owner toggles', async () => {
-  const { sanitizeSiteConfig, WITANIME_DEFAULT_HIDDEN_CUTOFF_MS } = await import('./owner');
+test('sanitizeSiteConfig restores WitAnime default on pre-cutoff legacy docs while preserving post-cutoff owner overrides', async () => {
+  const { sanitizeSiteConfig, WITANIME_DEFAULT_ENABLED_CUTOFF_MS } = await import('./owner');
 
-  const legacy = sanitizeSiteConfig({
-    defaultAnimeServer: 'witanime',
-    disabledServers: [],
-    updatedAtMs: WITANIME_DEFAULT_HIDDEN_CUTOFF_MS - 60_000,
+  const legacyDisabled = sanitizeSiteConfig({
+    defaultAnimeServer: 'arabic',
+    disabledServers: ['witanime'],
+    updatedAtMs: WITANIME_DEFAULT_ENABLED_CUTOFF_MS - 60_000,
   });
-  assert.ok(legacy.disabledServers.includes('witanime'));
-  assert.equal(legacy.defaultAnimeServer, 'arabic');
+  assert.ok(!legacyDisabled.disabledServers.includes('witanime'));
+  assert.equal(legacyDisabled.defaultAnimeServer, 'witanime');
 
   const missingTimestamp = sanitizeSiteConfig({
     disabledServers: [],
   });
-  assert.ok(missingTimestamp.disabledServers.includes('witanime'));
+  assert.ok(!missingTimestamp.disabledServers.includes('witanime'));
+  assert.equal(missingTimestamp.defaultAnimeServer, 'witanime');
 
-  const postCutoffOwnerEnable = sanitizeSiteConfig({
+  const postCutoffOwnerDisable = sanitizeSiteConfig({
     defaultAnimeServer: 'witanime',
-    disabledServers: [],
-    updatedAtMs: WITANIME_DEFAULT_HIDDEN_CUTOFF_MS + 10_000,
+    disabledServers: ['witanime'],
+    updatedAtMs: WITANIME_DEFAULT_ENABLED_CUTOFF_MS + 10_000,
   });
-  assert.ok(!postCutoffOwnerEnable.disabledServers.includes('witanime'));
-  assert.equal(postCutoffOwnerEnable.defaultAnimeServer, 'witanime');
+  assert.ok(postCutoffOwnerDisable.disabledServers.includes('witanime'));
+  assert.equal(postCutoffOwnerDisable.defaultAnimeServer, 'arabic');
 });
 
-test('searchCatalog hides WitAnime by default, collapses TMDB+AniList anime duplicates, preserves live-action remakes, and merges WitAnime altTitles when enabled', async () => {
+test('searchCatalog includes WitAnime by default, collapses TMDB+AniList anime duplicates, preserves live-action remakes, and respects includeWitAnime=false', async () => {
   const { searchCatalog, isTmdbAnimeDuplicate } = await import('./catalogApi');
   const prevFetch = globalThis.fetch;
   let witCalls = 0;
@@ -593,13 +658,15 @@ test('searchCatalog hides WitAnime by default, collapses TMDB+AniList anime dupl
   }) as typeof fetch;
 
   try {
-    // 1) Default visitor search: WitAnime omitted, TMDB+AniList duplicates collapsed into 6 clean cards
-    const visitorSearch = await searchCatalog('The Quintessential Quintuplets', 'All');
+    // 1) Opt-out search: WitAnime omitted, TMDB+AniList duplicates collapsed into 6 clean cards
+    const witOptOutSearch = await searchCatalog('The Quintessential Quintuplets', 'All', undefined, {
+      includeWitAnime: false,
+    });
     assert.equal(witCalls, 0);
-    assert.ok(!visitorSearch.providerSummary.includes('WitAnime'));
-    assert.equal(visitorSearch.items.length, 6);
+    assert.ok(!witOptOutSearch.providerSummary.includes('WitAnime'));
+    assert.equal(witOptOutSearch.items.length, 6);
     assert.deepEqual(
-      visitorSearch.items.map((i) => `${i.kind}:${i.title}`),
+      witOptOutSearch.items.map((i) => `${i.kind}:${i.title}`),
       [
         'Anime:The Quintessential Quintuplets',
         'Anime:The Quintessential Quintuplets Movie',
@@ -610,13 +677,11 @@ test('searchCatalog hides WitAnime by default, collapses TMDB+AniList anime dupl
       ]
     );
 
-    // 2) Owner search with WitAnime enabled: Romaji WitAnime hits attach slugs to AniList cards instead of duplicating
-    const ownerSearch = await searchCatalog('The Quintessential Quintuplets', 'All', undefined, {
-      includeWitAnime: true,
-    });
+    // 2) Default search (WitAnime enabled): Romaji WitAnime hits attach slugs to AniList cards instead of duplicating
+    const defaultSearch = await searchCatalog('The Quintessential Quintuplets', 'All');
     assert.equal(witCalls, 1);
-    assert.equal(ownerSearch.items.length, 6);
-    assert.equal(ownerSearch.items[0]?.witanimeSlug, 'go-toubun-no-hanayome');
+    assert.equal(defaultSearch.items.length, 6);
+    assert.equal(defaultSearch.items[0]?.witanimeSlug, 'go-toubun-no-hanayome');
 
     // 3) Live-action TMDB remakes (non-Animation) are never treated as Anime duplicates
     assert.equal(

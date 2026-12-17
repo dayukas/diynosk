@@ -176,7 +176,7 @@ const TvPosterCard: React.FC<TvPosterCardProps> = React.memo(
         onFocus={() => onFocusItem(item)}
         onMouseEnter={() => onFocusItem(item)}
         onClick={() => onSelectItem(item)}
-        className={`group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.1] bg-[#111117] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-white/40 focus:scale-[1.03] focus:border-white cursor-pointer ${
+        className={`group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.1] bg-[#111117] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-white/40 cursor-pointer ${
           railCard ? 'w-[172px] sm:w-[190px] xl:w-[216px] shrink-0' : ''
         }`}
       >
@@ -275,7 +275,7 @@ const TvAlertCard: React.FC<TvAlertCardProps> = React.memo(
         onFocus={() => onFocusItem(alert.item)}
         onMouseEnter={() => onFocusItem(alert.item)}
         onClick={() => onWatchEpisode(alert.item, alert.season, alert.episode)}
-        className="group relative aspect-[16/9] w-[290px] sm:w-[330px] xl:w-[360px] shrink-0 overflow-hidden rounded-xl border border-[#e11d48]/45 bg-[#141019] text-left transition-transform duration-150 hover:-translate-y-0.5 focus:scale-[1.03] focus:border-white cursor-pointer"
+        className="group relative aspect-[16/9] w-[290px] sm:w-[330px] xl:w-[360px] shrink-0 overflow-hidden rounded-xl border border-[#e11d48]/45 bg-[#141019] text-left transition-transform duration-150 hover:-translate-y-0.5 cursor-pointer"
       >
         {artwork && (
           <img
@@ -320,7 +320,7 @@ const TvContinueCard: React.FC<TvContinueCardProps> = React.memo(
         onFocus={() => onFocusContinue(entry)}
         onMouseEnter={() => onFocusContinue(entry)}
         onClick={() => onResumeEntry(entry)}
-        className="group relative aspect-[16/9] w-[290px] sm:w-[330px] xl:w-[360px] shrink-0 overflow-hidden rounded-xl border border-white/[0.12] bg-[#121218] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-white/40 focus:scale-[1.03] focus:border-white cursor-pointer"
+        className="group relative aspect-[16/9] w-[290px] sm:w-[330px] xl:w-[360px] shrink-0 overflow-hidden rounded-xl border border-white/[0.12] bg-[#121218] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-white/40 cursor-pointer"
       >
         {artwork ? (
           <img
@@ -488,7 +488,7 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
 export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   open,
   suspended = false,
-  includeWitAnime = false,
+  includeWitAnime = true,
   user = null,
   authBusy = false,
   continueEntries,
@@ -931,6 +931,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       overview: e.overview || '',
       year: e.year || '',
       genres: e.genres || [],
+      originLanguage: e.originLanguage || '',
       episodes: e.episodes || undefined,
       source: e.source || 'TMDB',
     });
@@ -1014,7 +1015,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       );
     }
     return (
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 xl:gap-5 py-2">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 xl:gap-5 p-3 -m-3">
         {items.map((item) => (
           <TvPosterCard
             key={`${keyPrefix}:${item.kind}:${item.apiId || item.anilistId || item.id || item.title}`}
@@ -1279,7 +1280,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                 ))}
               </div>
             ) : seasonEpisodes.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 p-2 -m-2">
                 {seasonEpisodes.map((ep) => {
                   const still = ep.still_path ? `https://image.tmdb.org/t/p/w500${ep.still_path}` : detailPoster;
                   const watched = Boolean(watchedForShow[episodeWatchEntryKey(activeSeason, ep.episode_number)]);
@@ -1293,7 +1294,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                       type="button"
                       data-spatial-card="true"
                       onClick={() => onWatchEpisode(item, activeSeason, ep.episode_number)}
-                      className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-transform duration-150 hover:-translate-y-0.5 focus:scale-[1.02] cursor-pointer ${
+                      className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-transform duration-150 hover:-translate-y-0.5 cursor-pointer ${
                         isResumeEp
                           ? 'border-[#e11d48] bg-[#191119]'
                           : 'border-white/[0.1] bg-[#111118] hover:border-white/35'
@@ -1377,7 +1378,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                 ))}
               </div>
             ) : visibleAnimeEpCount > 0 ? (
-              <div className="grid grid-cols-3 sm:grid-cols-6 md:grid-cols-8 xl:grid-cols-10 gap-3">
+              <div className="grid grid-cols-3 sm:grid-cols-6 md:grid-cols-8 xl:grid-cols-10 gap-3 p-2 -m-2">
                 {Array.from({ length: visibleAnimeEpCount }, (_, idx) => {
                   const epNum = animeRangeStart + idx;
                   const watched = Boolean(watchedForShow[episodeWatchEntryKey(1, epNum)]);
@@ -1387,7 +1388,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                       key={epNum}
                       type="button"
                       onClick={() => onWatchEpisode(item, 1, epNum)}
-                      className={`flex min-h-[54px] flex-col items-center justify-center rounded-xl border px-2 py-2 text-sm font-bold tabular-nums transition-transform hover:-translate-y-0.5 focus:scale-[1.04] cursor-pointer ${
+                      className={`flex min-h-[54px] flex-col items-center justify-center rounded-xl border px-2 py-2 text-sm font-bold tabular-nums transition-transform hover:-translate-y-0.5 cursor-pointer ${
                         isCurrent
                           ? 'border-[#e11d48] bg-[#e11d48] text-white'
                           : watched
@@ -1487,7 +1488,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
           <nav
             aria-label="TV sections"
             data-tv-rail="true"
-            className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#0e0e14]/95 p-1"
+            className="flex max-w-full items-center gap-1.5 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#0e0e14]/95 px-2.5 py-2"
           >
             {navTabs.map((tab) => {
               const Icon = tab.icon;

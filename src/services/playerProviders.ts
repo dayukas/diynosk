@@ -43,9 +43,38 @@ export const PLAYER_SOURCE_ORDER: readonly PlayerSourceId[] = [
   'vidprime',
 ];
 
+export type AnimeTitleContext = {
+  kind?: CurrentPlayerTitle['kind'];
+  source?: CurrentPlayerTitle['source'];
+  genres?: string[];
+  originLanguage?: string;
+  anilistId?: string | number;
+  witanimeSlug?: string;
+};
+
+export function isAnimeCompatibleTitle(title?: AnimeTitleContext | null): boolean {
+  if (!title) return false;
+  if (title.kind === 'Anime') return true;
+  if (Boolean(title.anilistId) || Boolean(title.witanimeSlug)) return true;
+  if (title.source === 'TMDB') {
+    const originLang = String(title.originLanguage || '').trim().toLowerCase();
+    const genres = Array.isArray(title.genres)
+      ? title.genres.map((g) => String(g || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (originLang === 'ja') {
+      return genres.includes('animation') || genres.length === 0;
+    }
+    if (!originLang && genres.includes('animation')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isSourceVisibleForKind(
   src: PlayerSourceId,
-  kind: CurrentPlayerTitle['kind']
+  kind: CurrentPlayerTitle['kind'],
+  title?: AnimeTitleContext | null
 ): boolean {
   const filmSeriesOnly =
     src === 'vidfast' ||
@@ -60,26 +89,31 @@ export function isSourceVisibleForKind(
     src === 'animeembed' ||
     src === 'megavid';
   if (filmSeriesOnly && !['Film', 'Series'].includes(kind)) return false;
+  if (src === 'witanime') {
+    return kind === 'Anime' || isAnimeCompatibleTitle(title);
+  }
   if (animeOnly && kind !== 'Anime') return false;
   return true;
 }
 
 export function getOrderedSourcesForKind(
   kind: CurrentPlayerTitle['kind'],
-  disabledServers: readonly PlayerSourceId[] = []
+  disabledServers: readonly PlayerSourceId[] = [],
+  title?: AnimeTitleContext | null
 ): PlayerSourceId[] {
   const disabled = new Set(disabledServers);
   return PLAYER_SOURCE_ORDER.filter(
-    (src) => !disabled.has(src) && isSourceVisibleForKind(src, kind)
+    (src) => !disabled.has(src) && isSourceVisibleForKind(src, kind, title)
   );
 }
 
 export function getFallbackSourceOrderForKind(
   kind: CurrentPlayerTitle['kind'],
-  excludeSource?: PlayerSourceId
+  excludeSource?: PlayerSourceId,
+  title?: AnimeTitleContext | null
 ): PlayerSourceId[] {
   return PLAYER_SOURCE_ORDER.filter(
-    (src) => src !== excludeSource && isSourceVisibleForKind(src, kind)
+    (src) => src !== excludeSource && isSourceVisibleForKind(src, kind, title)
   );
 }
 
@@ -96,9 +130,10 @@ export function shouldAutoFallbackWitAnimeBlock(
 
 export function isAsyncAnimeServerForKind(
   src: PlayerSourceId,
-  kind: CurrentPlayerTitle['kind']
+  kind: CurrentPlayerTitle['kind'],
+  title?: AnimeTitleContext | null
 ): boolean {
-  return src === 'arabic' || (kind === 'Anime' && src === 'witanime');
+  return src === 'arabic' || (src === 'witanime' && (kind === 'Anime' || isAnimeCompatibleTitle(title)));
 }
 
 export function getNextPlayableFallbackSource(
@@ -114,11 +149,11 @@ export function getNextPlayableFallbackSource(
     (src) =>
       src !== excludeSource &&
       !disabled.has(src) &&
-      isSourceVisibleForKind(src, kind)
+      isSourceVisibleForKind(src, kind, currentTitle)
   );
   for (const id of candidates) {
     const info = getPlayerSourceInfo(id, currentTitle, audioTrack, options);
-    if (info.url || isAsyncAnimeServerForKind(id, kind)) {
+    if (info.url || isAsyncAnimeServerForKind(id, kind, currentTitle)) {
       return { id, info };
     }
   }
@@ -594,7 +629,7 @@ export function getPlayerSourceInfo(
   }
 
   if (provider === 'witanime') {
-    if (currentTitle.kind !== 'Anime') {
+    if (!isAnimeCompatibleTitle(currentTitle)) {
       return { label: 'WitAnime', url: '', reason: 'WitAnime is available for anime only.' };
     }
     const embedUrl = String(options?.witanimeEmbedUrl || '').trim();

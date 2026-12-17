@@ -78,6 +78,7 @@ import {
   loadCachedSiteConfig,
   saveCachedSiteConfig,
 } from './services/owner';
+import { isAnimeCompatibleTitle, isSourceVisibleForKind } from './services/playerProviders';
 import type {
   AiringScheduleEntry,
   ContinueProgressEntry,
@@ -838,6 +839,7 @@ export default function App() {
           backdrop: progress?.backdrop || base?.backdrop || '',
           episodes: Number(progress?.episodes) || Number(base?.episodes) || 0,
           genres: progress?.genres || base?.genres || [],
+          originLanguage: progress?.originLanguage || base?.originLanguage || '',
           season: Number(progress?.season) || 1,
           episode: Number(progress?.episode) || 1,
           provider: (progress?.provider || '') as PlayerSourceId | '',
@@ -1319,6 +1321,7 @@ export default function App() {
         backdrop: titleObj.backdrop,
         episodes: titleObj.episodes,
         genres: titleObj.genres,
+        originLanguage: titleObj.originLanguage || '',
         season: titleObj.season,
         episode: titleObj.episode,
         provider: titleObj.sourceProvider,
@@ -1717,10 +1720,10 @@ export default function App() {
       const duration = samePos ? Number(saved?.durationSeconds || 0) : 0;
 
       const disabled = new Set(siteConfig.disabledServers || []);
-      const preferredDefault: PlayerSourceId =
-        item.kind === 'Anime'
-          ? siteConfig.defaultAnimeServer || 'arabic'
-          : siteConfig.defaultFilmServer || 'vidy';
+      const isAnimePref = isAnimeCompatibleTitle(item);
+      const preferredDefault: PlayerSourceId = isAnimePref
+        ? siteConfig.defaultAnimeServer || 'witanime'
+        : siteConfig.defaultFilmServer || 'vidy';
       const savedProvider = saved?.provider && !disabled.has(saved.provider as PlayerSourceId)
         ? (saved.provider as PlayerSourceId)
         : null;
@@ -1729,9 +1732,7 @@ export default function App() {
         (!disabled.has(preferredDefault)
           ? preferredDefault
           : ALL_PLAYER_SERVERS.find(
-              (s) =>
-                !disabled.has(s.id) &&
-                (item.kind === 'Anime' ? s.scope !== 'film_series' : s.scope !== 'anime')
+              (s) => !disabled.has(s.id) && isSourceVisibleForKind(s.id, item.kind, item)
             )?.id || preferredDefault);
 
       const mediaApiId = String((item as MediaItem).apiId || item.id || '');
@@ -1765,6 +1766,7 @@ export default function App() {
         backdrop: item.backdrop || '',
         episodes: Number(item.episodes) || 0,
         genres: item.genres || [],
+        originLanguage: item.originLanguage || '',
         preferOffline: Boolean(options?.preferOffline),
       };
 

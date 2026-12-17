@@ -43,6 +43,7 @@ import {
 import {
   getNextPlayableFallbackSource,
   getPlayerSourceInfo,
+  isAnimeCompatibleTitle,
   isAsyncAnimeServerForKind,
   isSourceVisibleForKind,
   PLAYER_SOURCE_ORDER,
@@ -145,22 +146,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
     [disabledServerSet]
   );
 
+  const isAnimeTitle = isAnimeCompatibleTitle(currentTitle);
+
   const pickPreferredInitialSource = useCallback((): PlayerSourceId => {
-    const fallbackDefault: PlayerSourceId =
-      currentTitle.kind === 'Anime'
-        ? !disabledServerSet.has('witanime')
-          ? 'witanime'
-          : 'arabic'
-        : 'vidy';
+    const fallbackDefault: PlayerSourceId = isAnimeTitle
+      ? !disabledServerSet.has('witanime')
+        ? 'witanime'
+        : 'arabic'
+      : 'vidy';
     const candidate = currentTitle.sourceProvider || fallbackDefault;
-    if (!disabledServerSet.has(candidate) && isSourceVisibleForKind(candidate, currentTitle.kind)) {
+    if (!disabledServerSet.has(candidate) && isSourceVisibleForKind(candidate, currentTitle.kind, currentTitle)) {
       return candidate;
     }
     const firstEnabled = SOURCES.find(
-      (s) => !disabledServerSet.has(s) && isSourceVisibleForKind(s, currentTitle.kind)
+      (s) => !disabledServerSet.has(s) && isSourceVisibleForKind(s, currentTitle.kind, currentTitle)
     );
     return firstEnabled || candidate;
-  }, [currentTitle.sourceProvider, currentTitle.kind, disabledServerSet]);
+  }, [currentTitle, isAnimeTitle, disabledServerSet]);
 
   const titleIdentity = [
     currentTitle.kind,
@@ -172,7 +174,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [activeSource, setActiveSource] = useState<PlayerSourceId>(pickPreferredInitialSource);
   const [embedded, setEmbedded] = useState(true);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
-  const [theaterMode, setTheaterMode] = useState(false);
+  const [theaterMode, setTheaterMode] = useState(() => isTvMode);
   const [seasons, setSeasons] = useState<TMDBSeason[]>([]);
   const [tmdbEpisodes, setTmdbEpisodes] = useState<TMDBEpisode[]>([]);
   const [animeEpisodeCount, setAnimeEpisodeCount] = useState(0);
@@ -360,9 +362,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const lockedTitleForUrlRef = useRef(lockedTitleForUrl);
   lockedTitleForUrlRef.current = lockedTitleForUrl;
 
-  // Automatically resolve missing AniList / MAL IDs so WitAnime catalog cards work across all anime players
+  // Automatically resolve missing AniList / MAL IDs so WitAnime & TMDB anime cards work across all anime players
   useEffect(() => {
-    if (currentTitle.kind !== 'Anime' || currentTitle.anilistId || !currentTitle.title) return;
+    if (!isAnimeTitle || currentTitle.anilistId || !currentTitle.title) return;
     const controller = new AbortController();
     let cancelled = false;
     resolveAniListForTitle(currentTitle.title, controller.signal)
@@ -393,11 +395,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.kind, currentTitle.anilistId, currentTitle.title]);
+  }, [isAnimeTitle, currentTitle.anilistId, currentTitle.title]);
 
   // Automatically resolve missing MyAnimeList ID
   useEffect(() => {
-    if (currentTitle.kind !== 'Anime' || currentTitle.malId || !currentTitle.anilistId) return;
+    if (!isAnimeTitle || currentTitle.malId || !currentTitle.anilistId) return;
     const controller = new AbortController();
     let cancelled = false;
     resolveAnimeMalId(currentTitle.anilistId, controller.signal)
@@ -411,7 +413,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.kind, currentTitle.malId, currentTitle.anilistId]);
+  }, [isAnimeTitle, currentTitle.malId, currentTitle.anilistId]);
 
   // Automatically resolve TMDB ID + Season/Episode offset for Anime so VidLink, VidSrc.su & VidSrc work reliably
   useEffect(() => {
@@ -446,7 +448,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   // Resolve WitAnime servers directly inside DIYNOSK when WitAnime is active (never reset on mirror switches)
   useEffect(() => {
-    if (currentTitle.kind !== 'Anime' || activeSource !== 'witanime') {
+    if (!isAnimeTitle || activeSource !== 'witanime') {
       witMirrorSwitchRef.current?.abort();
       witResolvedRef.current = { sig: '', slug: '' };
       witResolvedSlugRef.current = '';
@@ -642,6 +644,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       controller.abort();
     };
   }, [
+    isAnimeTitle,
     currentTitle.kind,
     currentTitle.witanimeSlug,
     currentTitle.title,
@@ -723,9 +726,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setWitanimeSwitchingId(mirror.id);
       const rawWitSlug = witResolvedSlugRef.current || currentTitle.witanimeSlug || '';
       const slug = rawWitSlug.startsWith('a4u--') || rawWitSlug.startsWith('risto--') ? '' : rawWitSlug;
-      const titleCandidates = [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
-        .map((t) => String(t || '').trim())
-        .filter(Boolean);
+      const seasonCandidate =
+        currentTitle.source === 'TMDB' &&
+        Number(currentTitle.season) >= 2 &&
+        !/\bseason\b/i.test(currentTitle.title)
+          ? `${currentTitle.title} Season ${currentTitle.season}`
+          : '';
+      const titleCandidates = Array.from(
+        new Set(
+          [seasonCandidate, currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+            .map((t) => String(t || '').trim())
+            .filter(Boolean)
+        )
+      );
 
       const requestMirror = () =>
         fetchWitAnimeSources(
@@ -877,7 +890,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     let cancelled = false;
     setArabicEmbedUrl('');
     setArabicError(
-      currentTitle.kind === 'Anime'
+      isAnimeTitle
         ? 'Loading Arabic anime servers…'
         : 'Loading Arabic movie & series servers…'
     );
@@ -886,7 +899,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setArabicUnavailableIds([]);
 
     const seasonCandidate =
-      currentTitle.kind === 'Anime' &&
+      isAnimeTitle &&
       currentTitle.source === 'TMDB' &&
       Number(currentTitle.season) >= 2 &&
       !/\bseason\b/i.test(currentTitle.title)
@@ -1024,6 +1037,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       controller.abort();
     };
   }, [
+    isAnimeTitle,
     currentTitle.kind,
     currentTitle.witanimeSlug,
     currentTitle.title,
@@ -1249,7 +1263,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const sourceInfo = getPlayerSourceInfo(activeSource, lockedTitleForUrl, audioTrack, sourceOpts);
   const activeDisabled = disabledServerSet.has(activeSource);
   const keepExplicitSpecialSource =
-    !activeDisabled && isAsyncAnimeServerForKind(activeSource, currentTitle.kind);
+    !activeDisabled && isAsyncAnimeServerForKind(activeSource, currentTitle.kind, lockedTitleForUrl);
   const keepPendingTmdbAnime =
     !activeDisabled &&
     currentTitle.kind === 'Anime' &&
@@ -1260,13 +1274,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
       ? activeSource
       : enabledSources.find(
           (s) =>
-            isSourceVisibleForKind(s, currentTitle.kind) &&
+            isSourceVisibleForKind(s, currentTitle.kind, lockedTitleForUrl) &&
             (Boolean(getPlayerSourceInfo(s, lockedTitleForUrl, audioTrack, sourceOpts).url) ||
-              isAsyncAnimeServerForKind(s, currentTitle.kind))
+              isAsyncAnimeServerForKind(s, currentTitle.kind, lockedTitleForUrl))
         ) || null;
   const effectiveInfo = effectiveSource
     ? getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, audioTrack, sourceOpts)
-    : enabledSources.some((s) => isSourceVisibleForKind(s, currentTitle.kind))
+    : enabledSources.some((s) => isSourceVisibleForKind(s, currentTitle.kind, lockedTitleForUrl))
       ? sourceInfo
       : {
           label: 'Players',
@@ -1276,10 +1290,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const nextAvailableServer = useMemo(() => {
     const valid = enabledSources.filter((src) => {
-      if (!isSourceVisibleForKind(src, currentTitle.kind)) return false;
+      if (!isSourceVisibleForKind(src, currentTitle.kind, lockedTitleForUrl)) return false;
       return (
         Boolean(getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts).url) ||
-        isAsyncAnimeServerForKind(src, currentTitle.kind)
+        isAsyncAnimeServerForKind(src, currentTitle.kind, lockedTitleForUrl)
       );
     });
     if (!valid.length || !effectiveSource) return null;
@@ -1298,6 +1312,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
       label: getPlayerSourceInfo(nextId, lockedTitleForUrl, audioTrack, sourceOpts).label,
     };
   }, [enabledSources, currentTitle.kind, lockedTitleForUrl, audioTrack, sourceOpts, effectiveSource]);
+
+  useEffect(() => {
+    if (isTvMode) {
+      setTheaterMode(true);
+    }
+  }, [isTvMode]);
 
   useEffect(() => {
     setActiveSource(pickPreferredInitialSourceRef.current());
@@ -1624,7 +1644,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const handleTryNextServer = useCallback(() => {
     if (!nextAvailableServer) return;
-    if (currentTitle.kind === 'Anime' && audioTrack === 'dub') {
+    if (isAnimeTitle && audioTrack === 'dub') {
       const nextInfo = getPlayerSourceInfo(nextAvailableServer.id, lockedTitleForUrl, 'dub');
       if (!nextInfo.supportsDubToggle) {
         setAudioTrack('sub');
@@ -1636,7 +1656,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setStreamHelpOpen(false);
     onUpdateTitleState((prev) => ({ ...prev, sourceProvider: nextAvailableServer.id }));
     onShowToast(`Switched to ${nextAvailableServer.label}`);
-  }, [nextAvailableServer, currentTitle.kind, audioTrack, lockedTitleForUrl, onUpdateTitleState, onShowToast]);
+  }, [nextAvailableServer, isAnimeTitle, audioTrack, lockedTitleForUrl, onUpdateTitleState, onShowToast]);
 
   const animePoster = trustedArtworkUrl(currentTitle.poster);
 
@@ -2783,7 +2803,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     if (track === 'dub' && effectiveSource && !getPlayerSourceInfo(effectiveSource, lockedTitleForUrl, 'dub', sourceOpts).supportsDubToggle) {
       const dubFallback = enabledSources.find(
         (s) =>
-          isSourceVisibleForKind(s, 'Anime') &&
+          isSourceVisibleForKind(s, currentTitle.kind, lockedTitleForUrl) &&
           getPlayerSourceInfo(s, lockedTitleForUrl, 'dub', sourceOpts).supportsDubToggle
       );
       if (dubFallback) {
@@ -2803,7 +2823,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   // Fetch AniSkip intro/outro segments when direct playback is active for Anime
   useEffect(() => {
-    if (currentTitle.kind !== 'Anime' || effectiveInfo.mediaType !== 'video' || !currentTitle.malId) {
+    if (!isAnimeTitle || effectiveInfo.mediaType !== 'video' || !currentTitle.malId) {
       setSkipSegments([]);
       return;
     }
@@ -2820,7 +2840,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [currentTitle.kind, currentTitle.malId, currentTitle.episode, currentTitle.durationSeconds, effectiveInfo.mediaType]);
+  }, [isAnimeTitle, currentTitle.malId, currentTitle.episode, currentTitle.durationSeconds, effectiveInfo.mediaType]);
 
   const directQualityOptions: DirectQualityMirrorOption[] = useMemo(() => {
     const list =
@@ -2950,7 +2970,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const isAsyncLoadingState =
     !effectiveInfo.url &&
-    Boolean(effectiveSource && isAsyncAnimeServerForKind(effectiveSource, currentTitle.kind)) &&
+    Boolean(effectiveSource && isAsyncAnimeServerForKind(effectiveSource, currentTitle.kind, lockedTitleForUrl)) &&
     /loading|checking/i.test(effectiveSource === 'arabic' ? arabicError : witanimeError);
 
   const statusText = !effectiveInfo.url
@@ -2963,9 +2983,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
       ? `${effectiveInfo.label} · Ad-free direct stream · Space play/pause · ←/→ seek · S subtitles · E episodes · F fullscreen.`
       : effectiveInfo.subtitleMode === 'arabic_auto'
         ? `${effectiveInfo.label} · Arabic subtitles loaded or requested by default · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
-        : effectiveSource === 'vidy' && currentTitle.kind === 'Anime'
+        : effectiveSource === 'vidy' && isAnimeTitle
           ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift, VidLink & VidSrc.su support Arabic subs) · Click the speaker icon inside Vidy if muted.`
-          : `${effectiveInfo.label} · Select Arabic in CC or use Arabic Sub overlay (${currentTitle.kind === 'Anime' ? 'VidRift, VidLink & VidSrc.su' : 'VidRift, VidLink, VidFast, VidSrc.su & VidRock'} auto-request Arabic) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
+          : `${effectiveInfo.label} · Select Arabic in CC or use Arabic Sub overlay (${isAnimeTitle ? 'VidRift, VidLink & VidSrc.su' : 'VidRift, VidLink, VidFast, VidSrc.su & VidRock'} auto-request Arabic) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
 
   const watchedCountInSeason = Object.keys(watchedSet).filter((k) =>
     currentTitle.kind === 'Anime'
@@ -2979,7 +2999,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
       aria-label="Watch title"
     >
       {/* Clean Theater Header */}
-      <div className="mb-4 xl:mb-5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
+      <div
+        data-tv-inert={episodeDrawerOpen ? 'true' : undefined}
+        className="mb-4 xl:mb-5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4"
+      >
         <div className="flex items-center gap-3 min-w-0 lg:max-w-[38vw] xl:max-w-[46vw]">
           <button
             ref={headerBackBtnRef}
@@ -3125,7 +3148,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
               pseudoFullscreen
                 ? 'fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black grid place-items-center'
                 : `relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.1] bg-[#040406] grid place-items-center shadow-[0_24px_70px_rgba(0,0,0,0.85)] ${
-                    isTvMode && theaterMode ? 'max-w-[min(100%,calc(78vh*16/9))] mx-auto' : ''
+                    isTvMode && theaterMode ? 'max-w-[min(100%,calc(74vh*16/9))] mx-auto' : ''
                   }`
             }
           >
@@ -3134,33 +3157,45 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 type="button"
                 onClick={() => setPseudoFullscreen(false)}
                 aria-label="Exit fullscreen"
-                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/90 px-3.5 text-xs font-semibold text-white hover:bg-black cursor-pointer"
+                className="absolute top-3 right-3 z-40 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/92 px-3.5 text-xs font-semibold text-white hover:bg-black cursor-pointer"
               >
                 <Minimize2 className="h-4 w-4" aria-hidden="true" />
                 <span>Exit</span>
               </button>
             )}
 
-            {/* In-Stage Episode & Season Switcher Trigger (works in Split, Theater, and Fullscreen) */}
-            {!isFilmMode && !episodeDrawerOpen && (!isTvMode || isFullscreen || pseudoFullscreen || theaterMode) && (
-              <button
-                type="button"
-                onClick={() => setEpisodeDrawerOpen(true)}
-                title="Browse seasons & episodes without leaving playback (E)"
-                aria-label="Open episode and season drawer"
-                className={`absolute top-3 left-3 z-30 inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-opacity cursor-pointer ${
-                  isFullscreen || pseudoFullscreen || theaterMode
-                    ? 'opacity-90 hover:opacity-100'
-                    : 'opacity-0 focus:opacity-100 group-hover:opacity-100 lg:opacity-75 hover:opacity-100'
-                }`}
-              >
-                <ListVideo className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                <span className="tabular-nums">
-                  {currentTitle.kind === 'Series'
-                    ? `S${currentTitle.season} · E${currentTitle.episode}`
-                    : `Ep ${currentTitle.episode}`}
-                </span>
-              </button>
+            {/* In-Stage Episode & Fullscreen Top Action Bar (never opacity-0 so D-pad & 720p TV screens always see and reach it) */}
+            {!episodeDrawerOpen && (!isTvMode || isFullscreen || pseudoFullscreen) && (!isFilmMode || isFullscreen || pseudoFullscreen) && (
+              <div className="absolute top-3 left-3 z-30 flex flex-wrap items-center gap-2">
+                {!isFilmMode && (
+                  <button
+                    type="button"
+                    onClick={() => setEpisodeDrawerOpen(true)}
+                    title="Browse seasons & episodes without leaving playback (E)"
+                    aria-label="Open episode and season drawer"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white opacity-90 hover:opacity-100 hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer"
+                  >
+                    <ListVideo className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                    <span className="tabular-nums">
+                      {currentTitle.kind === 'Series'
+                        ? `S${currentTitle.season} · E${currentTitle.episode}`
+                        : `Ep ${currentTitle.episode}`}
+                    </span>
+                  </button>
+                )}
+
+                {isTvMode && (isFullscreen || pseudoFullscreen) && nextTarget && (
+                  <button
+                    type="button"
+                    onClick={advanceToNextEpisode}
+                    title={`Play next: ${nextTarget.title}`}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#e11d48]/50 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white hover:bg-[#e11d48] transition-colors cursor-pointer"
+                  >
+                    <span>Next · {nextTarget.label}</span>
+                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             )}
 
             {/* Slide-Out In-Player Episode & Season Switcher Drawer */}
@@ -3196,6 +3231,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     </button>
                   </div>
 
+                  {(seasons.length > 1 || (useChunks && chunkOptions.length > 1) || !isTvMode) && (
                   <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.06] px-3.5 py-2.5">
                     {seasons.length > 1 && (
                       <select
@@ -3214,7 +3250,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                             resumePending: false,
                           }));
                         }}
-                        className="min-h-[38px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white focus:border-[#e11d48]"
+                        className="min-h-[42px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white focus:border-[#e11d48]"
                       >
                         {seasons.map((s) => (
                           <option key={s.season_number} value={s.season_number}>
@@ -3229,7 +3265,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         aria-label="Select episode range in drawer"
                         value={safeChunk}
                         onChange={(e) => setActiveEpChunk(Number(e.target.value))}
-                        className="min-h-[38px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white tabular-nums focus:border-[#e11d48]"
+                        className="min-h-[42px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white tabular-nums focus:border-[#e11d48]"
                       >
                         {chunkOptions.map((c) => (
                           <option key={c.idx} value={c.idx}>
@@ -3239,31 +3275,34 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       </select>
                     )}
 
-                    <form onSubmit={handleJumpSubmit} className="flex flex-1 min-w-[130px] items-center gap-1.5" noValidate>
-                      <input
-                        type="number"
-                        min={minEpNum}
-                        max={Math.max(minEpNum, maxEpNum)}
-                        value={jumpInput}
-                        onChange={(e) => {
-                          setJumpInput(e.target.value);
-                          setJumpMessage('');
-                          setJumpErr(false);
-                        }}
-                        placeholder={totalEps ? `Ep ${minEpNum}–${maxEpNum}` : 'Ep #'}
-                        disabled={totalEps === 0}
-                        aria-label="Jump to episode in drawer"
-                        className="min-h-[38px] w-full rounded-lg border border-white/12 bg-[#16161d] px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={totalEps === 0}
-                        className="min-h-[38px] shrink-0 rounded-lg border border-[#e11d48]/45 bg-[#e11d48]/20 px-3 text-xs font-semibold text-white hover:bg-[#e11d48] cursor-pointer"
-                      >
-                        Go
-                      </button>
-                    </form>
+                    {!isTvMode && (
+                      <form onSubmit={handleJumpSubmit} className="flex flex-1 min-w-[130px] items-center gap-1.5" noValidate>
+                        <input
+                          type="number"
+                          min={minEpNum}
+                          max={Math.max(minEpNum, maxEpNum)}
+                          value={jumpInput}
+                          onChange={(e) => {
+                            setJumpInput(e.target.value);
+                            setJumpMessage('');
+                            setJumpErr(false);
+                          }}
+                          placeholder={totalEps ? `Ep ${minEpNum}–${maxEpNum}` : 'Ep #'}
+                          disabled={totalEps === 0}
+                          aria-label="Jump to episode in drawer"
+                          className="min-h-[38px] w-full rounded-lg border border-white/12 bg-[#16161d] px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={totalEps === 0}
+                          className="min-h-[38px] shrink-0 rounded-lg border border-[#e11d48]/45 bg-[#e11d48]/20 px-3 text-xs font-semibold text-white hover:bg-[#e11d48] cursor-pointer"
+                        >
+                          Go
+                        </button>
+                      </form>
+                    )}
                   </div>
+                  )}
 
                   <div className="flex-1 overflow-y-auto p-3 space-y-2">
                     {epLoading ? (
@@ -3528,7 +3567,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
             {arSubEnabled && activeArabicCue && embedded && (
               <div
                 aria-live="off"
-                className="pointer-events-none select-none absolute inset-x-4 sm:inset-x-10 bottom-11 sm:bottom-14 z-30 flex justify-center"
+                className={`pointer-events-none select-none absolute inset-x-4 sm:inset-x-10 z-30 flex justify-center ${
+                  isTvMode || isFullscreen || pseudoFullscreen ? 'bottom-16 sm:bottom-20' : 'bottom-11 sm:bottom-14'
+                }`}
               >
                 <div
                   dir="rtl"
@@ -3681,7 +3722,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
           )}
 
           {/* Segmented Source Dock & Stream Actions */}
-          <div className="mt-4 rounded-2xl border border-white/[0.08] bg-[#101015] p-4 xl:p-5 space-y-3">
+          <div
+            data-tv-inert={episodeDrawerOpen ? 'true' : undefined}
+            className={`mt-4 rounded-2xl border border-white/[0.08] bg-[#101015] ${isTvMode ? 'p-4 sm:p-5 space-y-3.5' : 'p-4 xl:p-5 space-y-3'}`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3 text-xs xl:text-sm text-[#c5bfc2] tabular-nums">
                 <span>
@@ -3690,11 +3734,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     .join(' · ') || currentTitle.kind}
                 </span>
 
-                {currentTitle.kind === 'Anime' && (
+                {isAnimeTitle && (
                   <div
                     role="group"
                     aria-label="Anime audio track"
-                    className="inline-flex items-center rounded-xl border border-white/[0.08] bg-[#16161d] p-0.5"
+                    className={`inline-flex items-center rounded-xl border border-white/[0.08] bg-[#16161d] ${isTvMode ? 'gap-1.5 p-1' : 'p-0.5'}`}
                   >
                     {(['sub', 'dub'] as const).map((track) => {
                       const active = audioTrack === track;
@@ -3722,15 +3766,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 <div
                   role="group"
                   aria-label="Streaming servers"
-                  className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.07] bg-[#16161d] p-1"
+                  className={`inline-flex flex-wrap items-center rounded-xl border border-white/[0.07] bg-[#16161d] ${
+                    isTvMode ? 'gap-2 p-2' : 'gap-1 p-1'
+                  }`}
                 >
-                  {enabledSources.filter((src) => isSourceVisibleForKind(src, currentTitle.kind)).length === 0 ? (
+                  {enabledSources.filter((src) => isSourceVisibleForKind(src, currentTitle.kind, lockedTitleForUrl)).length === 0 ? (
                     <span className="px-3 py-2 text-xs text-[#9e989a]">No servers enabled for {currentTitle.kind}</span>
                   ) : (
                     enabledSources.map((src) => {
-                      if (!isSourceVisibleForKind(src, currentTitle.kind)) return null;
+                      if (!isSourceVisibleForKind(src, currentTitle.kind, lockedTitleForUrl)) return null;
                       const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts);
-                      const isAsyncAnimeServer = isAsyncAnimeServerForKind(src, currentTitle.kind);
+                      const isAsyncAnimeServer = isAsyncAnimeServerForKind(src, currentTitle.kind, lockedTitleForUrl);
                       const selected = effectiveSource === src && (Boolean(info.url) || isAsyncAnimeServer);
                       return (
                         <button
@@ -3745,7 +3791,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                               : info.label
                           }
                           onClick={() => {
-                            if (currentTitle.kind === 'Anime' && audioTrack === 'dub' && !info.supportsDubToggle) {
+                            if (isAnimeTitle && audioTrack === 'dub' && !info.supportsDubToggle) {
                               setAudioTrack('sub');
                               onShowToast(`${info.label} plays Sub · Switched audio to Sub`);
                             }
@@ -4074,7 +4120,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div className="inline-flex flex-wrap items-center gap-1.5">
+                  <div className={`inline-flex flex-wrap items-center ${isTvMode ? 'gap-2.5 p-0.5' : 'gap-1.5'}`}>
                     {visibleMirrors.map((mirror) => {
                       const isActiveMirror = serverActiveMirrorId === mirror.id;
                       const isLoadingMirror = serverSwitchingId === mirror.id;
@@ -4561,7 +4607,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
         </div>
 
         {/* Episodes / About Panel */}
-        <aside className="flex flex-col rounded-2xl border border-white/[0.08] bg-[#101015] overflow-hidden max-h-[460px] sm:max-h-[520px] lg:max-h-[calc(100vh-140px)]">
+        <aside
+          data-tv-inert={episodeDrawerOpen || (isTvMode && theaterMode) ? 'true' : undefined}
+          className="flex flex-col rounded-2xl border border-white/[0.08] bg-[#101015] overflow-hidden max-h-[460px] sm:max-h-[520px] lg:max-h-[calc(100vh-140px)]"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3.5">
             <div className="min-w-0">
               <h2 className="font-display text-base xl:text-lg font-bold text-white">

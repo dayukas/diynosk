@@ -11,9 +11,10 @@ export const WAIFU_HELPER_EMAILS: readonly string[] = [
   'mohssineazerty174@gmail.com',
 ];
 
-const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v3';
+const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v4';
 const SITE_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000;
-export const WITANIME_DEFAULT_HIDDEN_CUTOFF_MS = Date.UTC(2026, 11, 17, 13, 7, 20);
+export const WITANIME_DEFAULT_ENABLED_CUTOFF_MS = Date.UTC(2026, 11, 17, 20, 15, 0);
+export const WITANIME_DEFAULT_HIDDEN_CUTOFF_MS = WITANIME_DEFAULT_ENABLED_CUTOFF_MS;
 
 export const ALL_PLAYER_SERVERS: ReadonlyArray<{
   id: PlayerSourceId;
@@ -51,8 +52,8 @@ export const DEFAULT_SITE_CONFIG: SiteConfigSettings = {
   announcementTone: 'highlight',
   maintenanceNotice: '',
   defaultFilmServer: 'vidy',
-  defaultAnimeServer: 'arabic',
-  disabledServers: ['witanime'],
+  defaultAnimeServer: 'witanime',
+  disabledServers: [],
   allowExplicitAnime: true,
   enableEpisodeAlerts: true,
   enableTvMode: true,
@@ -140,20 +141,25 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
   const updatedAtMs = Number(raw?.updatedAtMs) || 0;
   const disabledServers: PlayerSourceId[] = [];
   const seen = new Set<string>();
+  const migrateLegacyWitAnimeDefault = updatedAtMs < WITANIME_DEFAULT_ENABLED_CUTOFF_MS;
   for (const s of Array.isArray(raw?.disabledServers) ? raw!.disabledServers : []) {
     const id = String(s || '');
+    if (migrateLegacyWitAnimeDefault && id === 'witanime') continue;
     if (VALID_SERVER_IDS.has(id) && !seen.has(id) && disabledServers.length < 30) {
       seen.add(id);
       disabledServers.push(id as PlayerSourceId);
     }
   }
-  if (updatedAtMs < WITANIME_DEFAULT_HIDDEN_CUTOFF_MS && !seen.has('witanime')) {
-    seen.add('witanime');
-    disabledServers.push('witanime');
-  }
+
+  const migratedDefaultAnimeServer: PlayerSourceId =
+    migrateLegacyWitAnimeDefault && defaultAnimeServer === 'arabic'
+      ? 'witanime'
+      : defaultAnimeServer;
 
   const effectiveDefaultAnimeServer: PlayerSourceId =
-    seen.has('witanime') && defaultAnimeServer === 'witanime' ? 'arabic' : defaultAnimeServer;
+    seen.has('witanime') && migratedDefaultAnimeServer === 'witanime'
+      ? 'arabic'
+      : migratedDefaultAnimeServer;
 
   return {
     configId: 'settings',

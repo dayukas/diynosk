@@ -1846,7 +1846,7 @@ export async function searchCatalog(
   const typeFilter = ['Film', 'Series', 'Anime'].includes(filter) ? filter : 'All';
   const wantsTMDB = typeFilter !== 'Anime';
   const wantsAnime = typeFilter === 'All' || typeFilter === 'Anime';
-  const includeWitAnime = options?.includeWitAnime === true;
+  const includeWitAnime = options?.includeWitAnime !== false;
 
   const tmdbPromise = wantsTMDB
     ? searchTMDB(query, typeFilter, signal)

@@ -49,7 +49,7 @@ import {
   loadCachedSiteConfig,
   sanitizeSiteConfig,
   saveCachedSiteConfig,
-  WITANIME_DEFAULT_HIDDEN_CUTOFF_MS,
+  WITANIME_DEFAULT_ENABLED_CUTOFF_MS,
 } from './owner';
 import { sanitizeCustomLists, sanitizePersonalRatings, type EpisodeWatchMap } from './storage';
 
@@ -692,7 +692,7 @@ export async function saveOwnerSiteConfig(nextConfig: SiteConfigSettings): Promi
   const sanitized = sanitizeSiteConfig({
     ...nextConfig,
     updatedBy: auth.currentUser.email,
-    updatedAtMs: Math.max(Date.now(), WITANIME_DEFAULT_HIDDEN_CUTOFF_MS + 1),
+    updatedAtMs: Math.max(Date.now(), WITANIME_DEFAULT_ENABLED_CUTOFF_MS + 1),
   });
 
   const payload = {

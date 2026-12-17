@@ -437,8 +437,12 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         return;
       }
 
+      const onPlayerSurface = Boolean(target?.hasAttribute('data-player-surface'));
       const onSeekSurface =
-        target?.getAttribute('role') === 'slider' || Boolean(target?.hasAttribute('data-player-surface'));
+        target?.getAttribute('role') === 'slider' || onPlayerSurface;
+      const inHudInteractive =
+        Boolean(target?.closest('button, [role="menuitem"], [role="menuitemradio"], a')) &&
+        !onPlayerSurface;
 
       const key = e.key.toLowerCase();
       if (e.key === 'MediaPlayPause') {
@@ -459,7 +463,11 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
       } else if (e.key === 'MediaRewind') {
         e.preventDefault();
         seekBy(-10);
-      } else if (key === ' ' || key === 'k') {
+      } else if (e.key === 'ArrowDown' && onPlayerSurface && !controlsVisible) {
+        e.preventDefault();
+        bumpControls();
+        window.requestAnimationFrame(() => scrubTrackRef.current?.focus({ preventScroll: true }));
+      } else if (key === 'k' || (key === ' ' && !inHudInteractive)) {
         e.preventDefault();
         togglePlay();
       } else if (key === 'j' || (e.key === 'ArrowLeft' && onSeekSurface)) {
@@ -481,7 +489,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlay, seekBy, stepSpeed, bumpControls]);
+  }, [togglePlay, seekBy, stepSpeed, bumpControls, controlsVisible]);
 
   const activeSkipSegment = useMemo(
     () =>
@@ -537,8 +545,8 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
 
-  const btnSizeClass = isTvMode ? 'h-11 w-11' : 'h-9 w-9';
-  const pillBtnClass = isTvMode ? 'h-11 px-3.5 text-sm' : 'h-9 px-2.5 text-xs';
+  const btnSizeClass = isTvMode ? 'h-12 w-12' : 'h-9 w-9';
+  const pillBtnClass = isTvMode ? 'h-12 px-4 text-sm' : 'h-9 px-2.5 text-xs';
 
   return (
     <div
@@ -650,7 +658,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Center Play / Remote Surface Trigger */}
+      {/* Center Play / Remote Surface Trigger (never opacity-0 so spatial D-pad can always navigate back up to video surface) */}
       <button
         ref={surfaceRef}
         type="button"
@@ -664,7 +672,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         className={`absolute inset-0 z-10 m-auto grid h-16 w-16 place-items-center rounded-full transition-opacity cursor-pointer ${
           !playing && !buffering
             ? 'bg-[#e11d48]/95 text-white shadow-[0_12px_36px_rgba(225,29,72,0.5)] hover:bg-[#e11d48] opacity-100'
-            : 'bg-transparent text-transparent opacity-0 focus:opacity-100 focus:bg-black/65 focus:text-white'
+            : 'bg-transparent text-transparent opacity-[0.01] focus:opacity-100 focus:bg-black/75 focus:text-white'
         }`}
       >
         {playing ? (
@@ -700,9 +708,9 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         aria-hidden={!controlsVisible}
         data-tv-inert={!controlsVisible ? 'true' : undefined}
         onClick={(e) => e.stopPropagation()}
-        className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black via-black/85 to-transparent px-3 sm:px-5 pt-12 pb-3.5 transition-opacity duration-200 ${
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
+        className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black via-black/88 to-transparent transition-opacity duration-200 ${
+          isTvMode ? 'px-4 sm:px-6 pt-14 pb-4' : 'px-3 sm:px-5 pt-12 pb-3.5'
+        } ${controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
       >
         {/* Interactive Timeline Scrubber with AniSkip Segment Highlights */}
         <div
@@ -722,7 +730,9 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
           onTouchMove={(e) => {
             if (e.touches[0]) handleScrubPointer(e.touches[0].clientX, true);
           }}
-          className="group relative mb-2.5 flex h-6 w-full items-center cursor-pointer"
+          className={`group relative flex w-full items-center cursor-pointer ${
+            isTvMode ? 'mb-3 h-7 px-1' : 'mb-2.5 h-6'
+          }`}
         >
           {hoverTime && (
             <div
@@ -733,7 +743,11 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
             </div>
           )}
 
-          <div className={`relative w-full overflow-hidden rounded-full bg-white/25 transition-all ${isTvMode ? 'h-2 group-focus:h-2.5' : 'h-1.5 group-hover:h-2 group-focus:h-2.5'}`}>
+          <div
+            className={`relative w-full overflow-hidden rounded-full bg-white/25 transition-all ${
+              isTvMode ? 'h-2.5 group-focus:h-3' : 'h-1.5 group-hover:h-2 group-focus:h-2.5'
+            }`}
+          >
             {/* Buffered fill */}
             <div
               className="absolute inset-y-0 left-0 bg-white/30"
@@ -763,22 +777,30 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
           </div>
 
           <div
-            className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 h-4 w-4 rounded-full bg-white shadow-md opacity-0 group-hover:opacity-100 group-focus:opacity-100 transition-opacity"
+            className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-md transition-opacity ${
+              isTvMode
+                ? 'h-4 w-4 opacity-95'
+                : 'h-4 w-4 opacity-0 group-hover:opacity-100 group-focus:opacity-100'
+            }`}
             style={{ left: `${playedPct}%` }}
           />
         </div>
 
         {/* Control Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Left Controls: Play/Pause, -10s, +10s, Volume, Time */}
-          <div className="flex items-center gap-1 sm:gap-1.5">
+          {/* Left Controls: Play/Pause, -10s, +10s, Volume/Mute, Time */}
+          <div className={`flex items-center ${isTvMode ? 'gap-2' : 'gap-1 sm:gap-1.5'}`}>
             <button
               type="button"
               onClick={togglePlay}
               aria-label={playing ? 'Pause' : 'Play'}
               className={`grid ${btnSizeClass} place-items-center rounded-lg text-white hover:bg-white/15 cursor-pointer`}
             >
-              {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
+              {playing ? (
+                <Pause className={isTvMode ? 'h-5 w-5 fill-current' : 'h-4 w-4 fill-current'} />
+              ) : (
+                <Play className={isTvMode ? 'h-5 w-5 fill-current' : 'h-4 w-4 fill-current'} />
+              )}
             </button>
 
             <button
@@ -788,7 +810,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
               title="Rewind 10s (J)"
               className={`grid ${btnSizeClass} place-items-center rounded-lg text-[#e4dfe0] hover:bg-white/15 hover:text-white cursor-pointer`}
             >
-              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              <RotateCcw className={isTvMode ? 'h-5 w-5' : 'h-4 w-4'} aria-hidden="true" />
             </button>
 
             <button
@@ -798,7 +820,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
               title="Forward 10s (L)"
               className={`grid ${btnSizeClass} place-items-center rounded-lg text-[#e4dfe0] hover:bg-white/15 hover:text-white cursor-pointer`}
             >
-              <RotateCw className="h-4 w-4" aria-hidden="true" />
+              <RotateCw className={isTvMode ? 'h-5 w-5' : 'h-4 w-4'} aria-hidden="true" />
             </button>
 
             <div className="hidden sm:flex items-center gap-1.5 mr-1">
@@ -808,22 +830,28 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
                 aria-label={muted || volume === 0 ? 'Unmute' : 'Mute'}
                 className={`grid ${btnSizeClass} place-items-center rounded-lg text-[#e4dfe0] hover:bg-white/15 hover:text-white cursor-pointer`}
               >
-                {muted || volume === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                {muted || volume === 0 ? (
+                  <VolumeX className={isTvMode ? 'h-5 w-5' : 'h-4 w-4'} />
+                ) : (
+                  <Volume2 className={isTvMode ? 'h-5 w-5' : 'h-4 w-4'} />
+                )}
               </button>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={muted ? 0 : volume}
-                aria-label="Volume"
-                onChange={(e) => {
-                  const next = Number(e.target.value);
-                  setVolume(next);
-                  setMuted(next === 0);
-                }}
-                className="h-1.5 w-16 accent-[#e11d48] cursor-pointer"
-              />
+              {!isTvMode && (
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  aria-label="Volume"
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setVolume(next);
+                    setMuted(next === 0);
+                  }}
+                  className="h-1.5 w-16 accent-[#e11d48] cursor-pointer"
+                />
+              )}
             </div>
 
             <span className="px-1.5 text-xs sm:text-sm font-medium text-[#e4dfe0] tabular-nums">
@@ -832,8 +860,20 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
             </span>
           </div>
 
-          {/* Right Controls: Speed (0.5x-2x), Quality, Offline Save, Subtitles, Theater, Fullscreen */}
-          <div className="relative flex items-center gap-1 sm:gap-1.5">
+          {/* Right Controls: Next Ep (TV), Speed (0.5x-2x), Quality, Offline Save, Subtitles, Theater, Fullscreen */}
+          <div className={`relative flex items-center ${isTvMode ? 'gap-2' : 'gap-1 sm:gap-1.5'}`}>
+            {isTvMode && hasNextEpisode && (
+              <button
+                type="button"
+                onClick={onNextEpisode}
+                title="Next episode (N)"
+                aria-label="Next episode"
+                className={`inline-flex ${pillBtnClass} items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer`}
+              >
+                <SkipForward className="h-4 w-4" aria-hidden="true" />
+                <span>Next Ep</span>
+              </button>
+            )}
             {isOfflinePlayback && (
               <span className="hidden md:inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300">
                 <Check className="h-3 w-3" aria-hidden="true" />

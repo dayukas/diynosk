@@ -101,6 +101,7 @@ export interface ContinueProgressEntry {
   backdrop?: string;
   episodes: number;
   genres?: string[];
+  originLanguage?: string;
   season: number;
   episode: number;
   provider: PlayerSourceId | '';
@@ -184,6 +185,7 @@ export interface CurrentPlayerTitle {
   backdrop: string;
   episodes: number;
   genres: string[];
+  originLanguage?: string;
   preferOffline?: boolean;
 }
 
