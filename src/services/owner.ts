@@ -11,8 +11,9 @@ export const WAIFU_HELPER_EMAILS: readonly string[] = [
   'mohssineazerty174@gmail.com',
 ];
 
-const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v2';
+const SITE_CONFIG_CACHE_KEY = 'diynosk-site-config-cache-v3';
 const SITE_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000;
+export const WITANIME_DEFAULT_HIDDEN_CUTOFF_MS = Date.UTC(2026, 11, 17, 13, 7, 20);
 
 export const ALL_PLAYER_SERVERS: ReadonlyArray<{
   id: PlayerSourceId;
@@ -136,6 +137,7 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
     ? (raw!.defaultAnimeServer as PlayerSourceId)
     : DEFAULT_SITE_CONFIG.defaultAnimeServer;
 
+  const updatedAtMs = Number(raw?.updatedAtMs) || 0;
   const disabledServers: PlayerSourceId[] = [];
   const seen = new Set<string>();
   for (const s of Array.isArray(raw?.disabledServers) ? raw!.disabledServers : []) {
@@ -145,6 +147,13 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
       disabledServers.push(id as PlayerSourceId);
     }
   }
+  if (updatedAtMs < WITANIME_DEFAULT_HIDDEN_CUTOFF_MS && !seen.has('witanime')) {
+    seen.add('witanime');
+    disabledServers.push('witanime');
+  }
+
+  const effectiveDefaultAnimeServer: PlayerSourceId =
+    seen.has('witanime') && defaultAnimeServer === 'witanime' ? 'arabic' : defaultAnimeServer;
 
   return {
     configId: 'settings',
@@ -153,13 +162,13 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
     announcementTone,
     maintenanceNotice: String(raw?.maintenanceNotice || '').trim().slice(0, 240),
     defaultFilmServer,
-    defaultAnimeServer,
+    defaultAnimeServer: effectiveDefaultAnimeServer,
     disabledServers,
     allowExplicitAnime: raw?.allowExplicitAnime !== false,
     enableEpisodeAlerts: raw?.enableEpisodeAlerts !== false,
     enableTvMode: raw?.enableTvMode !== false,
     updatedBy: String(raw?.updatedBy || '').trim().slice(0, 120),
-    updatedAtMs: Number(raw?.updatedAtMs) || 0,
+    updatedAtMs,
   };
 }
 

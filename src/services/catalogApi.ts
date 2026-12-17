@@ -245,14 +245,226 @@ function normalizeJikan(item: any): MediaItem | null {
   };
 }
 
-export function mergeApiFeedItems(existing: MediaItem[], incoming: MediaItem[]): MediaItem[] {
-  const map = new Map<string, MediaItem>();
-  for (const item of [...(existing || []), ...(incoming || [])]) {
-    if (!item) continue;
-    const key = `${item.kind || ''}:${item.id || item.anilistId || item.title || ''}`;
-    if (!map.has(key)) map.set(key, item);
+export function normalizeCatalogMatchTitle(raw?: string | null): string {
+  return String(raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\b5[\s-]*toubun\b/g, 'go toubun')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function stripAnimeEditionSuffix(normalizedTitle: string): string {
+  return normalizedTitle
+    .replace(/\b(the )?(movie|film|specials?|ova|ona)(\s+\d+)?$/g, '')
+    .trim();
+}
+
+function isTmdbAnimatedEntry(item?: Partial<MediaItem> | null): boolean {
+  if (!item || item.source !== 'TMDB') return false;
+  const genres = Array.isArray(item.genres)
+    ? item.genres.map((g) => String(g || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (genres.includes('animation')) return true;
+  const originLang = String(item.originLanguage || '').trim().toLowerCase();
+  return genres.length === 0 && originLang === 'ja';
+}
+
+function collectNormalizedTitles(item?: Partial<MediaItem> | null): string[] {
+  if (!item) return [];
+  const raw = [item.title, ...(Array.isArray(item.altTitles) ? item.altTitles : [])];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const candidate of raw) {
+    const norm = normalizeCatalogMatchTitle(candidate);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
   }
-  return [...map.values()];
+  return out;
+}
+
+function areCatalogYearsCompatible(aYear?: string, bYear?: string): boolean {
+  const ya = Number.parseInt(String(aYear || ''), 10);
+  const yb = Number.parseInt(String(bYear || ''), 10);
+  if (!Number.isFinite(ya) || !Number.isFinite(yb) || ya <= 0 || yb <= 0) return true;
+  return Math.abs(ya - yb) <= 1;
+}
+
+export function isTmdbAnimeDuplicate(tmdbItem: MediaItem, animeItem: MediaItem): boolean {
+  if (tmdbItem.source !== 'TMDB' || animeItem.kind !== 'Anime') return false;
+  if (!isTmdbAnimatedEntry(tmdbItem)) return false;
+
+  const tmdbTitles = collectNormalizedTitles(tmdbItem);
+  const animeTitles = collectNormalizedTitles(animeItem);
+  if (!tmdbTitles.length || !animeTitles.length) return false;
+
+  const yearsClose = areCatalogYearsCompatible(tmdbItem.year, animeItem.year);
+  for (const t of tmdbTitles) {
+    for (const a of animeTitles) {
+      if (t === a && yearsClose) {
+        return true;
+      }
+    }
+  }
+
+  const tYear = Number.parseInt(String(tmdbItem.year || ''), 10);
+  const aYear = Number.parseInt(String(animeItem.year || ''), 10);
+  if (Number.isFinite(tYear) && Number.isFinite(aYear) && tYear === aYear && tYear > 0) {
+    const aniFmt = String(animeItem.format || '').toUpperCase();
+    const tmdbHasTrailingSymbol = /[*~★☆!]+$/.test(String(tmdbItem.title || '').trim());
+    const tmdbIsSpecialOrFilm = tmdbItem.kind === 'Film' || tmdbHasTrailingSymbol;
+    const aniIsSpecialOrFilm = ['MOVIE', 'SPECIAL', 'OVA', 'ONA'].includes(aniFmt);
+    if (tmdbIsSpecialOrFilm && aniIsSpecialOrFilm) {
+      for (const t of tmdbTitles) {
+        const tBase = stripAnimeEditionSuffix(t);
+        if (tBase.length < 6) continue;
+        for (const a of animeTitles) {
+          const aBase = stripAnimeEditionSuffix(a);
+          if (aBase.length >= 6 && tBase === aBase) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+function mergeAnimeEntryFields(preferred: MediaItem, secondary: MediaItem): MediaItem {
+  const mergedAltTitles = [...new Set([...(preferred.altTitles || []), ...(secondary.altTitles || [])].filter(Boolean))];
+  return {
+    ...preferred,
+    altTitles: mergedAltTitles.length ? mergedAltTitles : preferred.altTitles,
+    backdrop: preferred.backdrop || secondary.backdrop,
+    poster: preferred.poster || secondary.poster,
+    witanimeSlug: preferred.witanimeSlug || secondary.witanimeSlug,
+    witanimeUrl: preferred.witanimeUrl || secondary.witanimeUrl,
+    episodes: preferred.episodes || secondary.episodes,
+  };
+}
+
+export function dedupeMixedCatalogItems(items: MediaItem[]): MediaItem[] {
+  const out: MediaItem[] = [];
+
+  for (const item of items) {
+    if (!item) continue;
+
+    if (item.source === 'WitAnime') {
+      const witNorm = normalizeCatalogMatchTitle(item.title);
+      if (!witNorm) continue;
+
+      let matchedIdx = out.findIndex(
+        (existing) =>
+          existing.kind === 'Anime' &&
+          collectNormalizedTitles(existing).includes(witNorm)
+      );
+
+      if (matchedIdx < 0) {
+        const witFmt = String(item.format || '').toUpperCase();
+        const isEditionEntry =
+          /\b(movie|film|specials?|ova|ona)\b/.test(witNorm) ||
+          ['MOVIE', 'SPECIAL', 'OVA', 'ONA'].includes(witFmt);
+        if (isEditionEntry) {
+          const witBase = stripAnimeEditionSuffix(witNorm);
+          if (witBase.length >= 6) {
+            matchedIdx = out.findIndex((existing) => {
+              if (existing.kind !== 'Anime' || existing.witanimeSlug) return false;
+              const existingFmt = String(existing.format || '').toUpperCase();
+              const existingNorm = normalizeCatalogMatchTitle(existing.title);
+              const existingIsEdition =
+                ['MOVIE', 'SPECIAL', 'OVA', 'ONA'].includes(existingFmt) ||
+                /\b(movie|film|specials?|ova|ona)\b/.test(existingNorm);
+              if (!existingIsEdition) return false;
+              return collectNormalizedTitles(existing).some(
+                (t) => stripAnimeEditionSuffix(t) === witBase
+              );
+            });
+          }
+        }
+      }
+
+      if (matchedIdx >= 0) {
+        out[matchedIdx] = mergeAnimeEntryFields(out[matchedIdx], item);
+      } else {
+        out.push(item);
+      }
+      continue;
+    }
+
+    if (item.kind === 'Anime') {
+      const itemNorm = normalizeCatalogMatchTitle(item.title);
+      const sameAnimeIdx = out.findIndex((existing) => {
+        if (existing.kind !== 'Anime') return false;
+        if (item.anilistId && existing.anilistId && String(item.anilistId) === String(existing.anilistId)) {
+          return true;
+        }
+        return itemNorm.length > 0 && normalizeCatalogMatchTitle(existing.title) === itemNorm && areCatalogYearsCompatible(existing.year, item.year);
+      });
+
+      if (sameAnimeIdx >= 0) {
+        const existing = out[sameAnimeIdx];
+        const preferIncoming =
+          item.source === 'AniList' && existing.source !== 'AniList';
+        out[sameAnimeIdx] = preferIncoming
+          ? mergeAnimeEntryFields(item, existing)
+          : mergeAnimeEntryFields(existing, item);
+        continue;
+      }
+
+      let replacedSlot = -1;
+      for (let i = out.length - 1; i >= 0; i--) {
+        if (out[i].source === 'TMDB' && isTmdbAnimeDuplicate(out[i], item)) {
+          if (replacedSlot < 0) {
+            replacedSlot = i;
+          } else {
+            out.splice(i, 1);
+            if (replacedSlot > i) replacedSlot--;
+          }
+        }
+      }
+
+      if (replacedSlot >= 0) {
+        out[replacedSlot] = mergeAnimeEntryFields(item, out[replacedSlot]);
+      } else {
+        out.push(item);
+      }
+      continue;
+    }
+
+    if (item.source === 'TMDB') {
+      const dupAnimeIdx = out.findIndex(
+        (existing) => existing.kind === 'Anime' && isTmdbAnimeDuplicate(item, existing)
+      );
+      if (dupAnimeIdx >= 0) {
+        if (!out[dupAnimeIdx].backdrop && item.backdrop) {
+          out[dupAnimeIdx] = { ...out[dupAnimeIdx], backdrop: item.backdrop };
+        }
+        continue;
+      }
+    }
+
+    const itemKeyId = String(item.id || item.apiId || '').trim();
+    const itemNorm = normalizeCatalogMatchTitle(item.title);
+    const alreadyExists = out.some((existing) => {
+      if (existing.kind !== item.kind) return false;
+      const existingId = String(existing.id || existing.apiId || '').trim();
+      if (itemKeyId && existingId && itemKeyId === existingId) return true;
+      return itemNorm.length > 0 && normalizeCatalogMatchTitle(existing.title) === itemNorm && existing.year === item.year;
+    });
+    if (!alreadyExists) {
+      out.push(item);
+    }
+  }
+
+  return out;
+}
+
+export function mergeApiFeedItems(existing: MediaItem[], incoming: MediaItem[]): MediaItem[] {
+  return dedupeMixedCatalogItems([...(existing || []), ...(incoming || [])]);
 }
 
 export function getCategoryFeedPageState(kind: BrowseFeedKind): FeedPageState {
@@ -1634,7 +1846,7 @@ export async function searchCatalog(
   const typeFilter = ['Film', 'Series', 'Anime'].includes(filter) ? filter : 'All';
   const wantsTMDB = typeFilter !== 'Anime';
   const wantsAnime = typeFilter === 'All' || typeFilter === 'Anime';
-  const includeWitAnime = options?.includeWitAnime !== false;
+  const includeWitAnime = options?.includeWitAnime === true;
 
   const tmdbPromise = wantsTMDB
     ? searchTMDB(query, typeFilter, signal)
@@ -1659,36 +1871,7 @@ export async function searchCatalog(
 
   const [tmdb, anime, witanimeItems] = await Promise.all([tmdbPromise, animePromise, witanimePromise]);
 
-  const rawItems = [...tmdb.items, ...anime.items, ...witanimeItems];
-  const unique = new Map<string, MediaItem>();
-  for (const item of rawItems) {
-    const key = `${item.kind}:${item.title
-      .normalize('NFKD')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim()}`;
-    const prev = unique.get(key);
-    if (!prev) {
-      unique.set(key, item);
-      continue;
-    }
-    if (item.source === 'WitAnime' && prev.kind === 'Anime') {
-      unique.set(key, {
-        ...prev,
-        witanimeSlug: prev.witanimeSlug || item.witanimeSlug,
-        witanimeUrl: prev.witanimeUrl || item.witanimeUrl,
-        episodes: prev.episodes || item.episodes,
-      });
-    } else if (item.source === 'AniList' || (item.source === 'Jikan' && prev.source !== 'AniList')) {
-      unique.set(key, {
-        ...item,
-        witanimeSlug: item.witanimeSlug || prev.witanimeSlug,
-        witanimeUrl: item.witanimeUrl || prev.witanimeUrl,
-      });
-    }
-  }
-
-  let items = [...unique.values()];
+  let items = dedupeMixedCatalogItems([...tmdb.items, ...anime.items, ...witanimeItems]);
   if (['Mystery', 'Sci-Fi', 'Drama'].includes(filter)) {
     items = items.filter((item) => item.genres.some((g) => g.toLowerCase() === filter.toLowerCase()));
   }

@@ -65,6 +65,7 @@ type TVTab = 'home' | 'movies' | 'series' | 'anime' | 'library' | 'search';
 interface TVModeOverlayProps {
   open: boolean;
   suspended?: boolean;
+  includeWitAnime?: boolean;
   user?: User | null;
   authBusy?: boolean;
   continueEntries: ContinueProgressEntry[];
@@ -487,6 +488,7 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
 export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   open,
   suspended = false,
+  includeWitAnime = false,
   user = null,
   authBusy = false,
   continueEntries,
@@ -878,7 +880,9 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
     setTvSearchLoading(true);
     const timer = window.setTimeout(async () => {
       try {
-        const { items } = await searchCatalog(q, tvSearchType, controller.signal);
+        const { items } = await searchCatalog(q, tvSearchType, controller.signal, {
+          includeWitAnime,
+        });
         if (!controller.signal.aborted) {
           setTvSearchResults(items.slice(0, 24));
         }
@@ -895,7 +899,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [isVisible, activeTab, tvQuery, tvSearchType]);
+  }, [isVisible, activeTab, tvQuery, tvSearchType, includeWitAnime]);
 
   if (!open) return null;
 

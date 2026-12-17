@@ -414,3 +414,245 @@ test('fetchArabicAnimeSources and fetchDirectStreams fall back cleanly to https:
   }
 });
 
+test('sanitizeSiteConfig hides WitAnime on pre-cutoff legacy docs while preserving post-cutoff owner toggles', async () => {
+  const { sanitizeSiteConfig, WITANIME_DEFAULT_HIDDEN_CUTOFF_MS } = await import('./owner');
+
+  const legacy = sanitizeSiteConfig({
+    defaultAnimeServer: 'witanime',
+    disabledServers: [],
+    updatedAtMs: WITANIME_DEFAULT_HIDDEN_CUTOFF_MS - 60_000,
+  });
+  assert.ok(legacy.disabledServers.includes('witanime'));
+  assert.equal(legacy.defaultAnimeServer, 'arabic');
+
+  const missingTimestamp = sanitizeSiteConfig({
+    disabledServers: [],
+  });
+  assert.ok(missingTimestamp.disabledServers.includes('witanime'));
+
+  const postCutoffOwnerEnable = sanitizeSiteConfig({
+    defaultAnimeServer: 'witanime',
+    disabledServers: [],
+    updatedAtMs: WITANIME_DEFAULT_HIDDEN_CUTOFF_MS + 10_000,
+  });
+  assert.ok(!postCutoffOwnerEnable.disabledServers.includes('witanime'));
+  assert.equal(postCutoffOwnerEnable.defaultAnimeServer, 'witanime');
+});
+
+test('searchCatalog hides WitAnime by default, collapses TMDB+AniList anime duplicates, preserves live-action remakes, and merges WitAnime altTitles when enabled', async () => {
+  const { searchCatalog, isTmdbAnimeDuplicate } = await import('./catalogApi');
+  const prevFetch = globalThis.fetch;
+  let witCalls = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://api.themoviedb.org/3/search/multi')) {
+      return Response.json({
+        results: [
+          {
+            id: 83095,
+            media_type: 'tv',
+            name: 'The Quintessential Quintuplets',
+            first_air_date: '2019-01-10',
+            genre_ids: [16, 35],
+            original_language: 'ja',
+            poster_path: '/qq19.jpg',
+            vote_average: 8.4,
+          },
+          {
+            id: 810693,
+            media_type: 'movie',
+            title: 'The Quintessential Quintuplets Movie',
+            release_date: '2022-05-20',
+            genre_ids: [16, 35],
+            original_language: 'ja',
+            poster_path: '/qq22.jpg',
+            vote_average: 8.3,
+          },
+          {
+            id: 1322481,
+            media_type: 'movie',
+            title: 'The Quintessential Quintuplets *',
+            release_date: '2024-09-20',
+            genre_ids: [16, 35],
+            original_language: 'ja',
+            poster_path: '/qq24.jpg',
+            vote_average: 7.7,
+          },
+          {
+            id: 1400000,
+            media_type: 'movie',
+            title: 'The Quintessential Quintuplets 5th Anniversary Concert',
+            release_date: '2025-01-01',
+            genre_ids: [10402],
+            original_language: 'ja',
+            poster_path: '/qq25.jpg',
+          },
+        ],
+      });
+    }
+    if (url === 'https://graphql.anilist.co') {
+      return Response.json({
+        data: {
+          Page: {
+            media: [
+              {
+                id: 103572,
+                idMal: 38101,
+                format: 'TV',
+                isAdult: false,
+                startDate: { year: 2019 },
+                averageScore: 75,
+                genres: ['Comedy', 'Romance'],
+                episodes: 12,
+                title: {
+                  english: 'The Quintessential Quintuplets',
+                  romaji: 'Go-toubun no Hanayome',
+                },
+                coverImage: { large: 'https://s4.anilist.co/qq19.jpg' },
+              },
+              {
+                id: 109261,
+                idMal: 39783,
+                format: 'TV',
+                isAdult: false,
+                startDate: { year: 2021 },
+                averageScore: 79,
+                genres: ['Comedy'],
+                episodes: 12,
+                title: {
+                  english: 'The Quintessential Quintuplets 2',
+                  romaji: 'Go-toubun no Hanayome ∬',
+                },
+                coverImage: { large: 'https://s4.anilist.co/qq21.jpg' },
+              },
+              {
+                id: 131520,
+                idMal: 48548,
+                format: 'MOVIE',
+                isAdult: false,
+                startDate: { year: 2022 },
+                averageScore: 78,
+                genres: ['Comedy'],
+                episodes: 1,
+                title: {
+                  english: 'The Quintessential Quintuplets Movie',
+                  romaji: 'Eiga Go-toubun no Hanayome',
+                },
+                coverImage: { large: 'https://s4.anilist.co/qq22.jpg' },
+              },
+              {
+                id: 163327,
+                idMal: 54915,
+                format: 'SPECIAL',
+                isAdult: false,
+                startDate: { year: 2023 },
+                averageScore: 79,
+                genres: ['Drama'],
+                episodes: 2,
+                title: {
+                  english: 'The Quintessential Quintuplets Specials',
+                  romaji: 'Go-toubun no Hanayome∽',
+                },
+                coverImage: { large: 'https://s4.anilist.co/qq23.jpg' },
+              },
+              {
+                id: 177191,
+                idMal: 58755,
+                format: 'SPECIAL',
+                isAdult: false,
+                startDate: { year: 2024 },
+                averageScore: 76,
+                genres: ['Comedy'],
+                episodes: 2,
+                title: {
+                  english: 'The Quintessential Quintuplets Specials 2',
+                  romaji: 'Go-toubun no Hanayome＊',
+                },
+                coverImage: { large: 'https://s4.anilist.co/qq24.jpg' },
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (url.startsWith('/api/witanime/catalog')) {
+      witCalls++;
+      return Response.json({
+        items: [
+          { slug: 'go-toubun-no-hanayome', title: 'Go-toubun no Hanayome', poster: '', url: 'https://witanime.org/anime/go-toubun-no-hanayome/', format: 'TV', rating: '8.1' },
+          { slug: 'go-toubun-no-hanayome-specials', title: 'Go-toubun no Hanayome~ Specials', poster: '', url: 'https://witanime.org/anime/go-toubun-no-hanayome-specials/', format: 'Special', rating: '8.4' },
+          { slug: '5-toubun-no-hanayome-special', title: '5-toubun no Hanayome Special', poster: '', url: 'https://witanime.org/anime/5-toubun-no-hanayome-special/', format: 'Special', rating: '8.4' },
+        ],
+        source: 'WitAnime',
+        page: 1,
+        query: 'The Quintessential Quintuplets',
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1) Default visitor search: WitAnime omitted, TMDB+AniList duplicates collapsed into 6 clean cards
+    const visitorSearch = await searchCatalog('The Quintessential Quintuplets', 'All');
+    assert.equal(witCalls, 0);
+    assert.ok(!visitorSearch.providerSummary.includes('WitAnime'));
+    assert.equal(visitorSearch.items.length, 6);
+    assert.deepEqual(
+      visitorSearch.items.map((i) => `${i.kind}:${i.title}`),
+      [
+        'Anime:The Quintessential Quintuplets',
+        'Anime:The Quintessential Quintuplets Movie',
+        'Anime:The Quintessential Quintuplets Specials 2',
+        'Film:The Quintessential Quintuplets 5th Anniversary Concert',
+        'Anime:The Quintessential Quintuplets 2',
+        'Anime:The Quintessential Quintuplets Specials',
+      ]
+    );
+
+    // 2) Owner search with WitAnime enabled: Romaji WitAnime hits attach slugs to AniList cards instead of duplicating
+    const ownerSearch = await searchCatalog('The Quintessential Quintuplets', 'All', undefined, {
+      includeWitAnime: true,
+    });
+    assert.equal(witCalls, 1);
+    assert.equal(ownerSearch.items.length, 6);
+    assert.equal(ownerSearch.items[0]?.witanimeSlug, 'go-toubun-no-hanayome');
+
+    // 3) Live-action TMDB remakes (non-Animation) are never treated as Anime duplicates
+    assert.equal(
+      isTmdbAnimeDuplicate(
+        {
+          id: 111110,
+          title: 'One Piece',
+          kind: 'Series',
+          source: 'TMDB',
+          year: '2023',
+          rating: '8.2',
+          overview: '',
+          poster: '',
+          backdrop: '',
+          genres: ['Action', 'Adventure', 'Sci-Fi'],
+          originLanguage: 'en',
+        },
+        {
+          id: 21,
+          anilistId: 21,
+          title: 'One Piece',
+          altTitles: ['One Piece'],
+          kind: 'Anime',
+          source: 'AniList',
+          year: '1999',
+          rating: '8.7',
+          overview: '',
+          poster: '',
+          backdrop: '',
+          genres: ['Action'],
+          originLanguage: 'ja',
+        }
+      ),
+      false
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

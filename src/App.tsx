@@ -4,6 +4,7 @@ import type { User } from 'firebase/auth';
 import {
   ORIGIN_LANGUAGE_OPTIONS,
   STUDIO_ORIGIN_HUBS,
+  dedupeMixedCatalogItems,
   fetchCategoryFeed,
   fetchCategoryNewUploads,
   fetchDiscoverHub,
@@ -673,18 +674,14 @@ export default function App() {
     const groups = [films, topRatedPicks, series, airingPicks, anime, upcomingPicks];
     const maxLen = Math.max(...groups.map((g) => g.length), 0);
     const out: MediaItem[] = [];
-    const seen = new Set<string>();
     for (let i = 0; i < maxLen; i++) {
       for (const g of groups) {
         const item = g[i];
         if (!item || !(item.backdrop || item.poster)) continue;
-        const key = `${item.kind}:${item.title.toLowerCase().trim()}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
         out.push(item);
       }
     }
-    return out.slice(0, 24);
+    return dedupeMixedCatalogItems(out).slice(0, 24);
   }, [tmdbItems, animeItems, topRatedItems, newAndAiringItems, upcomingItems]);
 
   // Combined catalogue for browsing & filtering
@@ -4309,6 +4306,7 @@ export default function App() {
           <TVModeOverlay
             open={tvOverlayOpen}
             suspended={viewMode !== 'home'}
+            includeWitAnime={isWitAnimeEnabled}
             user={user}
             authBusy={authBusy}
             continueEntries={continueEntries}
