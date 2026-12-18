@@ -10,6 +10,7 @@ import type {
   TMDBEpisode,
   TMDBSeason,
 } from '../types/media';
+import { isForeignArabicSlug } from './playerProviders';
 
 const TMDB_API_KEY = 'ac1271906b48afb25efe70114396f54a';
 const JIKAN_BASE_URL = '';
@@ -50,9 +51,20 @@ let explicitAnimeCache: MediaItem[] | null = null;
 let explicitAnimePageState: FeedPageState | null = null;
 
 const animeEpisodeCache = new Map<string, number>();
+const animeEpisodeMetaCache = new Map<string, Record<number, AnimeEpisodeMeta>>();
+const MAX_ANIME_EP_META_CACHE = 40;
 const tmdbSeasonCache = new Map<string, TMDBSeason[]>();
 const tmdbEpisodeCache = new Map<string, TMDBEpisode[]>();
 const detailExtrasCache = new Map<string, DetailExtras>();
+
+export interface AnimeEpisodeMeta {
+  episode: number;
+  title: string;
+  image: string;
+  runtime: number;
+  airDate?: string;
+  overview?: string;
+}
 
 async function apiJSON<T = any>(url: string, options: RequestInit = {}, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { ...options, signal });
@@ -1294,7 +1306,7 @@ function witSourcesStorageKey(slugOrTitleKey: string, episode: number, track: 's
 function isContaminatedWitPayload(res: Partial<WitAnimeStreamResult> | null | undefined): boolean {
   if (!res) return false;
   const slugLower = typeof res.slug === 'string' ? res.slug.trim().toLowerCase() : '';
-  if (slugLower.startsWith('a4u--') || slugLower.startsWith('risto--')) {
+  if (isForeignArabicSlug(slugLower)) {
     return true;
   }
   const watchLower = typeof res.watchUrl === 'string' ? res.watchUrl.toLowerCase() : '';
@@ -1363,10 +1375,6 @@ export async function fetchWitAnimeSources(
   const episode = Math.max(1, Number(opts.episode) || 1);
   const track = opts.track === 'dub' ? 'dub' : 'sub';
   const rawIncomingSlug = String(opts.slug || '').trim();
-  const isForeignArabicSlug = (s: string) => {
-    const low = s.toLowerCase();
-    return low.startsWith('a4u--') || low.startsWith('risto--');
-  };
   const cleanSlug = isForeignArabicSlug(rawIncomingSlug) ? '' : rawIncomingSlug;
   const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
   const slugStorageKey = titleNorm
@@ -1496,12 +1504,7 @@ export async function fetchWitAnimeSources(
         result = relayRes;
         break;
       }
-      if (
-        !result.slug &&
-        relayRes?.slug &&
-        !relayRes.slug.toLowerCase().startsWith('a4u--') &&
-        !relayRes.slug.toLowerCase().startsWith('risto--')
-      ) {
+      if (!result.slug && relayRes?.slug && !isForeignArabicSlug(relayRes.slug)) {
         result = { ...result, slug: relayRes.slug };
       }
     }
@@ -1547,10 +1550,9 @@ export async function fetchWitAnimeSources(
         './witanimeNativeBridge'
       );
       if (hasWitAnimeNativeBridge()) {
-        const nativeCandidateSlug =
-          (mappedSlug || cleanSlug).startsWith('a4u--') || (mappedSlug || cleanSlug).startsWith('risto--')
-            ? ''
-            : mappedSlug || cleanSlug;
+        const nativeCandidateSlug = isForeignArabicSlug(mappedSlug || cleanSlug)
+          ? ''
+          : mappedSlug || cleanSlug;
         const nativeRes = await resolveWitAnimeViaNativeBridge({
           slug: nativeCandidateSlug,
           title: opts.title,
@@ -1577,12 +1579,7 @@ export async function fetchWitAnimeSources(
     }
   }
 
-  if (
-    result.slug &&
-    !result.slug.toLowerCase().startsWith('a4u--') &&
-    !result.slug.toLowerCase().startsWith('risto--') &&
-    slugStorageKey
-  ) {
+  if (result.slug && !isForeignArabicSlug(result.slug) && slugStorageKey) {
     writePersistentWitStorage(slugStorageKey, result.slug);
   }
 
@@ -1989,6 +1986,120 @@ export async function fetchAnimeReleasedCount(
   }
 
   throw new Error('AniList ID is unavailable');
+}
+
+function cleanAnimeEpisodeTitle(raw: string): string {
+  return String(raw || '')
+    .replace(/`/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeEpisodeImageUrl(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('https://')) return s;
+  if (s.startsWith('http://')) return `https://${s.slice(7)}`;
+  return '';
+}
+
+function parseStreamingEpisodeNumber(rawTitle: string): { episode: number; title: string } | null {
+  const cleaned = cleanAnimeEpisodeTitle(rawTitle);
+  const m = cleaned.match(/^(?:episode|ep\.?)\s*(\d+)(?:\s*[-:–—]\s*(.*))?$/i);
+  if (!m) return null;
+  const ep = Number(m[1]);
+  if (!Number.isFinite(ep) || ep <= 0) return null;
+  return { episode: ep, title: (m[2] || '').trim() };
+}
+
+export async function fetchAnimeEpisodeMetadata(
+  anilistId: string,
+  signal?: AbortSignal
+): Promise<Record<number, AnimeEpisodeMeta>> {
+  const cleanId = String(anilistId || '').trim();
+  if (!/^\d+$/.test(cleanId)) return {};
+  if (animeEpisodeMetaCache.has(cleanId)) {
+    return animeEpisodeMetaCache.get(cleanId)!;
+  }
+
+  const out: Record<number, AnimeEpisodeMeta> = {};
+
+  try {
+    const aniZip = await apiJSON<any>(
+      `https://api.ani.zip/mappings?anilist_id=${encodeURIComponent(cleanId)}`,
+      { headers: { Accept: 'application/json' } },
+      signal
+    );
+    const episodesObj = aniZip?.episodes;
+    if (episodesObj && typeof episodesObj === 'object') {
+      for (const [key, rawEp] of Object.entries(episodesObj)) {
+        if (!/^\d+$/.test(key)) continue;
+        const epNum = Number(key);
+        if (!Number.isFinite(epNum) || epNum <= 0) continue;
+        const ep = rawEp as any;
+        const rawTitle =
+          ep?.title?.en ||
+          ep?.title?.['x-jat'] ||
+          ep?.title?.ja ||
+          (typeof ep?.title === 'string' ? ep.title : '');
+        const image = normalizeEpisodeImageUrl(ep?.image || '');
+        const title = cleanAnimeEpisodeTitle(rawTitle);
+        const runtime = Math.max(0, Number(ep?.runtime) || Number(ep?.length) || 0);
+        const overview = typeof ep?.overview === 'string' ? ep.overview.trim() : undefined;
+        const airDate = typeof ep?.airDate === 'string' ? ep.airDate.trim() : undefined;
+        if (title || image || runtime > 0) {
+          out[epNum] = { episode: epNum, title, image, runtime, airDate, overview };
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  const hasImages = Object.values(out).some((e) => Boolean(e.image));
+  if (!hasImages) {
+    try {
+      const query = 'query ($id:Int!) { Media(id:$id,type:ANIME) { streamingEpisodes { title thumbnail } } }';
+      const data = await apiJSON<any>(
+        'https://graphql.anilist.co',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query, variables: { id: Number(cleanId) } }),
+        },
+        signal
+      );
+      const list: any[] = data?.data?.Media?.streamingEpisodes || [];
+      for (const item of list) {
+        const parsed = parseStreamingEpisodeNumber(item?.title || '');
+        if (!parsed) continue;
+        const thumb = normalizeEpisodeImageUrl(item?.thumbnail || '');
+        const existing = out[parsed.episode];
+        if (!existing) {
+          out[parsed.episode] = {
+            episode: parsed.episode,
+            title: parsed.title,
+            image: thumb,
+            runtime: 0,
+          };
+        } else {
+          if (!existing.image && thumb) existing.image = thumb;
+          if (!existing.title && parsed.title) existing.title = parsed.title;
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  if (Object.keys(out).length > 0) {
+    if (animeEpisodeMetaCache.size >= MAX_ANIME_EP_META_CACHE) {
+      const oldestKey = animeEpisodeMetaCache.keys().next().value;
+      if (oldestKey) animeEpisodeMetaCache.delete(oldestKey);
+    }
+    animeEpisodeMetaCache.set(cleanId, out);
+  }
+  return out;
 }
 
 export async function fetchTMDBSeasons(apiId: string, signal?: AbortSignal): Promise<TMDBSeason[]> {

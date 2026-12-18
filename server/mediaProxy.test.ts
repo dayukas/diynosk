@@ -28,6 +28,7 @@ test('isSafeMediaProxyUrl allows public HTTPS video URLs and rejects private/loo
 
 test('isAllowedMediaContentType blocks HTML error pages and permits video/HLS types and disguised segments', () => {
   assert.equal(isAllowedMediaContentType('video/mp4', 'https://cdn.example.com/a.mp4'), true);
+  assert.equal(isAllowedMediaContentType('application/mp4', 'https://cdn.example.com/stream'), true);
   assert.equal(isAllowedMediaContentType('application/vnd.apple.mpegurl', 'https://cdn.example.com/master.m3u8'), true);
   assert.equal(isAllowedMediaContentType('application/octet-stream', 'https://cdn.example.com/seg0.ts'), true);
   assert.equal(isAllowedMediaContentType('image/png', 'https://cdn.example.com/seg-1.png', 'vidrock'), true);

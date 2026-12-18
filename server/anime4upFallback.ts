@@ -131,9 +131,17 @@ function isDisallowedHost(hostname: string): boolean {
   return false;
 }
 
-function hostIsPrivateIp(h: string): boolean {
+function hostIsPrivateIp(rawHost: string): boolean {
+  const h = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
   if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h)) return true;
   if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true;
+  if (h === '::1' || h === '::' || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
+  if (h.startsWith('::ffff:')) {
+    const mapped = h.slice(7);
+    if (mapped.includes('.')) return hostIsPrivateIp(mapped);
+    return true;
+  }
   return false;
 }
 
@@ -288,8 +296,30 @@ export async function verifyPlayableStreamUrl(
     const res = await fetchWithTimeout(clean, { headers }, 4500);
     const ct = String(res.headers.get('content-type') || '').toLowerCase();
     if (expectedKind === 'hls') {
-      const txt = res.ok ? await res.text().catch(() => '') : '';
-      return res.ok && !ct.includes('text/html') && txt.includes('#EXTM3U');
+      if (!res.ok || ct.includes('text/html')) {
+        await res.body?.cancel().catch(() => {});
+        return false;
+      }
+      const reader = res.body?.getReader();
+      if (!reader) return false;
+      let combined = '';
+      const decoder = new TextDecoder('utf-8');
+      try {
+        while (combined.length < 65536) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) combined += decoder.decode(value, { stream: true });
+          if (combined.includes('#EXTM3U')) {
+            await reader.cancel().catch(() => {});
+            return true;
+          }
+        }
+        await reader.cancel().catch(() => {});
+      } catch {
+        await reader.cancel().catch(() => {});
+        return false;
+      }
+      return combined.includes('#EXTM3U');
     }
     try {
       await res.body?.cancel();
@@ -980,7 +1010,7 @@ function normalizeA4uImage(raw: string): string {
       h !== 'localhost' &&
       !h.endsWith('.local') &&
       !h.endsWith('.internal') &&
-      !/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)
+      !hostIsPrivateIp(h)
     ) {
       return u.href;
     }
@@ -1094,7 +1124,7 @@ export interface Anime4upServerCandidate {
   priority: number;
 }
 
-function canonicalA4uHost(rawName: string): { key: string; label: string; priority: number; blocked: boolean } {
+export function canonicalA4uHost(rawName: string): { key: string; label: string; priority: number; blocked: boolean } {
   const lower = String(rawName || '').trim().toLowerCase();
   if (!lower) return { key: 'other', label: 'Mirror', priority: 30, blocked: false };
   // anime4up1/2 enforce frame-ancestors 'self'; 4shared and sibnet fail in external embeds
@@ -1111,8 +1141,23 @@ function canonicalA4uHost(rawName: string): { key: string; label: string; priori
     };
   }
   if (lower.includes('uqload')) return { key: 'uqload', label: 'Uqload', priority: 95, blocked: false };
+  if (lower.includes('lulustream') || lower.includes('luluvdo') || lower.includes('luplaylu') || lower.includes('lulu')) {
+    return { key: 'lulustream', label: 'LuluStream', priority: 94, blocked: false };
+  }
   if (lower.includes('vidmoly')) return { key: 'vidmoly', label: 'Vidmoly', priority: 93, blocked: false };
+  if (
+    lower.includes('streamwish') ||
+    lower.includes('earnvids') ||
+    lower.includes('vidhide') ||
+    lower.includes('filelions') ||
+    lower.includes('wish')
+  ) {
+    return { key: 'streamwish', label: rawName.trim() || 'StreamWish', priority: 92, blocked: false };
+  }
   if (lower.includes('sendvid')) return { key: 'sendvid', label: 'Sendvid', priority: 91, blocked: false };
+  if (lower.includes('mixdrop') || lower.includes('mxdrop') || lower.includes('m1xdrop')) {
+    return { key: 'mixdrop', label: 'MixDrop', priority: 90, blocked: false };
+  }
   if (lower.includes('mp4upload')) return { key: 'mp4upload', label: 'Mp4upload', priority: 89, blocked: false };
   if (lower.includes('mega')) return { key: 'mega', label: 'Mega', priority: 87, blocked: false };
   if (lower.includes('mail')) return { key: 'mail', label: 'Mail.ru', priority: 85, blocked: false };
@@ -1121,7 +1166,6 @@ function canonicalA4uHost(rawName: string): { key: string; label: string; priori
   if (lower === 'vk' || lower.includes('vk.com')) return { key: 'vk', label: 'VK', priority: 76, blocked: false };
   if (lower === 'ok' || lower.includes('ok.ru')) return { key: 'ok', label: 'OK.ru', priority: 74, blocked: false };
   if (lower.includes('videa')) return { key: 'videa', label: 'Videa', priority: 68, blocked: false };
-  if (lower.includes('streamwish') || lower.includes('wish')) return { key: 'streamwish', label: 'StreamWish', priority: 66, blocked: false };
   if (lower.includes('filemoon')) return { key: 'filemoon', label: 'Filemoon', priority: 64, blocked: false };
   if (lower.includes('voe')) return { key: 'voe', label: 'Voe', priority: 62, blocked: false };
   if (lower.includes('dood') || lower.includes('playmogo')) return { key: 'doodstream', label: 'DoodStream', priority: 60, blocked: false };
@@ -1535,7 +1579,8 @@ export async function resolveAnime4upFallbackSources(
 
   for (const cand of targets) {
     const mirrorCacheKey = `${epCacheKey}::${cand.id}`;
-    if (!opts.refresh && resolvedMirrorCache.get(`${epCacheKey}::dead::${cand.id}`)?.expiresAt! > Date.now()) {
+    const deadEntry = resolvedMirrorCache.get(`${epCacheKey}::dead::${cand.id}`);
+    if (!opts.refresh && (deadEntry?.expiresAt ?? 0) > Date.now()) {
       deadMirrorIds.add(cand.id);
       continue;
     }
@@ -1654,7 +1699,7 @@ export async function resolveAnime4upFallbackSources(
             cleanSources.push(...directStreams);
           }
           seenHosts.add(cand.hostKey);
-          if (exactPreferred) break;
+          if (exactPreferred || cleanSources.length >= limit) break;
           continue;
         }
 
@@ -1723,6 +1768,52 @@ export async function resolveAnime4upFallbackSources(
             id: cand.id,
             label: `${cand.label} Direct`,
             url: vm.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+        }
+      } else if (cand.hostKey === 'lulustream') {
+        const luluHls = await extractLuluStreamHls(playUrl);
+        if (luluHls) {
+          resolved = {
+            id: cand.id,
+            label: `${cand.label} Direct`,
+            url: buildMediaProxyPath(luluHls, { ref: 'lulustream', fmt: 'hls' }),
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+        }
+      } else if (cand.hostKey === 'streamwish') {
+        const ev = await extractEarnVidsStreamWishHls(playUrl);
+        if (ev.dead) {
+          markDead(cand.id);
+          continue;
+        }
+        if (ev.directUrl) {
+          resolved = {
+            id: cand.id,
+            label: `${cand.label} Direct`,
+            url: ev.directUrl,
+            quality: cand.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+        }
+      } else if (cand.hostKey === 'mixdrop') {
+        const mdMp4 = await extractMixDropMp4(playUrl);
+        if (mdMp4) {
+          resolved = {
+            id: cand.id,
+            label: `${cand.label} MP4`,
+            url: buildMediaProxyPath(mdMp4, { ref: 'mixdrop', fmt: 'mp4' }),
             quality: cand.quality,
             mediaType: 'video',
             referrerPolicy: 'no-referrer',
@@ -1866,8 +1957,22 @@ function canonicalRistoHost(rawUrl: string): { id: string; hostKey: string; labe
   }
   if (host.includes('megamax')) return { id: 'megamax', hostKey: 'megamax', label: 'MegaMax', quality: 'FHD', priority: 100 };
   if (host.includes('uqload')) return { id: 'uqload', hostKey: 'uqload', label: 'Uqload', quality: 'HD', priority: 95 };
+  if (host.includes('lulustream') || host.includes('luluvdo') || host.includes('luplaylu')) {
+    return { id: 'lulustream', hostKey: 'lulustream', label: 'LuluStream', quality: 'HD', priority: 94 };
+  }
   if (host.includes('vidmoly')) return { id: 'vidmoly', hostKey: 'vidmoly', label: 'Vidmoly', quality: 'FHD', priority: 93 };
+  if (
+    host.includes('streamwish') ||
+    host.includes('earnvids') ||
+    host.includes('vidhide') ||
+    host.includes('filelions')
+  ) {
+    return { id: 'streamwish', hostKey: 'streamwish', label: 'StreamWish', quality: 'HD', priority: 92 };
+  }
   if (host.includes('sendvid')) return { id: 'sendvid', hostKey: 'sendvid', label: 'Sendvid', quality: 'HD', priority: 91 };
+  if (host.includes('mixdrop') || host.includes('mxdrop') || host.includes('m1xdrop')) {
+    return { id: 'mixdrop', hostKey: 'mixdrop', label: 'MixDrop', quality: 'HD', priority: 90 };
+  }
   if (host.includes('mp4upload')) return { id: 'mp4upload', hostKey: 'mp4upload', label: 'Mp4upload', quality: 'HD', priority: 89 };
   if (host.includes('mega.nz')) return { id: 'mega', hostKey: 'mega', label: 'Mega', quality: 'FHD', priority: 97 };
   if (host.includes('mail.ru')) return { id: 'mail', hostKey: 'mail', label: 'Mail.ru', quality: 'HD', priority: 85 };
@@ -1877,7 +1982,6 @@ function canonicalRistoHost(rawUrl: string): { id: string; hostKey: string; labe
   if (host.includes('turbovid')) return { id: 'turbovid', hostKey: 'turbovid', label: 'TurboVid', quality: 'HD', priority: 72 };
   if (host.includes('hgcloud')) return { id: 'hgcloud', hostKey: 'hgcloud', label: 'HGCloud', quality: 'HD', priority: 70 };
   if (host.includes('videa')) return { id: 'videa', hostKey: 'videa', label: 'Videa', quality: 'HD', priority: 68 };
-  if (host.includes('streamwish')) return { id: 'streamwish', hostKey: 'streamwish', label: 'StreamWish', quality: 'HD', priority: 66 };
   if (host.includes('filemoon')) return { id: 'filemoon', hostKey: 'filemoon', label: 'Filemoon', quality: 'HD', priority: 64 };
   if (host.includes('voe.')) return { id: 'voe', hostKey: 'voe', label: 'Voe', quality: 'HD', priority: 62 };
   if (host.includes('dood')) return { id: 'dood', hostKey: 'dood', label: 'Dood', quality: 'HD', priority: 60 };
@@ -2039,6 +2143,7 @@ async function resolveRistoAnimeFallbackSources(
     .filter(Boolean);
 
   let ristoSeg = rawSlug.startsWith('risto--') ? rawSlug.slice(7) : '';
+  let matchedRistoUrl = '';
 
   if (!ristoSeg && titles.length > 0) {
     const queries = helpers.buildSearchQueries(titles);
@@ -2061,6 +2166,7 @@ async function resolveRistoAnimeFallbackSources(
         const picked = helpers.pickBestCandidate([...candMap.values()], titles, opts.format);
         if (picked.startsWith('risto--')) {
           ristoSeg = picked.slice(7);
+          matchedRistoUrl = candMap.get(picked)?.entry.url || '';
           break;
         }
       }
@@ -2080,23 +2186,45 @@ async function resolveRistoAnimeFallbackSources(
         if (res?.ok) {
           addEntries(parseRistoSearchHtml(await res.text()), queries.length);
           const picked = helpers.pickBestCandidate([...candMap.values()], [...titles, ...aniTitles], opts.format);
-          if (picked.startsWith('risto--')) ristoSeg = picked.slice(7);
+          if (picked.startsWith('risto--')) {
+            ristoSeg = picked.slice(7);
+            matchedRistoUrl = candMap.get(picked)?.entry.url || '';
+          }
         }
       }
     }
 
     if (!ristoSeg && candMap.size > 0) {
       const picked = helpers.pickBestCandidate([...candMap.values()], titles, opts.format);
-      if (picked.startsWith('risto--')) ristoSeg = picked.slice(7);
+      if (picked.startsWith('risto--')) {
+        ristoSeg = picked.slice(7);
+        matchedRistoUrl = candMap.get(picked)?.entry.url || '';
+      }
     }
   }
 
   if (!ristoSeg) return null;
 
-  const seriesUrl = `${RISTOANIME_BASE_URL}/series/${ristoSeg}/`;
-  const seriesRes = await fetchWithTimeout(seriesUrl, { headers: A4U_HEADERS }, 6500).catch(() => null);
-  if (!seriesRes || !seriesRes.ok) return null;
-  const p1 = parseRistoEpisodesHtml(await seriesRes.text());
+  const ensureTrailingSlash = (raw: string) => (raw.endsWith('/') ? raw : `${raw}/`);
+  const candidateSeriesUrls = matchedRistoUrl
+    ? [ensureTrailingSlash(matchedRistoUrl)]
+    : (opts.format === 'MOVIE'
+        ? ['movie', 'movies', 'series', 'anime']
+        : ['series', 'anime', 'movie', 'movies']
+      ).map((section) => `${RISTOANIME_BASE_URL}/${section}/${ristoSeg}/`);
+
+  let effectiveSeriesUrl = '';
+  let seriesHtml = '';
+  for (const candidateUrl of candidateSeriesUrls) {
+    const seriesRes = await fetchWithTimeout(candidateUrl, { headers: A4U_HEADERS }, 6500).catch(() => null);
+    if (seriesRes && seriesRes.ok) {
+      effectiveSeriesUrl = candidateUrl;
+      seriesHtml = await seriesRes.text();
+      break;
+    }
+  }
+  if (!effectiveSeriesUrl || !seriesHtml) return null;
+  const p1 = parseRistoEpisodesHtml(seriesHtml);
   const pickEp = (eps: Array<{ number: number; url: string; isMovie: boolean }>) =>
     opts.format === 'MOVIE'
       ? eps.find((e) => e.isMovie)?.url || eps.find((e) => e.number === episode)?.url || (eps.length === 1 ? eps[0].url : '')
@@ -2106,7 +2234,7 @@ async function resolveRistoAnimeFallbackSources(
   if (!epUrl && p1.maxPage > 1) {
     const pagesToCheck = Math.min(3, p1.maxPage);
     for (let pg = 2; pg <= pagesToCheck; pg++) {
-      const pgRes = await fetchWithTimeout(`${seriesUrl}page/${pg}/`, { headers: A4U_HEADERS }, 6000).catch(() => null);
+      const pgRes = await fetchWithTimeout(`${effectiveSeriesUrl}page/${pg}/`, { headers: A4U_HEADERS }, 6000).catch(() => null);
       if (!pgRes?.ok) break;
       epUrl = pickEp(parseRistoEpisodesHtml(await pgRes.text()).episodes);
       if (epUrl) break;
@@ -2190,6 +2318,46 @@ async function resolveRistoAnimeFallbackSources(
           ...src,
           label: `${src.label} Direct`,
           url: vm.directUrl,
+          mediaType: 'video',
+        };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
+      }
+    } else if (srcId.startsWith('lulustream')) {
+      const luluHls = await extractLuluStreamHls(src.url);
+      if (luluHls) {
+        nextSrc = {
+          ...src,
+          label: `${src.label} Direct`,
+          url: buildMediaProxyPath(luluHls, { ref: 'lulustream', fmt: 'hls' }),
+          mediaType: 'video',
+        };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
+      }
+    } else if (srcId.startsWith('streamwish')) {
+      const ev = await extractEarnVidsStreamWishHls(src.url);
+      if (ev.dead) {
+        deadIds.add(srcId);
+        continue;
+      }
+      if (ev.directUrl) {
+        nextSrc = {
+          ...src,
+          label: `${src.label} Direct`,
+          url: ev.directUrl,
+          mediaType: 'video',
+        };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
+      }
+    } else if (srcId.startsWith('mixdrop')) {
+      const mdMp4 = await extractMixDropMp4(src.url);
+      if (mdMp4) {
+        nextSrc = {
+          ...src,
+          label: `${src.label} MP4`,
+          url: buildMediaProxyPath(mdMp4, { ref: 'mixdrop', fmt: 'mp4' }),
           mediaType: 'video',
         };
       } else {
@@ -2320,6 +2488,7 @@ export async function resolveArabicAnimeSources(opts: {
         extractUqloadHls,
         extractLuluStreamHls,
         extractEarnVidsStreamWishHls,
+        isMp4uploadDead,
         probeArabicMirrorHealth,
       }
     );
@@ -2361,7 +2530,7 @@ export async function resolveArabicAnimeSources(opts: {
       return cached.result;
     }
   } else {
-    const slugInner = cleanSlug.replace(/^a4u--/, '');
+    const slugInner = cleanSlug.replace(/^(?:a4u|risto)--/, '');
     if (slugInner) {
       episodeHtmlCache.delete(`${slugInner}::${episode}::${opts.format || ''}`);
     }
@@ -2447,6 +2616,7 @@ export async function resolveArabicAnimeSources(opts: {
 const ARABIC_CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
 };
 
 export async function handleArabicAnimeSourcesRequest(url: URL): Promise<Response> {

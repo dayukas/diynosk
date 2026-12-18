@@ -39,6 +39,13 @@ export function buildWitSlugCacheDocId(title: string, format = ''): string {
   return raw.slice(0, 124);
 }
 
+const FOREIGN_ARABIC_SLUG_PREFIX_RE = /^(?:a4u|risto|myseed|aflaam|cimaclub)--/;
+
+export function isForeignArabicSlug(slug: string | null | undefined): boolean {
+  const clean = String(slug || '').trim().toLowerCase();
+  return FOREIGN_ARABIC_SLUG_PREFIX_RE.test(clean);
+}
+
 export function buildWitEpisodeCacheDocId(
   slug: string,
   episode: number,
@@ -50,7 +57,7 @@ export function buildWitEpisodeCacheDocId(
     .replace(/[^a-z0-9-]+/g, '')
     .replace(/^-+|-+$/g, '')
     .slice(0, 96);
-  if (!cleanSlug || cleanSlug.startsWith('a4u--') || cleanSlug.startsWith('risto--')) return '';
+  if (!cleanSlug || isForeignArabicSlug(cleanSlug)) return '';
   const ep = Math.max(1, Math.min(5000, Math.floor(Number(episode) || 1)));
   const cleanTrack = track === 'dub' ? 'dub' : 'sub';
   return `ep_${cleanSlug}__${ep}__${cleanTrack}`.slice(0, 124);
@@ -62,8 +69,7 @@ export function isValidWitCacheDocId(id: string): boolean {
 
 export function isContaminatedWitStreamData(res: Partial<WitAnimeStreamResult> | null | undefined): boolean {
   if (!res) return false;
-  const slugLower = typeof res.slug === 'string' ? res.slug.trim().toLowerCase() : '';
-  if (slugLower.startsWith('a4u--') || slugLower.startsWith('risto--')) {
+  if (isForeignArabicSlug(res.slug)) {
     return true;
   }
   const watchLower = typeof res.watchUrl === 'string' ? res.watchUrl.toLowerCase() : '';
@@ -128,7 +134,7 @@ export function sanitizeWitCacheWritePayload(
 ): SanitizedWitCachePayload | null {
   if (!res || !res.available || isContaminatedWitStreamData(res)) return null;
   const slug = String(res.slug || '').trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]{0,119}$/.test(slug) || slug.startsWith('a4u--') || slug.startsWith('risto--')) {
+  if (!/^[a-z0-9][a-z0-9-]{0,119}$/.test(slug) || isForeignArabicSlug(slug)) {
     return null;
   }
   const episode = Math.max(1, Math.min(5000, Math.floor(Number(res.episode) || 1)));
@@ -239,11 +245,7 @@ export function sanitizeWitSlugCachePayload(
   format = ''
 ): SanitizedWitCachePayload | null {
   const cleanSlug = String(slug || '').trim().toLowerCase();
-  if (
-    !/^[a-z0-9][a-z0-9-]{0,119}$/.test(cleanSlug) ||
-    cleanSlug.startsWith('a4u--') ||
-    cleanSlug.startsWith('risto--')
-  ) {
+  if (!/^[a-z0-9][a-z0-9-]{0,119}$/.test(cleanSlug) || isForeignArabicSlug(cleanSlug)) {
     return null;
   }
   const cacheId = buildWitSlugCacheDocId(title, format);
@@ -302,12 +304,7 @@ export function decodeFirestoreWitDocument(
 
   const entryType = String(decodeFirestoreValue(fields.entryType) || '');
   const slug = String(decodeFirestoreValue(fields.slug) || '').trim().toLowerCase();
-  if (
-    !slug ||
-    slug.startsWith('a4u--') ||
-    slug.startsWith('risto--') ||
-    !/^[a-z0-9][a-z0-9-]*$/.test(slug)
-  ) {
+  if (!slug || isForeignArabicSlug(slug) || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
     return null;
   }
 

@@ -21,6 +21,7 @@ const aflaamSearchCache = new Map<string, { expiresAt: number; items: AflaamSear
 const cimaClubSearchCache = new Map<string, { expiresAt: number; items: CimaClubSearchEntry[] }>();
 const slugUrlCache = new Map<string, { expiresAt: number; url: string }>();
 const filmResultCache = new Map<string, { expiresAt: number; result: WitAnimeStreamResult }>();
+const inFlightFilmSources = new Map<string, Promise<WitAnimeStreamResult>>();
 
 export function resetArabicFilmCachesForTests(): void {
   searchCache.clear();
@@ -28,6 +29,7 @@ export function resetArabicFilmCachesForTests(): void {
   cimaClubSearchCache.clear();
   slugUrlCache.clear();
   filmResultCache.clear();
+  inFlightFilmSources.clear();
 }
 
 export interface AflaamSearchEntry {
@@ -88,6 +90,20 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs =
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -224,6 +240,7 @@ function canonicalMySeedEmbedHost(embedUrl: string): { id: string; label: string
     host.includes('fastved') ||
     host.includes('streamwish') ||
     host.includes('filelions') ||
+    host.includes('vidhide') ||
     host.includes('fdewsdc') ||
     host.includes('fsdcmo') ||
     host.includes('wish')
@@ -235,6 +252,9 @@ function canonicalMySeedEmbedHost(embedUrl: string): { id: string; label: string
   }
   if (host.includes('sendvid')) {
     return { id: 'sendvid', label: 'Sendvid', priority: 85 };
+  }
+  if (host.includes('mp4upload')) {
+    return { id: 'mp4upload', label: 'Mp4upload', priority: 84 };
   }
   if (host === 'ok.ru' || host.endsWith('.ok.ru')) {
     return { id: 'ok', label: 'OK.ru', priority: 84 };
@@ -250,6 +270,9 @@ function canonicalMySeedEmbedHost(embedUrl: string): { id: string; label: string
   }
   if (host.includes('bysezejataos') || host.includes('filemoon')) {
     return { id: 'filemoon', label: 'Filemoon', priority: 74 };
+  }
+  if (host.includes('streamtape')) {
+    return { id: 'streamtape', label: 'StreamTape', priority: 73 };
   }
   if (host.includes('dood') || host.includes('ds2play') || host.includes('d000') || host.includes('playmogo')) {
     return { id: 'doodstream', label: 'DoodStream', priority: 72 };
@@ -281,16 +304,118 @@ function qualityRankPriority(qualityLabel: string, providerBoost = 0): number {
   return base + providerBoost;
 }
 
+const ROMAN_TO_DIGIT: Record<string, string> = {
+  ii: '2',
+  iii: '3',
+  iv: '4',
+  v: '5',
+  vi: '6',
+  vii: '7',
+  viii: '8',
+  ix: '9',
+  x: '10',
+};
+
+const WORD_NUM_TO_DIGIT: Record<string, string> = {
+  two: '2',
+  three: '3',
+  four: '4',
+  five: '5',
+  six: '6',
+  seven: '7',
+  eight: '8',
+  nine: '9',
+  ten: '10',
+};
+
 function normalizeFilmTitleForCompare(raw: string): string {
-  return String(raw || '')
+  const base = String(raw || '')
     .toLowerCase()
     .replace(/^(?:فيلم|مسلسل|انمي|برنامج|عرض)\s+/g, '')
-    .replace(/\b(?:مترجم|مترجمة|مدبلج|مدبلجة|اون\s*لاين|كامل|كاملة|بجودة|عالية)\b/g, ' ')
+    .replace(/(?:^|\s)(?:مترجم|مترجمة|مدبلج|مدبلجة|اون\s*لاين|كامل|كاملة|بجودة|عالية)(?=\s|$)/g, ' ')
     .replace(/الموسم\s+(?:الأول|الاول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|\d+)/g, ' ')
     .replace(/\b(?:19\d\d|20\d\d)\b/g, ' ')
+    .replace(/\b(?:the\s+movie|part|chapter|vol(?:ume)?|episode)\b/g, ' ')
     .replace(/[:'"’!?.,()[\]{}\-–—_/\\]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  if (!base) return '';
+  return base
+    .split(' ')
+    .map((tok) => ROMAN_TO_DIGIT[tok] || WORD_NUM_TO_DIGIT[tok] || tok)
+    .join(' ');
+}
+
+function extractTrailingSequelNumber(normTitle: string): number {
+  const m = normTitle.match(/\b([2-9]|1[0-5])$/);
+  return m ? Number(m[1]) : 0;
+}
+
+function scoreNormalizedTitleMatch(normEntry: string, cleanTargets: string[]): number {
+  const entryTokens = normEntry.split(' ').filter(Boolean);
+  const entrySeq = extractTrailingSequelNumber(normEntry);
+  let titleScore = 0;
+
+  for (const target of cleanTargets) {
+    if (normEntry === target) {
+      titleScore = Math.max(titleScore, 120);
+      continue;
+    }
+    const targetSeq = extractTrailingSequelNumber(target);
+    const targetTokens = target.split(' ').filter(Boolean);
+    const overlap = targetTokens.filter((t) => entryTokens.includes(t)).length;
+    if (overlap === 0) continue;
+    const recall = overlap / Math.max(1, targetTokens.length);
+    const precision = overlap / Math.max(1, entryTokens.length);
+    if (recall >= 0.78 && precision >= 0.5) {
+      let score = Math.round(recall * 60 + precision * 35);
+      // Guard against matching a sequel against the original or wrong numbered entry
+      if (targetSeq > 0 && entrySeq > 0 && targetSeq !== entrySeq) score -= 55;
+      else if (targetSeq > 0 && entrySeq === 0) score -= 35;
+      else if (targetSeq === 0 && entrySeq > 0) score -= 35;
+      titleScore = Math.max(titleScore, score);
+    }
+  }
+
+  return titleScore;
+}
+
+export function expandArabicSearchQueries(titles: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const clean = String(raw || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+
+  // First pass: add the primary normalized query for every input title so alt titles are never crowded out
+  for (const rawTitle of titles) {
+    const normalized = normalizeFilmTitleForCompare(rawTitle);
+    if (normalized) add(normalized);
+  }
+
+  // Second pass: add cleaned original and colon-head variants
+  for (const rawTitle of titles) {
+    const stripped = String(rawTitle || '')
+      .replace(/\s*\((?:19\d\d|20\d\d|tv|movie|film)\)\s*/gi, ' ')
+      .replace(/\bthe\s+movie\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!stripped) continue;
+    add(stripped);
+    if (stripped.includes(':')) {
+      const head = stripped.split(':')[0].trim();
+      if (head.length >= 3) add(head);
+    }
+  }
+
+  return out.slice(0, 6);
 }
 
 function slugEncodeUrl(rawUrl: string): string {
@@ -358,6 +483,15 @@ export function parseMySeedSearchHtml(html: string): MySeedSearchEntry[] {
   return out;
 }
 
+const TRAILER_OR_PROMO_RE = /(?:^|[\s\-_/])(?:trailer|teaser|promo|اعلان|إعلان|تريلر|ترايلر)(?=$|[\s\-_/])/i;
+
+function isYearMismatch(targetYear: string | undefined, entryYear: string | undefined, maxDiff: number): boolean {
+  const t = Number(targetYear || 0);
+  const e = Number(entryYear || 0);
+  if (!Number.isFinite(t) || !Number.isFinite(e) || t < 1900 || e < 1900) return false;
+  return Math.abs(t - e) >= maxDiff;
+}
+
 export function pickBestMySeedCandidate(
   entries: MySeedSearchEntry[],
   targetTitles: string[],
@@ -374,26 +508,12 @@ export function pickBestMySeedCandidate(
   for (const entry of entries) {
     if (wantSeries && !entry.isSeries && !entry.url.includes('/selary/')) continue;
     if (!wantSeries && (entry.isSeries || entry.url.includes('/selary/'))) continue;
+    if (TRAILER_OR_PROMO_RE.test(entry.title)) continue;
+    if (isYearMismatch(year, entry.year, wantSeries ? 4 : 2)) continue;
 
     const normEntry = normalizeFilmTitleForCompare(entry.title);
     if (!normEntry) continue;
-    const entryTokens = normEntry.split(' ').filter(Boolean);
-
-    let titleScore = 0;
-    for (const target of cleanTargets) {
-      if (normEntry === target) {
-        titleScore = Math.max(titleScore, 120);
-        continue;
-      }
-      const targetTokens = target.split(' ').filter(Boolean);
-      const overlap = targetTokens.filter((t) => entryTokens.includes(t)).length;
-      if (overlap === 0) continue;
-      const recall = overlap / Math.max(1, targetTokens.length);
-      const precision = overlap / Math.max(1, entryTokens.length);
-      if (recall >= 0.8 && precision >= 0.5) {
-        titleScore = Math.max(titleScore, Math.round(recall * 60 + precision * 35));
-      }
-    }
+    const titleScore = scoreNormalizedTitleMatch(normEntry, cleanTargets);
 
     if (titleScore < 50) continue;
 
@@ -686,7 +806,7 @@ async function verifyByteRangeMp4(mp4Url: string, referer: string): Promise<bool
           Range: 'bytes=0-1',
         },
       },
-      4500
+      3500
     );
     try {
       await checkRes.body?.cancel();
@@ -712,6 +832,7 @@ type ProviderHelpers = {
   extractEarnVidsStreamWishHls?: (
     url: string
   ) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+  isMp4uploadDead?: (url: string) => Promise<boolean>;
   probeArabicMirrorHealth?: (url: string, referer?: string) => Promise<'ok' | 'challenge' | 'dead'>;
 };
 
@@ -727,7 +848,11 @@ async function unwrapExternalEmbeds(
   const safeReferer = toAsciiUrl(watchUrl);
 
   await Promise.all(
-    rawCandidates.slice(0, 7).map(async (cand) => {
+    rawCandidates.slice(0, 9).map(async (cand) => {
+      if (cand.hostId === 'mp4upload' && helpers?.isMp4uploadDead) {
+        const dead = await helpers.isMp4uploadDead(cand.url).catch(() => false);
+        if (dead) return;
+      }
       const hostId = cand.hostId || '';
       const outId = idPrefix ? `${idPrefix}_${cand.id}` : cand.id;
       const outLabel = idPrefix ? `${idPrefix === 'cc' ? 'CimaClub' : idPrefix} · ${cand.label}` : cand.label;
@@ -959,30 +1084,16 @@ export function pickBestAflaamCandidate(
       : entry.title;
     const normEntry = normalizeFilmTitleForCompare(baseTitle || entry.title);
     if (!normEntry) continue;
-    const entryTokens = normEntry.split(' ').filter(Boolean);
-
-    let titleScore = 0;
-    for (const target of cleanTargets) {
-      if (normEntry === target) {
-        titleScore = Math.max(titleScore, 120);
-        continue;
-      }
-      const targetTokens = target.split(' ').filter(Boolean);
-      const overlap = targetTokens.filter((t) => entryTokens.includes(t)).length;
-      if (overlap === 0) continue;
-      const recall = overlap / Math.max(1, targetTokens.length);
-      const precision = overlap / Math.max(1, entryTokens.length);
-      if (recall >= 0.8 && precision >= 0.5) {
-        titleScore = Math.max(titleScore, Math.round(recall * 60 + precision * 35));
-      }
-    }
+    const titleScore = scoreNormalizedTitleMatch(normEntry, cleanTargets);
 
     if (titleScore < 50) continue;
+    if (TRAILER_OR_PROMO_RE.test(entry.title)) continue;
+    if (isYearMismatch(year, entry.year, wantSeries ? 4 : 2)) continue;
+    if (wantSeries && entry.seasonHint > 0 && entry.seasonHint !== season) continue;
 
     let total = titleScore;
-    if (wantSeries && entry.seasonHint > 0) {
-      if (entry.seasonHint === season) total += 45;
-      else total -= 45;
+    if (wantSeries && entry.seasonHint > 0 && entry.seasonHint === season) {
+      total += 45;
     } else if (wantSeries && season === 1 && entry.seasonHint === 0) {
       total += 15;
     }
@@ -1024,16 +1135,33 @@ export function parseAflaamEpisodesHtml(html: string): Array<{ episode: number; 
 export function parseAflaamWatchMp4Sources(html: string): Array<{ url: string; qualityNum: string }> {
   const out: Array<{ url: string; qualityNum: string }> = [];
   const seen = new Set<string>();
+  const pushMp4 = (rawSrc: string, qHint: string) => {
+    const clean = decodeHtml(String(rawSrc || '').trim());
+    if (!clean) return;
+    const abs = clean.startsWith('//') ? `https:${clean}` : clean;
+    if (!/^https:\/\/.+\.mp4/i.test(abs) || seen.has(abs)) return;
+    seen.add(abs);
+    const inferredQ =
+      qHint ||
+      abs.match(/[_.-](2160|1080|720|480|360)p?(?:[_./-]|$)/i)?.[1] ||
+      '720';
+    out.push({ url: abs, qualityNum: inferredQ });
+  };
+
   const sourceRe = /<source\b([^>]*)>/gi;
   let m: RegExpExecArray | null;
-
   while ((m = sourceRe.exec(html)) !== null) {
     const attrs = m[1] || '';
-    const src = decodeHtml(attrs.match(/\bsrc=["'](https:\/\/[^"']+\.mp4[^"']*)["']/i)?.[1] || '');
-    if (!src || seen.has(src)) continue;
-    seen.add(src);
-    const q = attrs.match(/\bsize=["']?(\d{3,4})["']?/i)?.[1] || '720';
-    out.push({ url: src, qualityNum: q });
+    const src = attrs.match(/\bsrc=["']((?:https?:)?\/\/[^"']+\.mp4[^"']*)["']/i)?.[1] || '';
+    const q = attrs.match(/\bsize=["']?(\d{3,4})["']?/i)?.[1] || '';
+    pushMp4(src, q);
+  }
+
+  if (out.length === 0) {
+    const rawRe = /(https:\/\/[^"'\s<>]+\.mp4(?:\?[^"'\s<>]*)?)/gi;
+    while ((m = rawRe.exec(html)) !== null) {
+      pushMp4(m[1], '');
+    }
   }
   return out;
 }
@@ -1071,18 +1199,24 @@ async function resolveAflaamProviderSources(opts: {
   candidates: RankedCandidate[];
 } | null> {
   let entryUrl = decodeProviderSlug(String(opts.slug || '').trim(), 'aflaam', AFLAAM_BASE_URL);
+  if (entryUrl && opts.kind === 'Series') {
+    const slugSeason = extractArabicSeasonNumber(safeDecodeUri(entryUrl));
+    if (slugSeason > 0 && slugSeason !== opts.season) {
+      entryUrl = '';
+    }
+  }
   let resolvedSlug = entryUrl ? String(opts.slug || '').trim() : '';
 
   if (!entryUrl && opts.titles.length > 0) {
-    const slugKey = `aflaam::${opts.kind}::${opts.titles[0].toLowerCase()}::${opts.season}::${opts.year}`;
+    const normKey = normalizeFilmTitleForCompare(opts.titles[0]) || opts.titles[0].toLowerCase();
+    const slugKey = `aflaam::${opts.kind}::${normKey}::${opts.season}::${opts.year}`;
     const hit = slugUrlCache.get(slugKey);
     if (hit && hit.expiresAt > Date.now()) {
       entryUrl = hit.url;
       resolvedSlug = encodeProviderSlug('aflaam', AFLAAM_BASE_URL, entryUrl);
     } else {
-      for (const queryTitle of opts.titles.slice(0, 2)) {
-        const cleanQuery = normalizeFilmTitleForCompare(queryTitle) || queryTitle;
-        const found = await fetchAflaamSearch(cleanQuery);
+      for (const queryTitle of expandArabicSearchQueries(opts.titles).slice(0, 3)) {
+        const found = await fetchAflaamSearch(queryTitle);
         const picked = pickBestAflaamCandidate(found, opts.titles, opts.kind, opts.season, opts.year);
         if (picked) {
           entryUrl = picked.url;
@@ -1260,31 +1394,21 @@ export function pickBestCimaClubCandidate(
       : entry.title;
     const normEntry = normalizeFilmTitleForCompare(cleanEntryTitle);
     if (!normEntry) continue;
-    const entryTokens = normEntry.split(' ').filter(Boolean);
-
-    let titleScore = 0;
-    for (const target of cleanTargets) {
-      if (normEntry === target) {
-        titleScore = Math.max(titleScore, 120);
-        continue;
-      }
-      const targetTokens = target.split(' ').filter(Boolean);
-      const overlap = targetTokens.filter((t) => entryTokens.includes(t)).length;
-      if (overlap === 0) continue;
-      const recall = overlap / Math.max(1, targetTokens.length);
-      const precision = overlap / Math.max(1, entryTokens.length);
-      if (recall >= 0.8 && precision >= 0.5) {
-        titleScore = Math.max(titleScore, Math.round(recall * 60 + precision * 35));
-      }
-    }
+    const titleScore = scoreNormalizedTitleMatch(normEntry, cleanTargets);
 
     if (titleScore < 50) continue;
+    if (TRAILER_OR_PROMO_RE.test(entry.title)) continue;
+    if (isYearMismatch(year, entry.year, wantSeries ? 4 : 2)) continue;
+    if (wantSeries && entry.itemType === 'season' && entry.seasonHint > 0 && entry.seasonHint !== season) {
+      continue;
+    }
 
     let total = titleScore;
     if (entry.itemType === 'series') total += 30;
     else if (entry.itemType === 'season') total += 20;
     if (wantSeries && entry.seasonHint > 0) {
       if (entry.seasonHint === season) total += 25;
+      else total -= 35;
     }
     if (year && entry.year) {
       if (entry.year === year) total += 30;
@@ -1328,10 +1452,18 @@ export function parseCimaClubWatchScripts(html: string): {
   };
 }
 
+function inferCimaClubQualityLabel(rawName: string): string {
+  const upper = String(rawName || '').toUpperCase();
+  if (/\b(?:4K|2160P?)\b/.test(upper)) return '4K';
+  if (/\b(?:FHD|1080P?)\b/.test(upper)) return 'FHD';
+  if (/\b(?:480P?|360P?|SD)\b/.test(upper)) return 'SD';
+  return 'HD';
+}
+
 function cimaClubServerMeta(rawName: string): { hostId: string; label: string; priority: number } {
   const lower = rawName.toLowerCase();
   if (lower.includes('uqload')) return { hostId: 'uqload', label: 'Uqload', priority: 95 };
-  if (lower.includes('lulustream') || lower.includes('luluvdo') || lower.includes('lulu')) {
+  if (lower.includes('lulustream') || lower.includes('luluvdo') || lower.includes('luplaylu') || lower.includes('lulu')) {
     return { hostId: 'lulustream', label: 'LuluStream', priority: 93 };
   }
   if (lower.includes('mxdrop') || lower.includes('mixdrop') || lower.includes('m1xdrop')) {
@@ -1348,9 +1480,11 @@ function cimaClubServerMeta(rawName: string): { hostId: string; label: string; p
   }
   if (lower.includes('vidmoly')) return { hostId: 'vidmoly', label: 'Vidmoly', priority: 87 };
   if (lower.includes('sendvid')) return { hostId: 'sendvid', label: 'Sendvid', priority: 85 };
+  if (lower.includes('mp4upload')) return { hostId: 'mp4upload', label: 'Mp4upload', priority: 84 };
   if (lower === 'ok' || lower.includes('ok.ru')) return { hostId: 'ok', label: 'OK.ru', priority: 84 };
   if (lower === 'vk' || lower.includes('vk.com')) return { hostId: 'vk', label: 'VK', priority: 83 };
   if (lower.includes('voe')) return { hostId: 'voe', label: 'Voe', priority: 82 };
+  if (lower.includes('streamtape')) return { hostId: 'streamtape', label: 'StreamTape', priority: 73 };
   if (lower.includes('dood') || lower.includes('playmogo')) {
     return { hostId: 'doodstream', label: 'DoodStream', priority: 72 };
   }
@@ -1438,18 +1572,24 @@ async function resolveCimaClubProviderSources(
   candidates: RankedCandidate[];
 } | null> {
   let entryUrl = decodeProviderSlug(String(opts.slug || '').trim(), 'cimaclub', CIMACLUB_BASE_URL);
+  if (entryUrl && opts.kind === 'Series' && entryUrl.includes('/season/')) {
+    const slugSeason = extractArabicSeasonNumber(safeDecodeUri(entryUrl));
+    if (slugSeason > 0 && slugSeason !== opts.season) {
+      entryUrl = '';
+    }
+  }
   let resolvedSlug = entryUrl ? String(opts.slug || '').trim() : '';
 
   if (!entryUrl && opts.titles.length > 0) {
-    const slugKey = `cimaclub::${opts.kind}::${opts.titles[0].toLowerCase()}::${opts.year}`;
+    const normKey = normalizeFilmTitleForCompare(opts.titles[0]) || opts.titles[0].toLowerCase();
+    const slugKey = `cimaclub::${opts.kind}::${normKey}::${opts.season}::${opts.year}`;
     const hit = slugUrlCache.get(slugKey);
     if (hit && hit.expiresAt > Date.now()) {
       entryUrl = hit.url;
       resolvedSlug = encodeProviderSlug('cimaclub', CIMACLUB_BASE_URL, entryUrl);
     } else {
-      for (const queryTitle of opts.titles.slice(0, 2)) {
-        const cleanQuery = normalizeFilmTitleForCompare(queryTitle) || queryTitle;
-        const found = await fetchCimaClubSearch(cleanQuery);
+      for (const queryTitle of expandArabicSearchQueries(opts.titles).slice(0, 3)) {
+        const found = await fetchCimaClubSearch(queryTitle);
         const picked = pickBestCimaClubCandidate(found, opts.titles, opts.kind, opts.season, opts.year);
         if (picked) {
           entryUrl = picked.url;
@@ -1536,9 +1676,10 @@ async function resolveCimaClubProviderSources(
   }
 
   const rankedServers = parsedScripts.servers
-    .map((srv) => ({ srv, meta: cimaClubServerMeta(srv.name) }))
-    .sort((a, b) => b.meta.priority - a.meta.priority)
-    .slice(0, 6);
+    .map((srv) => ({ srv, meta: cimaClubServerMeta(srv.name), quality: inferCimaClubQualityLabel(srv.name) }))
+    .filter(({ srv }) => !/sibnet|4shared|uptostream|uptobox|openload|streamango/i.test(srv.name))
+    .sort((a, b) => qualityRankPriority(b.quality, b.meta.priority) - qualityRankPriority(a.quality, a.meta.priority))
+    .slice(0, 8);
 
   const rawEmbeds: Array<{ id: string; hostId: string; label: string; url: string; quality: string; priority: number }> =
     [];
@@ -1546,7 +1687,7 @@ async function resolveCimaClubProviderSources(
   const seenUrls = new Set<string>();
 
   await Promise.all(
-    rankedServers.map(async ({ srv, meta }) => {
+    rankedServers.map(async ({ srv, meta, quality }) => {
       try {
         const res = await fetchWithTimeout(
           `${CIMACLUB_BASE_URL}/watch/resolve`,
@@ -1615,7 +1756,7 @@ async function resolveCimaClubProviderSources(
           hostId: finalHostId,
           label: finalLabel,
           url: safeExternal,
-          quality: 'HD',
+          quality,
           priority: Math.max(meta.priority, hostMeta.priority),
         });
       } catch {
@@ -1655,15 +1796,15 @@ async function resolveMySeedProviderSources(
   let resolvedSlug = entryUrl ? String(opts.slug || '').trim() : '';
 
   if (!entryUrl && opts.titles.length > 0) {
-    const slugKey = `${opts.kind}::${opts.titles[0].toLowerCase()}::${opts.year}`;
+    const normKey = normalizeFilmTitleForCompare(opts.titles[0]) || opts.titles[0].toLowerCase();
+    const slugKey = `myseed::${opts.kind}::${normKey}::${opts.year}`;
     const hit = slugUrlCache.get(slugKey);
     if (hit && hit.expiresAt > Date.now()) {
       entryUrl = hit.url;
       resolvedSlug = slugEncodeUrl(entryUrl);
     } else {
-      for (const queryTitle of opts.titles.slice(0, 3)) {
-        const cleanQuery = normalizeFilmTitleForCompare(queryTitle) || queryTitle;
-        const found = await fetchMySeedSearch(cleanQuery, opts.kind);
+      for (const queryTitle of expandArabicSearchQueries(opts.titles).slice(0, 3)) {
+        const found = await fetchMySeedSearch(queryTitle, opts.kind);
         const picked = pickBestMySeedCandidate(found, opts.titles, opts.kind, opts.year);
         if (picked) {
           entryUrl = picked.url;
@@ -1879,168 +2020,253 @@ export async function resolveArabicFilmSeriesSources(
     }
   }
 
+  const existingFlight = inFlightFilmSources.get(resultCacheKey);
+  if (existingFlight && !opts.refresh) {
+    const shared = await existingFlight;
+    if (!preferClean) return shared;
+    const prefMatch = shared.mirrors?.find((m) => m.url && m.id === preferClean);
+    if (!prefMatch?.url) return shared;
+    return {
+      ...shared,
+      sources: [
+        {
+          id: prefMatch.id,
+          label: prefMatch.label,
+          url: prefMatch.url,
+          quality: prefMatch.quality,
+          mediaType: prefMatch.mediaType || 'iframe',
+          referrerPolicy: prefMatch.referrerPolicy || 'no-referrer',
+        },
+      ],
+    };
+  }
+
   const runMySeed = !incomingSlug || incomingSlug.startsWith('myseed--') || titles.length > 0;
   const runAflaam = !incomingSlug || incomingSlug.startsWith('aflaam--') || titles.length > 0;
   const runCimaClub = !incomingSlug || incomingSlug.startsWith('cimaclub--') || titles.length > 0;
 
-  const [mySeedRes, aflaamRes, cimaClubRes] = await Promise.all([
-    runMySeed
-      ? resolveMySeedProviderSources(
-          {
-            slug: incomingSlug.startsWith('myseed--') ? incomingSlug : '',
-            titles,
-            kind,
-            season,
-            episode,
-            year,
-          },
-          helpers
-        ).catch(() => null)
-      : Promise.resolve(null),
-    runAflaam
-      ? resolveAflaamProviderSources({
-          slug: incomingSlug.startsWith('aflaam--') ? incomingSlug : '',
-          titles,
-          kind,
-          season,
-          episode,
-          year,
-        }).catch(() => null)
-      : Promise.resolve(null),
-    runCimaClub
-      ? resolveCimaClubProviderSources(
-          {
-            slug: incomingSlug.startsWith('cimaclub--') ? incomingSlug : '',
-            titles,
-            kind,
-            season,
-            episode,
-            year,
-          },
-          helpers
-        ).catch(() => null)
-      : Promise.resolve(null),
-  ]);
+  type ProviderResult = { slug: string; watchUrl: string; candidates: RankedCandidate[] } | null;
 
-  const providers = [mySeedRes, aflaamRes, cimaClubRes].filter(
-    (p): p is NonNullable<typeof mySeedRes> => Boolean(p && p.candidates.length > 0)
-  );
+  const flight = (async (): Promise<WitAnimeStreamResult> => {
+    const PROVIDER_TIMEOUT_MS = 9500;
+    const DIRECT_GRACE_WINDOW_MS = 2500;
 
-  if (providers.length === 0) {
-    return {
-      available: false,
-      slug: '',
-      episode,
-      watchUrl: MYSEED_BASE_URL,
-      sources: [],
-      mirrors: [],
-      downloads: [],
-      subtitleTracks: [],
-      reason: `Could not find "${titles[0] || 'this title'}" on Arabic ${kind === 'Series' ? 'series' : 'movie'} servers.`,
-    };
-  }
-
-  const combinedCandidates: RankedCandidate[] = [];
-  const usedIds = new Set<string>();
-  const usedLabels = new Set<string>();
-  const seenUrls = new Set<string>();
-
-  for (const prov of providers) {
-    for (const c of prov.candidates) {
-      if (!c.url || seenUrls.has(c.url)) continue;
-      seenUrls.add(c.url);
-      let id = c.id || 'mirror';
-      let n = 2;
-      while (usedIds.has(id)) {
-        id = `${c.id || 'mirror'}_${n++}`;
-      }
-      usedIds.add(id);
-
-      let label = c.label;
-      let ln = 2;
-      while (usedLabels.has(label)) {
-        label = `${c.label} ${ln++}`;
-      }
-      usedLabels.add(label);
-
-      combinedCandidates.push({ ...c, id, label });
+    const taskEntries: Array<Promise<ProviderResult>> = [];
+    if (runMySeed) {
+      taskEntries.push(
+        withSoftTimeout(
+          resolveMySeedProviderSources(
+            {
+              slug: incomingSlug.startsWith('myseed--') ? incomingSlug : '',
+              titles,
+              kind,
+              season,
+              episode,
+              year,
+            },
+            helpers
+          ).catch(() => null),
+          PROVIDER_TIMEOUT_MS
+        )
+      );
     }
-  }
+    if (runAflaam) {
+      taskEntries.push(
+        withSoftTimeout(
+          resolveAflaamProviderSources({
+            slug: incomingSlug.startsWith('aflaam--') ? incomingSlug : '',
+            titles,
+            kind,
+            season,
+            episode,
+            year,
+          }).catch(() => null),
+          PROVIDER_TIMEOUT_MS
+        )
+      );
+    }
+    if (runCimaClub) {
+      taskEntries.push(
+        withSoftTimeout(
+          resolveCimaClubProviderSources(
+            {
+              slug: incomingSlug.startsWith('cimaclub--') ? incomingSlug : '',
+              titles,
+              kind,
+              season,
+              episode,
+              year,
+            },
+            helpers
+          ).catch(() => null),
+          PROVIDER_TIMEOUT_MS
+        )
+      );
+    }
 
-  combinedCandidates.sort((a, b) => b.priority - a.priority);
+    // Collect results with a short grace window once any provider yields direct ad-free streams,
+    // so one slow Arabic site cannot stall playback start.
+    const settledResults: ProviderResult[] = new Array(taskEntries.length).fill(null);
+    await new Promise<void>((resolveAll) => {
+      let remaining = taskEntries.length;
+      if (remaining === 0) {
+        resolveAll();
+        return;
+      }
+      let finished = false;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        if (graceTimer !== undefined) clearTimeout(graceTimer);
+        resolveAll();
+      };
+      taskEntries.forEach((task, idx) => {
+        task.then((res) => {
+          settledResults[idx] = res;
+          remaining--;
+          if (remaining <= 0) {
+            done();
+            return;
+          }
+          if (
+            !graceTimer &&
+            res &&
+            res.candidates.some((c) => c.mediaType === 'video')
+          ) {
+            graceTimer = setTimeout(done, DIRECT_GRACE_WINDOW_MS);
+          }
+        });
+      });
+    });
 
-  const directCandidates = combinedCandidates.filter((c) => c.mediaType === 'video');
-  const cleanIframes = combinedCandidates.filter((c) => c.mediaType !== 'video' && c.health !== 'challenge');
-  const challengeIframes = combinedCandidates.filter((c) => c.mediaType !== 'video' && c.health === 'challenge');
+    const providers = settledResults.filter(
+      (p): p is NonNullable<ProviderResult> => Boolean(p && p.candidates.length > 0)
+    );
 
-  const orderedForMirrors = [
-    ...directCandidates,
-    ...cleanIframes.slice(0, 6),
-    ...challengeIframes.slice(0, 2),
-  ];
+    if (providers.length === 0) {
+      return {
+        available: false,
+        slug: '',
+        episode,
+        watchUrl: MYSEED_BASE_URL,
+        sources: [],
+        mirrors: [],
+        downloads: [],
+        subtitleTracks: [],
+        reason: `Could not find "${titles[0] || 'this title'}" on Arabic ${kind === 'Series' ? 'series' : 'movie'} servers.`,
+      };
+    }
 
-  const stripCandidateMeta = (item: RankedCandidate): WitAnimeResolvedSource => {
-    const clean: WitAnimeResolvedSource = {
+    const combinedCandidates: RankedCandidate[] = [];
+    const usedIds = new Set<string>();
+    const usedLabels = new Set<string>();
+    const seenUrls = new Set<string>();
+
+    for (const prov of providers) {
+      for (const c of prov.candidates) {
+        if (!c.url || seenUrls.has(c.url)) continue;
+        seenUrls.add(c.url);
+        let id = c.id || 'mirror';
+        let n = 2;
+        while (usedIds.has(id)) {
+          id = `${c.id || 'mirror'}_${n++}`;
+        }
+        usedIds.add(id);
+
+        let label = c.label;
+        let ln = 2;
+        while (usedLabels.has(label)) {
+          label = `${c.label} ${ln++}`;
+        }
+        usedLabels.add(label);
+
+        combinedCandidates.push({ ...c, id, label });
+      }
+    }
+
+    combinedCandidates.sort((a, b) => b.priority - a.priority);
+
+    const directCandidates = combinedCandidates.filter((c) => c.mediaType === 'video');
+    const cleanIframes = combinedCandidates.filter((c) => c.mediaType !== 'video' && c.health !== 'challenge');
+    const challengeIframes = combinedCandidates.filter((c) => c.mediaType !== 'video' && c.health === 'challenge');
+
+    const orderedForMirrors = [
+      ...directCandidates,
+      ...cleanIframes.slice(0, 8),
+      ...challengeIframes.slice(0, 2),
+    ];
+
+    const stripCandidateMeta = (item: RankedCandidate): WitAnimeResolvedSource => ({
       id: item.id,
       label: item.label,
       url: item.url,
       quality: item.quality,
       mediaType: item.mediaType || 'iframe',
       referrerPolicy: item.referrerPolicy || 'no-referrer',
+    });
+
+    const allClean = orderedForMirrors.map(stripCandidateMeta);
+    const directClean = directCandidates.map(stripCandidateMeta);
+
+    const mirrors: WitAnimeMirrorOption[] = allClean.map((s) => ({
+      id: s.id || 'mirror',
+      label: s.label,
+      quality: s.quality || 'HD',
+      version: 'sub',
+      lang: 'ar',
+      url: s.url,
+      mediaType: s.mediaType || 'iframe',
+      referrerPolicy: s.referrerPolicy || 'no-referrer',
+    }));
+
+    const primaryProvider =
+      providers.find((p) => p.candidates.some((c) => c.url === allClean[0]?.url)) || providers[0];
+
+    const selectedSources = directClean.length > 0 ? directClean : allClean.slice(0, 2);
+
+    const baseResult: WitAnimeStreamResult = {
+      available: true,
+      slug: primaryProvider.slug,
+      episode,
+      watchUrl: primaryProvider.watchUrl,
+      sources: selectedSources,
+      mirrors,
+      downloads: [],
+      subtitleTracks: [],
     };
-    return clean;
-  };
 
-  const allClean = orderedForMirrors.map(stripCandidateMeta);
-  const directClean = directCandidates.map(stripCandidateMeta);
+    // Keep result cache short (4 min) since CDN tokens are signed with short lifetimes.
+    filmResultCache.set(resultCacheKey, { expiresAt: Date.now() + 4 * 60 * 1000, result: baseResult });
+    pruneMap(filmResultCache, 120);
 
-  const mirrors: WitAnimeMirrorOption[] = allClean.map((s) => ({
-    id: s.id || 'mirror',
-    label: s.label,
-    quality: s.quality || 'HD',
-    version: 'sub',
-    lang: 'ar',
-    url: s.url,
-    mediaType: s.mediaType || 'iframe',
-    referrerPolicy: s.referrerPolicy || 'no-referrer',
-  }));
+    return baseResult;
+  })();
 
-  const primaryProvider =
-    providers.find((p) => p.candidates.some((c) => c.url === allClean[0]?.url)) || providers[0];
-
-  const selectedSources = preferClean
-    ? (() => {
-        const picked = mirrors.find((m) => m.id === preferClean);
-        if (!picked) return directClean.length > 0 ? directClean : allClean.slice(0, 2);
-        return [
-          {
-            id: picked.id,
-            label: picked.label,
-            url: picked.url || allClean[0].url,
-            quality: picked.quality,
-            mediaType: picked.mediaType || 'iframe',
-            referrerPolicy: picked.referrerPolicy || 'no-referrer',
-          },
-        ];
-      })()
-    : directClean.length > 0
-      ? directClean
-      : allClean.slice(0, 2);
-
-  const result: WitAnimeStreamResult = {
-    available: true,
-    slug: primaryProvider.slug,
-    episode,
-    watchUrl: primaryProvider.watchUrl,
-    sources: selectedSources,
-    mirrors,
-    downloads: [],
-    subtitleTracks: [],
-  };
-
-  // Keep result cache short (4 min) since CDN tokens are signed with short lifetimes.
-  filmResultCache.set(resultCacheKey, { expiresAt: Date.now() + 4 * 60 * 1000, result });
-  pruneMap(filmResultCache, 120);
-
-  return result;
+  if (!opts.refresh) {
+    inFlightFilmSources.set(resultCacheKey, flight);
+  }
+  try {
+    const resolved = await flight;
+    if (!preferClean || !resolved.available) return resolved;
+    const picked = resolved.mirrors?.find((m) => m.id === preferClean && m.url);
+    if (!picked?.url) return resolved;
+    return {
+      ...resolved,
+      sources: [
+        {
+          id: picked.id,
+          label: picked.label,
+          url: picked.url,
+          quality: picked.quality,
+          mediaType: picked.mediaType || 'iframe',
+          referrerPolicy: picked.referrerPolicy || 'no-referrer',
+        },
+      ],
+    };
+  } finally {
+    if (inFlightFilmSources.get(resultCacheKey) === flight) {
+      inFlightFilmSources.delete(resultCacheKey);
+    }
+  }
 }

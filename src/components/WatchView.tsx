@@ -21,6 +21,7 @@ import {
   Play,
   RectangleHorizontal,
   RotateCw,
+  Server,
   Share2,
   SkipForward,
   SlidersHorizontal,
@@ -30,6 +31,7 @@ import {
 } from 'lucide-react';
 import type { AnimeAudioTrack, CurrentPlayerTitle, PlayerSourceId, TMDBEpisode, TMDBSeason } from '../types/media';
 import {
+  fetchAnimeEpisodeMetadata,
   fetchAnimeReleasedCount,
   fetchArabicAnimeSources,
   fetchDirectStreams,
@@ -38,6 +40,7 @@ import {
   fetchWitAnimeSources,
   resolveAniListForTitle,
   trustedArtworkUrl,
+  type AnimeEpisodeMeta,
   type WitAnimeMirrorOption,
 } from '../services/catalogApi';
 import {
@@ -45,6 +48,7 @@ import {
   getPlayerSourceInfo,
   isAnimeCompatibleTitle,
   isAsyncAnimeServerForKind,
+  isForeignArabicSlug,
   isSourceVisibleForKind,
   PLAYER_SOURCE_ORDER,
   shouldAutoFallbackWitAnimeBlock,
@@ -79,7 +83,25 @@ import {
   type ArabicSubtitleSize,
   type ArabicSubtitleStyle,
 } from '../services/storage';
+import {
+  formatServerSpeedBadge,
+  getServerHealth,
+  getServerHealthRevision,
+  isServerMarkedDead,
+  mirrorHealthKey,
+  pickBestHealthyMirror,
+  recordServerFailure,
+  recordServerSuccess,
+  serverHealthKey,
+  subscribeServerHealth,
+} from '../services/serverHealth';
 import { fetchSkipSegments, type SkipSegment } from '../services/skipSegments';
+import {
+  DEFAULT_PLAYER_PREFS,
+  loadPlayerPrefs,
+  savePlayerPrefs,
+  type PlayerPreferences,
+} from '../services/playerPreferences';
 import { buildEpisodeDownloadFilename, exportStreamAsMp4 } from '../services/mp4Downloader';
 import {
   buildOfflineDownloadId,
@@ -108,6 +130,80 @@ function buildSrtFromCues(cues: SubtitleCue[]): string {
     )
     .join('\n\n');
 }
+
+const EpisodeThumb: React.FC<{
+  epNum: number;
+  src: string;
+  selected: boolean;
+  isWatched: boolean;
+  size?: 'sm' | 'md';
+}> = ({ epNum, src, selected, isWatched, size = 'md' }) => {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  const numLabel = String(epNum).padStart(2, '0');
+
+  if (src && !failed) {
+    return (
+      <div
+        className={`relative shrink-0 overflow-hidden rounded-lg bg-[#16161e] ring-1 ring-inset transition-all ${
+          size === 'sm' ? 'h-12 w-[84px]' : 'h-[52px] w-[92px]'
+        } ${
+          selected
+            ? 'ring-[#fb7185]/60 shadow-[0_2px_12px_rgba(225,29,72,0.3)]'
+            : 'ring-white/[0.1] group-hover:ring-white/[0.22]'
+        }`}
+      >
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+        />
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 ${
+            selected
+              ? 'bg-black/38'
+              : 'bg-gradient-to-t from-black/70 via-black/10 to-transparent'
+          }`}
+        />
+        {selected ? (
+          <span className="absolute inset-0 grid place-items-center">
+            <span className="grid h-7 w-7 place-items-center rounded-full bg-gradient-to-br from-[#f43f5e] to-[#be123c] text-white shadow-[0_2px_12px_rgba(225,29,72,0.55)]">
+              <Play className="h-3 w-3 fill-current ml-0.5" />
+            </span>
+          </span>
+        ) : (
+          <span className="absolute bottom-1 left-1 rounded bg-black/72 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white/95 tabular-nums backdrop-blur-[2px]">
+            {numLabel}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`relative grid shrink-0 place-items-center rounded-xl border font-display font-bold tracking-tight tabular-nums leading-none transition-all ${
+        size === 'sm' ? 'h-9 w-9 text-xs' : 'h-10 w-10 text-[13px]'
+      } ${
+        selected
+          ? 'border-[#fda4af]/45 bg-gradient-to-br from-[#f43f5e] to-[#be123c] text-white shadow-[0_4px_14px_rgba(225,29,72,0.45)]'
+          : isWatched
+            ? 'border-white/[0.06] bg-white/[0.03] text-[#7f797c]'
+            : 'border-white/[0.13] bg-gradient-to-b from-[#262632] to-[#171720] text-[#f5f2f3] shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] group-hover:border-[#e11d48]/50 group-hover:from-[#2c1922] group-hover:to-[#1a1217] group-hover:text-white'
+      }`}
+    >
+      {selected ? <Play className="h-3.5 w-3.5 fill-current ml-0.5" /> : numLabel}
+    </div>
+  );
+};
 
 interface WatchViewProps {
   currentTitle: CurrentPlayerTitle;
@@ -178,6 +274,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [seasons, setSeasons] = useState<TMDBSeason[]>([]);
   const [tmdbEpisodes, setTmdbEpisodes] = useState<TMDBEpisode[]>([]);
   const [animeEpisodeCount, setAnimeEpisodeCount] = useState(0);
+  const [animeEpMeta, setAnimeEpMeta] = useState<Record<number, AnimeEpisodeMeta>>({});
   const [epLoading, setEpLoading] = useState(false);
   const [epError, setEpError] = useState(false);
   const [epOrder, setEpOrder] = useState<1 | -1>(1);
@@ -198,6 +295,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [showStallHint, setShowStallHint] = useState(false);
   const [streamHelpOpen, setStreamHelpOpen] = useState(false);
   const [episodeDrawerOpen, setEpisodeDrawerOpen] = useState(false);
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const [quickSwitchTab, setQuickSwitchTab] = useState<'servers' | 'subtitles' | 'playback'>('servers');
+  const [playerPrefs, setPlayerPrefs] = useState<PlayerPreferences>(() => loadPlayerPrefs());
+  const [sleepAtEnd, setSleepAtEnd] = useState(false);
+  const [healthRev, setHealthRev] = useState(() => getServerHealthRevision());
+  const quickSwitchCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const quickSwitchTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const quickSwitchWasOpenRef = useRef(false);
+  const activeLoadStartRef = useRef<number>(Date.now());
+  useEffect(() => subscribeServerHealth(() => setHealthRev(getServerHealthRevision())), []);
   const [witanimeEmbedUrl, setWitanimeEmbedUrl] = useState('');
   const [witanimeError, setWitanimeError] = useState('');
   const [witanimeMediaType, setWitanimeMediaType] = useState<'iframe' | 'video'>('iframe');
@@ -467,9 +574,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     witanimeForceRefreshRef.current = false;
 
     const incomingSlug =
-      currentTitle.witanimeSlug &&
-      !currentTitle.witanimeSlug.startsWith('a4u--') &&
-      !currentTitle.witanimeSlug.startsWith('risto--')
+      currentTitle.witanimeSlug && !isForeignArabicSlug(currentTitle.witanimeSlug)
         ? currentTitle.witanimeSlug
         : '';
     const requestSig = [
@@ -530,6 +635,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         controller.signal
       );
 
+    const resolveStartMs = Date.now();
     requestWitSources(forceRefresh)
       .then(async (firstRes) => {
         if (cancelled) return;
@@ -545,6 +651,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           if (cancelled) return;
         }
 
+        const resolveLatency = Date.now() - resolveStartMs;
         const resolvedSlug = res.slug || incomingSlug;
         witResolvedSlugRef.current = resolvedSlug;
         if (res.available && res.sources?.length) {
@@ -553,31 +660,66 @@ export const WatchView: React.FC<WatchViewProps> = ({
           witResolvedRef.current = { sig: '', slug: '' };
         }
 
-        if (res.slug && !incomingSlug) {
-          onUpdateTitleStateRef.current((prev) =>
-            prev.witanimeSlug ? prev : { ...prev, witanimeSlug: res.slug }
-          );
-        }
-
         const list = Array.isArray(res.mirrors) ? res.mirrors : [];
         setWitanimeMirrors(list);
 
         if (res.available && res.sources?.length) {
-          const primary = res.sources[0];
-          const primaryId =
-            primary.id ||
-            list.find((m) => m.url === primary.url)?.id ||
+          recordServerSuccess(serverHealthKey('witanime'), resolveLatency);
+          const rawPrimary = res.sources[0];
+          const rawPrimaryId =
+            rawPrimary.id ||
+            list.find((m) => m.url === rawPrimary.url)?.id ||
             list[0]?.id ||
             '';
-          setWitanimeEmbedUrl(primary.url);
-          setWitanimeMediaType(primary.mediaType === 'video' ? 'video' : 'iframe');
-          setWitanimeReferrerPolicy(primary.referrerPolicy || 'no-referrer');
+          // Auto-skip if the default mirror is already known-dead in this session
+          let pickedPrimary = rawPrimary;
+          let pickedId = rawPrimaryId;
+          if (!forceRefresh && rawPrimaryId && isServerMarkedDead(mirrorHealthKey('witanime', rawPrimaryId))) {
+            const healthyAlt = pickBestHealthyMirror(
+              list.filter((m) => Boolean(m.url)),
+              'witanime',
+              [rawPrimaryId]
+            );
+            if (healthyAlt?.url) {
+              pickedPrimary = {
+                id: healthyAlt.id,
+                label: healthyAlt.label,
+                url: healthyAlt.url,
+                quality: healthyAlt.quality,
+                mediaType: healthyAlt.mediaType,
+                referrerPolicy: healthyAlt.referrerPolicy,
+              };
+              pickedId = healthyAlt.id;
+              onShowToastRef.current(`Skipped dead ${rawPrimary.label || 'mirror'} · Playing ${healthyAlt.label}`);
+            }
+          } else if (rawPrimaryId) {
+            recordServerSuccess(mirrorHealthKey('witanime', rawPrimaryId), resolveLatency);
+          }
+
+          if (res.slug && !incomingSlug) {
+            onUpdateTitleStateRef.current((prev) =>
+              prev.witanimeSlug ? prev : { ...prev, witanimeSlug: res.slug }
+            );
+          }
+
+          setWitanimeEmbedUrl(pickedPrimary.url);
+          setWitanimeMediaType(pickedPrimary.mediaType === 'video' ? 'video' : 'iframe');
+          setWitanimeReferrerPolicy(pickedPrimary.referrerPolicy || 'no-referrer');
           setWitanimeActiveMirror(
-            `${primary.label || ''}${primary.quality ? ` · ${primary.quality}` : ''}`
+            `${pickedPrimary.label || ''}${pickedPrimary.quality ? ` · ${pickedPrimary.quality}` : ''}`
           );
-          setWitanimeActiveMirrorId(primaryId);
+          setWitanimeActiveMirrorId(pickedId);
           setWitanimeError('');
           return;
+        }
+
+        recordServerFailure(serverHealthKey('witanime'), {
+          temporary: res.statusCode === 429 || (Boolean(res.statusCode) && Number(res.statusCode) >= 500),
+        });
+        if (res.slug && !incomingSlug) {
+          onUpdateTitleStateRef.current((prev) =>
+            prev.witanimeSlug ? prev : { ...prev, witanimeSlug: res.slug }
+          );
         }
 
         // Auto-switch to the next playable server on unrecoverable 403/401 edge WAF blocks
@@ -725,7 +867,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       witMirrorSwitchRef.current = controller;
       setWitanimeSwitchingId(mirror.id);
       const rawWitSlug = witResolvedSlugRef.current || currentTitle.witanimeSlug || '';
-      const slug = rawWitSlug.startsWith('a4u--') || rawWitSlug.startsWith('risto--') ? '' : rawWitSlug;
+      const slug = isForeignArabicSlug(rawWitSlug) ? '' : rawWitSlug;
       const seasonCandidate =
         currentTitle.source === 'TMDB' &&
         Number(currentTitle.season) >= 2 &&
@@ -754,6 +896,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           controller.signal
         );
 
+      const mirrorStartMs = Date.now();
       requestMirror()
         .then(async (firstRes) => {
           if (controller.signal.aborted) return;
@@ -768,6 +911,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             if (controller.signal.aborted) return;
           }
 
+          const latencyMs = Date.now() - mirrorStartMs;
           setWitanimeSwitchingId('');
           const nextMirrors = Array.isArray(res.mirrors) ? res.mirrors : [];
           const picked = res.sources?.find((s) => s.id === mirror.id) || (res.available ? res.sources?.[0] : undefined);
@@ -795,6 +939,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
           }
 
           if (res.available && picked?.url && (picked.id === mirror.id || !picked.id)) {
+            recordServerSuccess(mirrorHealthKey('witanime', mirror.id), latencyMs);
+            recordServerSuccess(serverHealthKey('witanime'), latencyMs);
             setWitanimeUnavailableIds((prev) => prev.filter((id) => id !== mirror.id));
             setWitanimeEmbedUrl(picked.url);
             setWitanimeMediaType(picked.mediaType === 'video' ? 'video' : 'iframe');
@@ -806,6 +952,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             onShowToastRef.current(`WitAnime · ${picked.label || mirror.label} (${picked.quality || mirror.quality})`);
           } else {
             const isTempBusy = Boolean(res.blockedByAntiBot || res.statusCode === 429);
+            recordServerFailure(mirrorHealthKey('witanime', mirror.id), { temporary: isTempBusy });
             if (!isTempBusy) {
               setWitanimeUnavailableIds((prev) => (prev.includes(mirror.id) ? prev : [...prev, mirror.id]));
             }
@@ -816,6 +963,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         })
         .catch(() => {
           if (!controller.signal.aborted) {
+            recordServerFailure(mirrorHealthKey('witanime', mirror.id), { temporary: true });
             setWitanimeSwitchingId('');
             onShowToastRef.current(`${mirror.label} timed out — keeping ${witanimeActiveMirror || 'current server'}`);
           }
@@ -860,7 +1008,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setArabicPendingFallbackKey('');
     }
 
+    const canReuseArabicSlug =
+      currentTitle.kind !== 'Series' || Number(currentTitle.season) <= 1;
     const incomingArabicSlug =
+      canReuseArabicSlug &&
       currentTitle.witanimeSlug &&
       (currentTitle.witanimeSlug.startsWith('a4u--') ||
         currentTitle.witanimeSlug.startsWith('risto--') ||
@@ -871,6 +1022,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
         : '';
     const requestSig = [
       currentTitle.kind,
+      currentTitle.apiId || '',
+      currentTitle.year || '',
       currentTitle.title,
       altTitlesKey,
       currentTitle.format,
@@ -931,6 +1084,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         controller.signal
       );
 
+    const resolveStartMs = Date.now();
     requestArabicSources(forceRefresh)
       .then(async (firstRes) => {
         if (cancelled) return;
@@ -945,6 +1099,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           if (cancelled) return;
         }
 
+        const resolveLatency = Date.now() - resolveStartMs;
         const resolvedSlug = res.slug || incomingArabicSlug;
         arabicResolvedSlugRef.current = resolvedSlug;
         if (res.available && res.sources?.length) {
@@ -957,24 +1112,53 @@ export const WatchView: React.FC<WatchViewProps> = ({
         setArabicMirrors(list);
 
         if (res.available && res.sources?.length) {
-          const primary = res.sources[0];
-          const primaryId =
-            primary.id ||
-            list.find((m) => m.url === primary.url)?.id ||
+          recordServerSuccess(serverHealthKey('arabic'), resolveLatency);
+          const rawPrimary = res.sources[0];
+          const rawPrimaryId =
+            rawPrimary.id ||
+            list.find((m) => m.url === rawPrimary.url)?.id ||
             list[0]?.id ||
             '';
-          setArabicEmbedUrl(primary.url);
-          setArabicMediaType(primary.mediaType === 'video' ? 'video' : 'iframe');
-          setArabicReferrerPolicy(primary.referrerPolicy || 'no-referrer');
+          let pickedPrimary = rawPrimary;
+          let pickedId = rawPrimaryId;
+          if (!forceRefresh && rawPrimaryId && isServerMarkedDead(mirrorHealthKey('arabic', rawPrimaryId))) {
+            const healthyAlt = pickBestHealthyMirror(
+              list.filter((m) => Boolean(m.url)),
+              'arabic',
+              [rawPrimaryId]
+            );
+            if (healthyAlt?.url) {
+              pickedPrimary = {
+                id: healthyAlt.id,
+                label: healthyAlt.label,
+                url: healthyAlt.url,
+                quality: healthyAlt.quality,
+                mediaType: healthyAlt.mediaType,
+                referrerPolicy: healthyAlt.referrerPolicy,
+              };
+              pickedId = healthyAlt.id;
+              onShowToastRef.current(`Skipped dead ${rawPrimary.label || 'mirror'} · Playing ${healthyAlt.label}`);
+            }
+          } else if (rawPrimaryId) {
+            recordServerSuccess(mirrorHealthKey('arabic', rawPrimaryId), resolveLatency);
+          }
+
+          setArabicEmbedUrl(pickedPrimary.url);
+          setArabicMediaType(pickedPrimary.mediaType === 'video' ? 'video' : 'iframe');
+          setArabicReferrerPolicy(pickedPrimary.referrerPolicy || 'no-referrer');
           setArabicActiveMirror(
-            `${primary.label || ''}${primary.quality ? ` · ${primary.quality}` : ''}`
+            `${pickedPrimary.label || ''}${pickedPrimary.quality ? ` · ${pickedPrimary.quality}` : ''}`
           );
-          setArabicActiveMirrorId(primaryId);
+          setArabicActiveMirrorId(pickedId);
           setArabicError('');
           arabicAutoEnteredKeyRef.current = '';
           setArabicPendingFallbackKey('');
           return;
         }
+
+        recordServerFailure(serverHealthKey('arabic'), {
+          temporary: res.statusCode === 429 || (Boolean(res.statusCode) && Number(res.statusCode) >= 500),
+        });
 
         if (wasAutoEnteredFromWit && arabicAutoSteppedKeyRef.current !== episodeFallbackKey) {
           arabicAutoEnteredKeyRef.current = '';
@@ -1139,6 +1323,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           controller.signal
         );
 
+      const mirrorStartMs = Date.now();
       requestMirror()
         .then(async (firstRes) => {
           if (controller.signal.aborted) return;
@@ -1153,6 +1338,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             if (controller.signal.aborted) return;
           }
 
+          const latencyMs = Date.now() - mirrorStartMs;
           setArabicSwitchingId('');
           const nextMirrors = Array.isArray(res.mirrors) ? res.mirrors : [];
           const picked =
@@ -1182,6 +1368,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
           }
 
           if (res.available && picked?.url && (picked.id === mirror.id || !picked.id)) {
+            recordServerSuccess(mirrorHealthKey('arabic', mirror.id), latencyMs);
+            recordServerSuccess(serverHealthKey('arabic'), latencyMs);
             setArabicUnavailableIds((prev) => prev.filter((id) => id !== mirror.id));
             setArabicEmbedUrl(picked.url);
             setArabicMediaType(picked.mediaType === 'video' ? 'video' : 'iframe');
@@ -1197,6 +1385,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             );
           } else {
             const isTempBusy = Boolean(res.blockedByAntiBot || res.statusCode === 429);
+            recordServerFailure(mirrorHealthKey('arabic', mirror.id), { temporary: isTempBusy });
             if (!isTempBusy) {
               setArabicUnavailableIds((prev) => (prev.includes(mirror.id) ? prev : [...prev, mirror.id]));
             }
@@ -1207,6 +1396,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         })
         .catch(() => {
           if (!controller.signal.aborted) {
+            recordServerFailure(mirrorHealthKey('arabic', mirror.id), { temporary: true });
             setArabicSwitchingId('');
             onShowToastRef.current(`${mirror.label} timed out — keeping ${arabicActiveMirror || 'current server'}`);
           }
@@ -1787,10 +1977,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const triggerEnded = useCallback(() => {
     onEpisodeEnded();
-    if (!isFilmMode && nextTarget && embedded) {
+    if (sleepAtEnd) {
+      setSleepAtEnd(false);
+      setAutoNextCountdown(null);
+      onShowToast('Sleep timer paused after this episode');
+      return;
+    }
+    if (!isFilmMode && nextTarget && embedded && playerPrefs.autoNextEnabled) {
       setAutoNextCountdown((prev) => (prev === null ? 8 : prev));
     }
-  }, [onEpisodeEnded, isFilmMode, nextTarget, embedded]);
+  }, [onEpisodeEnded, sleepAtEnd, isFilmMode, nextTarget, embedded, playerPrefs.autoNextEnabled, onShowToast]);
 
   // Listen for player postMessages
   useEffect(() => {
@@ -2144,7 +2340,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
           const count = await fetchAnimeReleasedCount(
             currentTitle.anilistId,
             controller.signal,
-            !disabledServerSetRef.current.has('witanime') || !currentTitle.anilistId
+            (!disabledServerSetRef.current.has('witanime') || !currentTitle.anilistId) &&
+            currentTitle.witanimeSlug &&
+            !isForeignArabicSlug(currentTitle.witanimeSlug)
               ? currentTitle.witanimeSlug
               : undefined
           );
@@ -2200,6 +2398,27 @@ export const WatchView: React.FC<WatchViewProps> = ({
     isFilmMode,
     retryNonce,
   ]);
+
+  // Enrich anime episode cards with real episode thumbnails, titles, and runtimes
+  useEffect(() => {
+    if (isFilmMode || currentTitle.kind !== 'Anime' || !/^\d+$/.test(String(currentTitle.anilistId || ''))) {
+      setAnimeEpMeta({});
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    fetchAnimeEpisodeMetadata(currentTitle.anilistId, controller.signal)
+      .then((meta) => {
+        if (!cancelled) setAnimeEpMeta(meta);
+      })
+      .catch(() => {
+        if (!cancelled) setAnimeEpMeta({});
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentTitle.kind, currentTitle.anilistId, isFilmMode]);
 
   const EP_CHUNK_SIZE = 50;
   const totalEps = currentTitle.kind === 'Anime' ? animeEpisodeCount : tmdbEpisodes.length;
@@ -2273,14 +2492,21 @@ export const WatchView: React.FC<WatchViewProps> = ({
     [offlineDownloads, currentOfflineId]
   );
 
+  const currentOfflineRecordRef = useRef(currentOfflineRecord);
+  currentOfflineRecordRef.current = currentOfflineRecord;
+  const currentOfflineRecordId = currentOfflineRecord?.id || '';
+  const currentOfflineRecordStatus = currentOfflineRecord?.status || '';
+  const currentOfflineRecordCompletedAt = currentOfflineRecord?.completedAt || 0;
+
   useEffect(() => {
     let cancelled = false;
     let activeRes: OfflinePlaybackResource | null = null;
-    if (!currentTitle.preferOffline || currentOfflineRecord?.status !== 'completed') {
+    const record = currentOfflineRecordRef.current;
+    if (!currentTitle.preferOffline || currentOfflineRecordStatus !== 'completed' || !record) {
       setOfflinePlaybackResource(null);
       return;
     }
-    void loadOfflinePlaybackResource(currentOfflineRecord)
+    void loadOfflinePlaybackResource(record)
       .then((res) => {
         if (cancelled) {
           res?.revoke?.();
@@ -2296,7 +2522,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       cancelled = true;
       activeRes?.revoke?.();
     };
-  }, [currentTitle.preferOffline, currentOfflineRecord]);
+  }, [currentTitle.preferOffline, currentOfflineRecordId, currentOfflineRecordStatus, currentOfflineRecordCompletedAt]);
 
   useEffect(() => {
     return () => {
@@ -2638,6 +2864,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (playerMenuBackRef.current?.()) {
         return true;
       }
+      if (quickSwitchOpen) {
+        setQuickSwitchOpen(false);
+        return true;
+      }
       if (episodeDrawerOpen) {
         setEpisodeDrawerOpen(false);
         return true;
@@ -2667,12 +2897,31 @@ export const WatchView: React.FC<WatchViewProps> = ({
     return () => onRegisterBackHandler(null);
   }, [
     onRegisterBackHandler,
+    quickSwitchOpen,
     episodeDrawerOpen,
     arSubPanelOpen,
     downloadPanelOpen,
     streamHelpOpen,
     pseudoFullscreen,
   ]);
+
+  useEffect(() => {
+    if (quickSwitchOpen) {
+      quickSwitchWasOpenRef.current = true;
+      const raf = window.requestAnimationFrame(() => {
+        quickSwitchCloseBtnRef.current?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (quickSwitchWasOpenRef.current) {
+      quickSwitchWasOpenRef.current = false;
+      const raf = window.requestAnimationFrame(() => {
+        const surface = stageRef.current?.querySelector<HTMLElement>('[data-player-surface="true"]');
+        (quickSwitchTriggerRef.current || surface || headerBackBtnRef.current)?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [quickSwitchOpen]);
 
   // Keep TV D-pad focus anchored cleanly on stage entry & when opening/closing the episode drawer
   useEffect(() => {
@@ -2722,11 +2971,25 @@ export const WatchView: React.FC<WatchViewProps> = ({
         return;
       }
       const key = e.key.toLowerCase();
-      if (key === 'escape' && episodeDrawerOpen) {
+      if (key === 'escape' && quickSwitchOpen) {
+        e.preventDefault();
+        setQuickSwitchOpen(false);
+      } else if (key === 'escape' && episodeDrawerOpen) {
         e.preventDefault();
         setEpisodeDrawerOpen(false);
+      } else if (key === 'v') {
+        e.preventDefault();
+        setEpisodeDrawerOpen(false);
+        setQuickSwitchTab('servers');
+        setQuickSwitchOpen((prev) => !(prev && quickSwitchTab === 'servers'));
+      } else if (key === 'c') {
+        e.preventDefault();
+        setEpisodeDrawerOpen(false);
+        setQuickSwitchTab('subtitles');
+        setQuickSwitchOpen((prev) => !(prev && quickSwitchTab === 'subtitles'));
       } else if (key === 'e' && !isFilmMode) {
         e.preventDefault();
+        setQuickSwitchOpen(false);
         setEpisodeDrawerOpen((v) => !v);
       } else if (key === 'n' && nextTarget) {
         e.preventDefault();
@@ -2785,6 +3048,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    quickSwitchOpen,
+    quickSwitchTab,
     episodeDrawerOpen,
     isFilmMode,
     nextTarget,
@@ -2884,7 +3149,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const handleDirectLoaded = useCallback(() => {
     setFrameLoaded(true);
     setPlaybackConfirmed(true);
-  }, []);
+    const loadMs = Math.max(50, Date.now() - activeLoadStartRef.current);
+    if (effectiveSource) {
+      recordServerSuccess(serverHealthKey(effectiveSource), loadMs);
+      if (effectiveSource === 'witanime' && witanimeActiveMirrorId) {
+        recordServerSuccess(mirrorHealthKey('witanime', witanimeActiveMirrorId), loadMs);
+      } else if (effectiveSource === 'arabic' && arabicActiveMirrorId) {
+        recordServerSuccess(mirrorHealthKey('arabic', arabicActiveMirrorId), loadMs);
+      }
+    }
+  }, [effectiveSource, witanimeActiveMirrorId, arabicActiveMirrorId]);
 
   const handleDirectTimeSync = useCallback(
     (time: number, dur: number, playingState: boolean, isPeriodicTick: boolean) => {
@@ -2908,6 +3182,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const handleDirectVideoError = useCallback(() => {
     if (effectiveSource === 'witanime') {
       const failedId = witanimeActiveMirrorId;
+      if (failedId) {
+        recordServerFailure(mirrorHealthKey('witanime', failedId));
+      }
       const nextUnavailable =
         failedId && !witanimeUnavailableIds.includes(failedId)
           ? [...witanimeUnavailableIds, failedId]
@@ -2915,12 +3192,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (failedId && nextUnavailable !== witanimeUnavailableIds) {
         setWitanimeUnavailableIds(nextUnavailable);
       }
-      const fallbackMirror = witanimeMirrors.find(
-        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
-      );
+      const fallbackMirror = pickBestHealthyMirror(witanimeMirrors, 'witanime', nextUnavailable);
       if (fallbackMirror) {
-        onShowToastRef.current(`${witanimeActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
+        activeLoadStartRef.current = Date.now();
+        onShowToastRef.current(`Skipped dead ${witanimeActiveMirror || 'mirror'} · Playing ${fallbackMirror.label}`);
         handleSelectWitAnimeMirror(fallbackMirror);
+        return;
+      }
+      recordServerFailure(serverHealthKey('witanime'));
+      if (nextAvailableServer) {
+        onShowToastRef.current(`All WitAnime mirrors failed · Switching to ${nextAvailableServer.label}`);
+        handleTryNextServer();
         return;
       }
     } else if (effectiveSource === 'arabic') {
@@ -2930,9 +3212,13 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (arabicTokenRetryKeyRef.current !== retrySig) {
         arabicTokenRetryKeyRef.current = retrySig;
         arabicForceRefreshRef.current = true;
+        activeLoadStartRef.current = Date.now();
         setArabicRefreshNonce((n) => n + 1);
         onShowToastRef.current('Refreshing direct Arabic stream link…');
         return;
+      }
+      if (failedId) {
+        recordServerFailure(mirrorHealthKey('arabic', failedId));
       }
       const nextUnavailable =
         failedId && !arabicUnavailableIds.includes(failedId)
@@ -2941,14 +3227,21 @@ export const WatchView: React.FC<WatchViewProps> = ({
       if (failedId && nextUnavailable !== arabicUnavailableIds) {
         setArabicUnavailableIds(nextUnavailable);
       }
-      const fallbackMirror = arabicMirrors.find(
-        (m) => m.id !== failedId && !nextUnavailable.includes(m.id)
-      );
+      const fallbackMirror = pickBestHealthyMirror(arabicMirrors, 'arabic', nextUnavailable);
       if (fallbackMirror) {
-        onShowToastRef.current(`${arabicActiveMirror || 'Mirror'} failed · Trying ${fallbackMirror.label}`);
+        activeLoadStartRef.current = Date.now();
+        onShowToastRef.current(`Skipped dead ${arabicActiveMirror || 'mirror'} · Playing ${fallbackMirror.label}`);
         handleSelectArabicMirror(fallbackMirror);
         return;
       }
+      recordServerFailure(serverHealthKey('arabic'));
+      if (nextAvailableServer) {
+        onShowToastRef.current(`All Arabic mirrors failed · Switching to ${nextAvailableServer.label}`);
+        handleTryNextServer();
+        return;
+      }
+    } else if (effectiveSource) {
+      recordServerFailure(serverHealthKey(effectiveSource));
     }
     setShowStallHint(true);
   }, [
@@ -2966,6 +3259,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
     arabicUnavailableIds,
     arabicMirrors,
     handleSelectArabicMirror,
+    nextAvailableServer,
+    handleTryNextServer,
   ]);
 
   const trimmedMaintenanceNotice = maintenanceNotice.trim();
@@ -3166,39 +3461,83 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </button>
             )}
 
-            {/* In-Stage Episode & Fullscreen Top Action Bar (never opacity-0 so D-pad & 720p TV screens always see and reach it) */}
-            {!episodeDrawerOpen && (!isTvMode || isFullscreen || pseudoFullscreen) && (!isFilmMode || isFullscreen || pseudoFullscreen) && (
-              <div className="absolute top-3 left-3 z-30 flex flex-wrap items-center gap-2">
-                {!isFilmMode && (
-                  <button
-                    type="button"
-                    onClick={() => setEpisodeDrawerOpen(true)}
-                    title="Browse seasons & episodes without leaving playback (E)"
-                    aria-label="Open episode and season drawer"
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white opacity-90 hover:opacity-100 hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer"
-                  >
-                    <ListVideo className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                    <span className="tabular-nums">
-                      {currentTitle.kind === 'Series'
-                        ? `S${currentTitle.season} · E${currentTitle.episode}`
-                        : `Ep ${currentTitle.episode}`}
-                    </span>
-                  </button>
-                )}
+            {/* In-Stage Episode, Quick Switch & Fullscreen Top Action Bar (never opacity-0 so D-pad & 720p TV screens always see and reach it) */}
+            {!episodeDrawerOpen &&
+              !quickSwitchOpen &&
+              (isTvMode || isFullscreen || pseudoFullscreen || !isFilmMode) && (
+                <div className="absolute top-3 left-3 z-30 flex flex-wrap items-center gap-2">
+                  {!isFilmMode && (!isTvMode || isFullscreen || pseudoFullscreen) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickSwitchOpen(false);
+                        setEpisodeDrawerOpen(true);
+                      }}
+                      title="Browse seasons & episodes without leaving playback (E)"
+                      aria-label="Open episode and season drawer"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white opacity-90 hover:opacity-100 hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer"
+                    >
+                      <ListVideo className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                      <span className="tabular-nums">
+                        {currentTitle.kind === 'Series'
+                          ? `S${currentTitle.season} · E${currentTitle.episode}`
+                          : `Ep ${currentTitle.episode}`}
+                      </span>
+                    </button>
+                  )}
 
-                {isTvMode && (isFullscreen || pseudoFullscreen) && nextTarget && (
-                  <button
-                    type="button"
-                    onClick={advanceToNextEpisode}
-                    title={`Play next: ${nextTarget.title}`}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#e11d48]/50 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white hover:bg-[#e11d48] transition-colors cursor-pointer"
-                  >
-                    <span>Next · {nextTarget.label}</span>
-                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            )}
+                  {(isTvMode || isFullscreen || pseudoFullscreen) && (
+                    <>
+                      <button
+                        ref={quickSwitchTriggerRef}
+                        type="button"
+                        onClick={() => {
+                          setEpisodeDrawerOpen(false);
+                          setQuickSwitchTab('servers');
+                          setQuickSwitchOpen(true);
+                        }}
+                        title="Quick switch server or mirror (V)"
+                        aria-label="Quick switch streaming server"
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white opacity-90 hover:opacity-100 hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer"
+                      >
+                        <Server className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                        <span>Servers</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEpisodeDrawerOpen(false);
+                          setQuickSwitchTab('subtitles');
+                          setQuickSwitchOpen(true);
+                        }}
+                        title="Quick switch Arabic subtitle track (C)"
+                        aria-label="Quick switch subtitles"
+                        className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer ${
+                          arSubEnabled
+                            ? 'border-[#e11d48]/70 bg-[#e11d48]/25 text-white hover:bg-[#e11d48]'
+                            : 'border-white/20 bg-[#09090d]/92 text-white opacity-90 hover:opacity-100 hover:border-[#e11d48] hover:bg-[#e11d48]'
+                        }`}
+                      >
+                        <Subtitles className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
+                        <span>{arSubEnabled ? 'Subs · ON' : 'Subs'}</span>
+                      </button>
+                    </>
+                  )}
+
+                  {isTvMode && (isFullscreen || pseudoFullscreen) && nextTarget && (
+                    <button
+                      type="button"
+                      onClick={advanceToNextEpisode}
+                      title={`Play next: ${nextTarget.title}`}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#e11d48]/50 bg-[#09090d]/92 px-3.5 text-xs font-semibold text-white hover:bg-[#e11d48] transition-colors cursor-pointer"
+                    >
+                      <span>Next · {nextTarget.label}</span>
+                      <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              )}
 
             {/* Slide-Out In-Player Episode & Season Switcher Drawer */}
             {!isFilmMode && episodeDrawerOpen && (
@@ -3263,22 +3602,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     )}
 
                     {useChunks && chunkOptions.length > 1 && (
-                      <select
-                        aria-label="Select episode range in drawer"
-                        value={safeChunk}
-                        onChange={(e) => setActiveEpChunk(Number(e.target.value))}
-                        className="min-h-[42px] flex-1 min-w-[120px] rounded-lg border border-white/15 bg-[#171720] px-2.5 text-xs font-semibold text-white tabular-nums focus:border-[#e11d48]"
-                      >
-                        {chunkOptions.map((c) => (
-                          <option key={c.idx} value={c.idx}>
-                            {c.label}
-                          </option>
-                        ))}
-                      </select>
+                      <div className="relative flex-1 min-w-[116px]">
+                        <select
+                          aria-label="Select episode range in drawer"
+                          value={safeChunk}
+                          onChange={(e) => setActiveEpChunk(Number(e.target.value))}
+                          className="min-h-[40px] w-full appearance-none rounded-lg border border-white/[0.1] bg-white/[0.04] pl-3 pr-8 text-xs font-semibold text-white tabular-nums transition-colors hover:bg-white/[0.07] focus:border-[#e11d48]/70 cursor-pointer"
+                        >
+                          {chunkOptions.map((c) => (
+                            <option key={c.idx} value={c.idx} className="bg-[#14141c] text-white">
+                              {c.label}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#9e989a]" />
+                      </div>
                     )}
 
                     {!isTvMode && (
-                      <form onSubmit={handleJumpSubmit} className="flex flex-1 min-w-[130px] items-center gap-1.5" noValidate>
+                      <form
+                        onSubmit={handleJumpSubmit}
+                        className="flex flex-1 min-w-[136px] items-center rounded-lg border border-white/[0.1] bg-white/[0.04] p-0.5 transition-colors focus-within:border-[#e11d48]/70 focus-within:bg-white/[0.06]"
+                        noValidate
+                      >
                         <input
                           type="number"
                           min={minEpNum}
@@ -3292,12 +3638,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           placeholder={totalEps ? `Ep ${minEpNum}–${maxEpNum}` : 'Ep #'}
                           disabled={totalEps === 0}
                           aria-label="Jump to episode in drawer"
-                          className="min-h-[38px] w-full rounded-lg border border-white/12 bg-[#16161d] px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
+                          className="min-h-[34px] w-full min-w-0 bg-transparent px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:outline-none disabled:opacity-45 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                         />
                         <button
                           type="submit"
                           disabled={totalEps === 0}
-                          className="min-h-[38px] shrink-0 rounded-lg border border-[#e11d48]/45 bg-[#e11d48]/20 px-3 text-xs font-semibold text-white hover:bg-[#e11d48] cursor-pointer"
+                          className="min-h-[34px] shrink-0 rounded-md bg-[#e11d48]/20 px-3 text-xs font-semibold text-[#fda4af] hover:bg-[#e11d48] hover:text-white disabled:opacity-45 transition-colors cursor-pointer"
                         >
                           Go
                         </button>
@@ -3306,7 +3652,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </div>
                   )}
 
-                  <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                  <div className="episode-scroll flex-1 overflow-y-auto p-3 space-y-1.5">
                     {epLoading ? (
                       <p className="p-3 text-xs text-[#9e989a]">Loading episodes…</p>
                     ) : totalEps === 0 ? (
@@ -3316,64 +3662,465 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         const isAnime = currentTitle.kind === 'Anime';
                         const epNum = isAnime ? Number(entry) : Number((entry as TMDBEpisode).episode_number);
                         const epObj = isAnime ? null : (entry as TMDBEpisode);
+                        const epMeta = isAnime ? animeEpMeta[epNum] : undefined;
                         const seasonNum = isAnime ? 1 : currentTitle.season;
                         const selected = epNum === Number(currentTitle.episode);
                         const isWatched = Boolean(watchedSet[episodeWatchEntryKey(seasonNum, epNum)]);
-                        const still = epObj?.still_path ? `https://image.tmdb.org/t/p/w300${epObj.still_path}` : '';
+                        const still = isAnime
+                          ? epMeta?.image || ''
+                          : epObj?.still_path
+                            ? `https://image.tmdb.org/t/p/w300${epObj.still_path}`
+                            : '';
+                        const displayTitle = isAnime
+                          ? epMeta?.title || `Episode ${epNum}`
+                          : epObj?.name || `Episode ${epNum}`;
+                        const runtimeMin = isAnime ? epMeta?.runtime || 0 : Number((epObj as any)?.runtime) || 0;
+                        const hasRealTitle = isAnime ? Boolean(epMeta?.title) : true;
 
                         return (
                           <button
                             key={`drawer-ep-${epNum}`}
                             ref={selected ? drawerActiveBtnRef : null}
                             type="button"
+                            title={epMeta?.overview || displayTitle}
                             onClick={() => {
                               handleSelectEpisode(epNum);
                               setEpisodeDrawerOpen(false);
                             }}
-                            className={`flex w-full items-center gap-3 rounded-xl border p-2 text-left transition-colors cursor-pointer ${
+                            className={`group flex w-full items-center gap-3 rounded-xl border px-2.5 py-2 text-left transition-colors cursor-pointer ${
                               selected
-                                ? 'border-[#e11d48] bg-[#221218]'
-                                : 'border-white/[0.06] bg-[#14141c] hover:border-white/25 hover:bg-[#1a1a24]'
+                                ? 'border-[#e11d48]/50 bg-[#e11d48]/[0.12]'
+                                : 'border-white/[0.05] bg-white/[0.025] hover:border-white/[0.14] hover:bg-white/[0.06]'
                             }`}
                           >
-                            {still ? (
-                              <img
-                                src={still}
-                                alt=""
-                                loading="lazy"
-                                referrerPolicy="no-referrer"
-                                className="h-11 w-18 shrink-0 rounded-md object-cover bg-[#181820]"
-                              />
-                            ) : (
-                              <span
-                                className={`grid h-10 w-10 shrink-0 place-items-center rounded-lg text-xs font-bold tabular-nums ${
-                                  selected
-                                    ? 'bg-[#e11d48] text-white'
-                                    : isWatched
-                                      ? 'bg-white/[0.06] text-[#9e989a]'
-                                      : 'bg-white/[0.1] text-white'
-                                }`}
-                              >
-                                {String(epNum).padStart(2, '0')}
-                              </span>
-                            )}
+                            <EpisodeThumb
+                              epNum={epNum}
+                              src={still}
+                              selected={selected}
+                              isWatched={isWatched}
+                              size="sm"
+                            />
                             <div className="min-w-0 flex-1">
-                              <p className="truncate text-xs font-semibold text-white">
-                                {isAnime ? `Episode ${epNum}` : epObj?.name || `Episode ${epNum}`}
-                              </p>
-                              <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#9e989a] tabular-nums">
-                                <span>
-                                  {isAnime
-                                    ? `Ep ${String(epNum).padStart(2, '0')}`
-                                    : `S${String(seasonNum).padStart(2, '0')} · E${String(epNum).padStart(2, '0')}`}
-                                </span>
-                                {selected && <span className="font-semibold text-[#fb7185]">· Playing</span>}
-                                {!selected && isWatched && <span className="text-[#86efac]">· Watched</span>}
-                              </p>
+                              {!hasRealTitle ? (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className={`truncate text-xs font-semibold ${selected ? 'text-white' : isWatched ? 'text-[#a8a2a5]' : 'text-[#ece7e8]'}`}>
+                                    {displayTitle}
+                                  </span>
+                                  {selected && (
+                                    <span className="shrink-0 text-[11px] font-semibold text-[#fb7185] whitespace-nowrap">
+                                      Playing
+                                    </span>
+                                  )}
+                                  {!selected && isWatched && (
+                                    <span className="shrink-0 text-[11px] text-[#9e989a] whitespace-nowrap">
+                                      Watched
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <>
+                                  <p className={`truncate text-xs font-semibold ${selected ? 'text-white' : isWatched ? 'text-[#a8a2a5]' : 'text-[#ece7e8]'}`}>
+                                    {displayTitle}
+                                  </p>
+                                  <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#9e989a] tabular-nums">
+                                    <span>
+                                      {isAnime
+                                        ? `EP ${String(epNum).padStart(2, '0')}`
+                                        : `S${String(seasonNum).padStart(2, '0')} · E${String(epNum).padStart(2, '0')}`}
+                                    </span>
+                                    {runtimeMin > 0 && <span>{`· ${runtimeMin}m`}</span>}
+                                    {selected && <span className="font-semibold text-[#fb7185]">· Playing</span>}
+                                    {!selected && isWatched && <span className="text-[#9e989a]">· Watched</span>}
+                                  </p>
+                                </>
+                              )}
                             </div>
                           </button>
                         );
                       })
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Slide-Out In-Player Quick Switch Drawer (Servers & Subtitles for TV Remote / Fullscreen) */}
+            {quickSwitchOpen && (
+              <>
+                <div
+                  aria-hidden="true"
+                  onClick={() => setQuickSwitchOpen(false)}
+                  className="absolute inset-0 z-30 bg-black/70"
+                />
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Quick switch servers and subtitles"
+                  className="absolute inset-y-0 right-0 z-40 flex w-[min(92vw,390px)] flex-col border-l border-white/[0.12] bg-[#0b0b10] shadow-[-16px_0_48px_rgba(0,0,0,0.85)]"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3">
+                    <div className="inline-flex items-center gap-1.5" role="tablist" aria-label="Quick switch sections">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={quickSwitchTab === 'servers'}
+                        onClick={() => setQuickSwitchTab('servers')}
+                        className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                          quickSwitchTab === 'servers'
+                            ? 'bg-[#e11d48] text-white'
+                            : 'border border-white/10 bg-[#15151d] text-[#c8c2c5] hover:border-white/25 hover:text-white'
+                        }`}
+                      >
+                        <Server className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Servers</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={quickSwitchTab === 'subtitles'}
+                        onClick={() => setQuickSwitchTab('subtitles')}
+                        className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                          quickSwitchTab === 'subtitles'
+                            ? 'bg-[#e11d48] text-white'
+                            : 'border border-white/10 bg-[#15151d] text-[#c8c2c5] hover:border-white/25 hover:text-white'
+                        }`}
+                      >
+                        <Subtitles className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Subs</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={quickSwitchTab === 'playback'}
+                        onClick={() => setQuickSwitchTab('playback')}
+                        className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                          quickSwitchTab === 'playback'
+                            ? 'bg-[#e11d48] text-white'
+                            : 'border border-white/10 bg-[#15151d] text-[#c8c2c5] hover:border-white/25 hover:text-white'
+                        }`}
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Playback</span>
+                      </button>
+                    </div>
+                    <button
+                      ref={quickSwitchCloseBtnRef}
+                      type="button"
+                      data-tv-initial="true"
+                      onClick={() => setQuickSwitchOpen(false)}
+                      aria-label="Close quick switch drawer"
+                      className="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-white/10 bg-[#15151d] text-[#d4ced0] hover:border-white/30 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+                    {quickSwitchTab === 'servers' ? (
+                      <>
+                        <div className="space-y-1.5">
+                          <p className="px-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#9e989a]">
+                            Sources
+                          </p>
+                          <div className="space-y-1.5">
+                            {enabledSources.map((src) => {
+                              if (!isSourceVisibleForKind(src, currentTitle.kind, lockedTitleForUrl)) return null;
+                              const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts);
+                              const isAsyncAnimeServer = isAsyncAnimeServerForKind(src, currentTitle.kind, lockedTitleForUrl);
+                              const selected = effectiveSource === src && (Boolean(info.url) || isAsyncAnimeServer);
+                              const srvBadge = formatServerSpeedBadge(
+                                healthRev >= 0 ? getServerHealth(serverHealthKey(src)) : null
+                              );
+                              return (
+                                <button
+                                  key={`qs-srv-${src}`}
+                                  type="button"
+                                  disabled={!info.url && !isAsyncAnimeServer}
+                                  aria-pressed={selected}
+                                  onClick={() => {
+                                    if (isAnimeTitle && audioTrack === 'dub' && !info.supportsDubToggle) {
+                                      setAudioTrack('sub');
+                                    }
+                                    if (src === 'witanime') {
+                                      witAutoFallbackKeyRef.current = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
+                                      witanimeForceRefreshRef.current = true;
+                                      setWitanimeRefreshNonce((n) => n + 1);
+                                    } else if (src === 'arabic') {
+                                      arabicAutoEnteredKeyRef.current = '';
+                                      setArabicPendingFallbackKey('');
+                                      if (activeSource === 'arabic') {
+                                        arabicForceRefreshRef.current = true;
+                                        setArabicRefreshNonce((n) => n + 1);
+                                      }
+                                    }
+                                    activeLoadStartRef.current = Date.now();
+                                    setActiveSource(src);
+                                    setEmbedded(true);
+                                    onUpdateTitleState((prev) => ({ ...prev, sourceProvider: src }));
+                                    if (src !== 'witanime' && src !== 'arabic') {
+                                      setQuickSwitchOpen(false);
+                                    }
+                                  }}
+                                  className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                    selected
+                                      ? 'border-[#e11d48] bg-[#221218] text-white'
+                                      : 'border-white/[0.08] bg-[#14141c] text-[#d4ced0] hover:border-white/25 hover:bg-[#1a1a24] hover:text-white'
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <span className="truncate">{info.label}</span>
+                                    {(info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer) && (
+                                      <span className="shrink-0 text-[10px] font-bold uppercase text-[#fb7185]">
+                                        AR
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-2">
+                                    {srvBadge && (
+                                      <span className={`inline-flex items-center gap-1 text-[10px] font-semibold tabular-nums ${srvBadge.textClass}`}>
+                                        <span className={`h-1.5 w-1.5 rounded-full ${srvBadge.dotClass}`} aria-hidden="true" />
+                                        {srvBadge.label}
+                                      </span>
+                                    )}
+                                    {selected && <Check className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {(effectiveSource === 'witanime' || effectiveSource === 'arabic') && (() => {
+                          const isArabicSrv = effectiveSource === 'arabic';
+                          const serverMirrors = isArabicSrv ? arabicMirrors : witanimeMirrors;
+                          if (!serverMirrors.length) return null;
+                          const serverActiveMirrorId = isArabicSrv ? arabicActiveMirrorId : witanimeActiveMirrorId;
+                          const serverSwitchingId = isArabicSrv ? arabicSwitchingId : witanimeSwitchingId;
+                          const serverUnavailableIds = isArabicSrv ? arabicUnavailableIds : witanimeUnavailableIds;
+
+                          return (
+                            <div className="space-y-1.5">
+                              <p className="px-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#9e989a]">
+                                {isArabicSrv ? 'Arabic Mirrors' : 'WitAnime Mirrors'}
+                              </p>
+                              <div className="space-y-1.5">
+                                {serverMirrors.map((mirror) => {
+                                  const isActiveMirror = serverActiveMirrorId === mirror.id;
+                                  const isLoadingMirror = serverSwitchingId === mirror.id;
+                                  const isUnavailable = serverUnavailableIds.includes(mirror.id);
+                                  const mirrorBadge = formatServerSpeedBadge(
+                                    healthRev >= 0
+                                      ? getServerHealth(mirrorHealthKey(isArabicSrv ? 'arabic' : 'witanime', mirror.id))
+                                      : null
+                                  );
+                                  const isDead = isUnavailable || mirrorBadge?.label === 'Dead';
+
+                                  return (
+                                    <button
+                                      key={`qs-mir-${mirror.id}`}
+                                      type="button"
+                                      aria-pressed={isActiveMirror}
+                                      disabled={Boolean(serverSwitchingId) && !mirror.url}
+                                      onClick={() => {
+                                        activeLoadStartRef.current = Date.now();
+                                        if (isArabicSrv) {
+                                          handleSelectArabicMirror(mirror);
+                                        } else {
+                                          handleSelectWitAnimeMirror(mirror);
+                                        }
+                                        setQuickSwitchOpen(false);
+                                      }}
+                                      className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors cursor-pointer disabled:opacity-55 ${
+                                        isActiveMirror
+                                          ? 'border-[#e11d48] bg-[#221218] text-white'
+                                          : isDead
+                                            ? 'border-white/[0.06] bg-[#121218] text-[#7f797c] hover:border-white/20 hover:text-[#c8c2c5]'
+                                            : 'border-white/[0.08] bg-[#14141c] text-[#d4ced0] hover:border-white/25 hover:bg-[#1a1a24] hover:text-white'
+                                      }`}
+                                    >
+                                      <span className="flex min-w-0 items-center gap-2">
+                                        <span className={`truncate ${isDead && !isActiveMirror ? 'line-through' : ''}`}>
+                                          {isLoadingMirror ? `${mirror.label}…` : mirror.label}
+                                        </span>
+                                        <span className="shrink-0 text-[10px] font-bold uppercase text-[#9e989a]">
+                                          {mirror.quality}
+                                        </span>
+                                      </span>
+                                      <span className="flex shrink-0 items-center gap-2">
+                                        {mirrorBadge ? (
+                                          <span className={`inline-flex items-center gap-1 text-[10px] font-semibold tabular-nums ${mirrorBadge.textClass}`}>
+                                            <span className={`h-1.5 w-1.5 rounded-full ${mirrorBadge.dotClass}`} aria-hidden="true" />
+                                            {mirrorBadge.label}
+                                          </span>
+                                        ) : mirror.url ? (
+                                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
+                                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                                            Ready
+                                          </span>
+                                        ) : null}
+                                        {isActiveMirror && <Check className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                      </>
+                    ) : quickSwitchTab === 'subtitles' ? (
+                      <div className="space-y-3">
+                        <button
+                          type="button"
+                          aria-pressed={arSubEnabled}
+                          onClick={() => {
+                            const next = !arSubEnabled;
+                            setArSubEnabled(next);
+                            onShowToast(next ? 'Arabic subtitles ON' : 'Arabic subtitles OFF');
+                          }}
+                          className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                            arSubEnabled
+                              ? 'border-[#e11d48] bg-[#e11d48] text-white'
+                              : 'border-white/15 bg-[#15151d] text-[#d4ced0] hover:border-white/30 hover:text-white'
+                          }`}
+                        >
+                          <span>Arabic Subtitles</span>
+                          <span className="text-[11px] font-bold uppercase tracking-wide">
+                            {arSubEnabled ? 'ON' : 'OFF'}
+                          </span>
+                        </button>
+
+                        {allArTracks.length === 0 ? (
+                          <p className="rounded-xl border border-white/[0.08] bg-[#14141c] px-3 py-4 text-center text-xs text-[#9e989a]">
+                            No Arabic subtitle tracks loaded for this title yet.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <p className="px-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#9e989a]">
+                              Tracks ({allArTracks.length})
+                            </p>
+                            {allArTracks.map((track) => {
+                              const selected = arSubEnabled && arSelectedTrackId === track.id;
+                              const score = arTrackScores[track.id];
+                              return (
+                                <button
+                                  key={`qs-sub-${track.id}`}
+                                  type="button"
+                                  aria-pressed={selected}
+                                  onClick={() => {
+                                    setArSelectedTrackId(track.id);
+                                    setArSubEnabled(true);
+                                    onShowToast(`Subtitle: ${track.label}`);
+                                    setQuickSwitchOpen(false);
+                                  }}
+                                  className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                                    selected
+                                      ? 'border-[#e11d48] bg-[#221218] text-white'
+                                      : 'border-white/[0.08] bg-[#14141c] text-[#d4ced0] hover:border-white/25 hover:bg-[#1a1a24] hover:text-white'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <p className="truncate text-xs font-semibold">{track.label}</p>
+                                    <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#9e989a] tabular-nums">
+                                      <span>{track.source}</span>
+                                      {track.isAi && <span className="font-bold text-amber-300">· AI</span>}
+                                      {score && (
+                                        <span className="font-semibold text-emerald-300">
+                                          · {score.matchPercent}% match
+                                        </span>
+                                      )}
+                                    </p>
+                                  </div>
+                                  {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#fb7185]" aria-hidden="true" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <p className="px-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#9e989a]">
+                          Auto-Skip & Binge
+                        </p>
+                        {(
+                          [
+                            {
+                              key: 'autoSkipIntro',
+                              label: 'Auto-Skip Intro',
+                              desc: 'Jump past openings automatically once per episode.',
+                            },
+                            {
+                              key: 'autoSkipRecap',
+                              label: 'Auto-Skip Recap',
+                              desc: 'Skip "Previously on…" recaps when timestamps exist.',
+                            },
+                            {
+                              key: 'autoSkipOutro',
+                              label: 'Auto-Skip Outro',
+                              desc: 'Jump past endings (or start next episode if enabled).',
+                            },
+                            {
+                              key: 'autoNextEnabled',
+                              label: 'Auto-Play Next Episode',
+                              desc: 'Show the countdown and continue automatically.',
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const enabled = playerPrefs[opt.key];
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              role="switch"
+                              aria-checked={enabled}
+                              onClick={() => {
+                                setPlayerPrefs((prev) => {
+                                  const next = { ...prev, [opt.key]: !prev[opt.key] };
+                                  savePlayerPrefs(next);
+                                  onShowToast(`${opt.label}: ${next[opt.key] ? 'ON' : 'OFF'}`);
+                                  return next;
+                                });
+                              }}
+                              className={`flex min-h-[54px] w-full items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                                enabled
+                                  ? 'border-[#e11d48]/50 bg-[#e11d48]/[0.12]'
+                                  : 'border-white/[0.08] bg-[#14141c] hover:border-white/25 hover:bg-[#1a1a24]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-semibold text-white">{opt.label}</p>
+                                <p className="mt-0.5 text-[11px] leading-snug text-[#9e989a]">{opt.desc}</p>
+                              </div>
+                              <span
+                                aria-hidden="true"
+                                className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                                  enabled ? 'bg-[#e11d48]' : 'bg-white/[0.14]'
+                                }`}
+                              >
+                                <span
+                                  className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                                    enabled ? 'translate-x-5' : 'translate-x-0'
+                                  }`}
+                                />
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const reset = { ...DEFAULT_PLAYER_PREFS };
+                            setPlayerPrefs(reset);
+                            savePlayerPrefs(reset);
+                            onShowToast('Playback preferences reset');
+                          }}
+                          className="min-h-[40px] w-full rounded-xl border border-white/10 bg-[#14141c] text-xs font-medium text-[#b8b1b3] hover:border-white/25 hover:text-white transition-colors cursor-pointer"
+                        >
+                          Reset playback defaults
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -3408,6 +4155,15 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     onShowToast('MP4 download cancelled');
                   }}
                   arSubEnabled={arSubEnabled}
+                  activeServerLabel={effectiveInfo.label}
+                  playerPrefs={playerPrefs}
+                  sleepAtEnd={sleepAtEnd}
+                  onSleepAtEndChange={setSleepAtEnd}
+                  onOpenQuickSwitch={(tab) => {
+                    setEpisodeDrawerOpen(false);
+                    setQuickSwitchTab(tab);
+                    setQuickSwitchOpen(true);
+                  }}
                   onToggleArSub={() => {
                     setArSubEnabled((prev) => {
                       const next = !prev;
@@ -3780,6 +4536,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       const info = getPlayerSourceInfo(src, lockedTitleForUrl, audioTrack, sourceOpts);
                       const isAsyncAnimeServer = isAsyncAnimeServerForKind(src, currentTitle.kind, lockedTitleForUrl);
                       const selected = effectiveSource === src && (Boolean(info.url) || isAsyncAnimeServer);
+                      const srvBadge = formatServerSpeedBadge(
+                        healthRev >= 0 ? getServerHealth(serverHealthKey(src)) : null
+                      );
                       return (
                         <button
                           key={src}
@@ -3788,9 +4547,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           disabled={!info.url && !isAsyncAnimeServer}
                           aria-pressed={selected}
                           title={
-                            info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer
-                              ? `${info.label} · Arabic subtitles supported`
-                              : info.label
+                            srvBadge
+                              ? `${info.label} · ${srvBadge.label}`
+                              : info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer
+                                ? `${info.label} · Arabic subtitles supported`
+                                : info.label
                           }
                           onClick={() => {
                             if (isAnimeTitle && audioTrack === 'dub' && !info.supportsDubToggle) {
@@ -3809,6 +4570,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                                 setArabicRefreshNonce((n) => n + 1);
                               }
                             }
+                            activeLoadStartRef.current = Date.now();
                             setActiveSource(src);
                             setEmbedded(true);
                             onUpdateTitleState((prev) => ({ ...prev, sourceProvider: src }));
@@ -3816,10 +4578,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           className={`inline-flex items-center gap-1.5 min-h-[44px] lg:min-h-[38px] xl:min-h-[40px] rounded-lg px-3 sm:px-3.5 xl:px-4 text-xs xl:text-sm font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
                             selected
                               ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.38)]'
-                              : 'text-[#b9b3b6] hover:bg-white/[0.06] hover:text-white'
+                              : srvBadge?.label === 'Dead'
+                                ? 'text-[#7f797c] hover:bg-white/[0.06] hover:text-[#d4ced0]'
+                                : 'text-[#b9b3b6] hover:bg-white/[0.06] hover:text-white'
                           }`}
                         >
-                          <span>{info.label}</span>
+                          {srvBadge && (
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${selected ? 'bg-white' : srvBadge.dotClass}`}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className={srvBadge?.label === 'Dead' && !selected ? 'line-through' : undefined}>
+                            {info.label}
+                          </span>
                           {(info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer) && (
                             <span
                               className={`text-[10px] font-bold uppercase tracking-wide ${
@@ -3827,6 +4599,15 @@ export const WatchView: React.FC<WatchViewProps> = ({
                               }`}
                             >
                               AR
+                            </span>
+                          )}
+                          {srvBadge && (
+                            <span
+                              className={`hidden sm:inline text-[10px] font-semibold tabular-nums ${
+                                selected ? 'text-white/85' : srvBadge.textClass
+                              }`}
+                            >
+                              {srvBadge.label}
                             </span>
                           )}
                         </button>
@@ -4128,34 +4909,56 @@ export const WatchView: React.FC<WatchViewProps> = ({
                       const isLoadingMirror = serverSwitchingId === mirror.id;
                       const isReady = Boolean(mirror.url);
                       const isUnavailable = serverUnavailableIds.includes(mirror.id);
+                      const mirrorBadge = formatServerSpeedBadge(
+                        healthRev >= 0
+                          ? getServerHealth(mirrorHealthKey(isArabicSrv ? 'arabic' : 'witanime', mirror.id))
+                          : null
+                      );
+                      const isDead = isUnavailable || mirrorBadge?.label === 'Dead';
                       return (
                         <button
                           key={mirror.id}
                           type="button"
                           aria-pressed={isActiveMirror}
                           disabled={Boolean(serverSwitchingId) && !isReady}
-                          onClick={() =>
-                            isArabicSrv ? handleSelectArabicMirror(mirror) : handleSelectWitAnimeMirror(mirror)
-                          }
+                          onClick={() => {
+                            activeLoadStartRef.current = Date.now();
+                            if (isArabicSrv) {
+                              handleSelectArabicMirror(mirror);
+                            } else {
+                              handleSelectWitAnimeMirror(mirror);
+                            }
+                          }}
                           title={
-                            isUnavailable
+                            isDead
                               ? `${mirror.label} (${mirror.quality}) failed earlier — click to retry`
-                              : isReady
-                                ? `Instant switch to ${mirror.label} (${mirror.quality})`
-                                : `Load ${mirror.label} (${mirror.quality}) server`
+                              : mirrorBadge
+                                ? `${mirror.label} (${mirror.quality}) · ${mirrorBadge.label}`
+                                : isReady
+                                  ? `Instant switch to ${mirror.label} (${mirror.quality})`
+                                  : `Load ${mirror.label} (${mirror.quality}) server`
                           }
                           className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer disabled:opacity-60 ${
                             isActiveMirror
                               ? 'bg-[#e11d48] text-white shadow-[0_3px_10px_rgba(225,29,72,0.35)]'
-                              : isUnavailable
+                              : isDead
                                 ? 'border border-white/[0.06] bg-[#16161d] text-[#7f797c] hover:border-white/20 hover:text-[#c8c2c5]'
                                 : 'border border-white/10 bg-[#1a1a23] text-[#c8c2c5] hover:border-white/25 hover:text-white'
                           }`}
                         >
-                          {isReady && !isActiveMirror && !isUnavailable && (
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                          {mirrorBadge ? (
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${isActiveMirror ? 'bg-white' : mirrorBadge.dotClass}`}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            isReady &&
+                            !isActiveMirror &&
+                            !isDead && (
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" aria-hidden="true" />
+                            )
                           )}
-                          <span className={isUnavailable && !isActiveMirror ? 'line-through' : undefined}>
+                          <span className={isDead && !isActiveMirror ? 'line-through' : undefined}>
                             {isLoadingMirror ? `${mirror.label}…` : mirror.label}
                           </span>
                           <span
@@ -4165,6 +4968,15 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           >
                             {mirror.quality}
                           </span>
+                          {mirrorBadge && (
+                            <span
+                              className={`text-[10px] font-semibold tabular-nums ${
+                                isActiveMirror ? 'text-white/85' : mirrorBadge.textClass
+                              }`}
+                            >
+                              {mirrorBadge.label}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -4611,14 +5423,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
         {/* Episodes / About Panel */}
         <aside
           data-tv-inert={episodeDrawerOpen || (isTvMode && theaterMode) ? 'true' : undefined}
-          className="flex flex-col rounded-2xl border border-white/[0.08] bg-[#101015] overflow-hidden max-h-[460px] sm:max-h-[520px] lg:max-h-[calc(100vh-140px)]"
+          className="flex flex-col rounded-2xl border border-white/[0.07] bg-[#0f0f14] overflow-hidden max-h-[460px] sm:max-h-[520px] lg:max-h-[calc(100vh-140px)]"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3.5">
+          <div className="relative flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
             <div className="min-w-0">
-              <h2 className="font-display text-base xl:text-lg font-bold text-white">
+              <h2 className="font-display text-base xl:text-lg font-bold tracking-tight text-white">
                 {isFilmMode ? 'About this title' : 'Episodes'}
               </h2>
-              <p className="text-xs xl:text-sm text-[#9e989a] truncate tabular-nums">
+              <p className="text-xs text-[#9e989a] truncate tabular-nums">
                 {isFilmMode
                   ? 'Feature presentation'
                   : epLoading
@@ -4634,101 +5446,124 @@ export const WatchView: React.FC<WatchViewProps> = ({
             {!isFilmMode && (
               <div className="flex items-center gap-1.5 shrink-0">
                 {seasons.length > 1 && (
-                  <select
-                    aria-label="Select season"
-                    value={currentTitle.season}
-                    onChange={(e) => {
-                      const nextSeason = Number(e.target.value);
-                      setEpLimit(24);
-                      setActiveEpChunk(0);
-                      onUpdateTitleState((prev) => ({
-                        ...prev,
-                        season: nextSeason,
-                        episode: 1,
-                        watchedSeconds: 0,
-                        durationSeconds: 0,
-                        resumePending: false,
-                      }));
-                    }}
-                    className="min-h-[44px] md:h-9 xl:h-10 max-w-[130px] rounded-lg border border-white/15 bg-[#191921] px-2.5 text-xs xl:text-sm text-white focus:border-[#e11d48]"
-                  >
-                    {seasons.map((s) => (
-                      <option key={s.season_number} value={s.season_number}>
-                        {s.name || `Season ${s.season_number}`}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative">
+                    <select
+                      aria-label="Select season"
+                      value={currentTitle.season}
+                      onChange={(e) => {
+                        const nextSeason = Number(e.target.value);
+                        setEpLimit(24);
+                        setActiveEpChunk(0);
+                        onUpdateTitleState((prev) => ({
+                          ...prev,
+                          season: nextSeason,
+                          episode: 1,
+                          watchedSeconds: 0,
+                          durationSeconds: 0,
+                          resumePending: false,
+                        }));
+                      }}
+                      className="min-h-[40px] lg:h-9 max-w-[132px] appearance-none rounded-lg border border-white/[0.1] bg-white/[0.04] pl-2.5 pr-7 text-xs font-medium text-white transition-colors hover:bg-white/[0.08] focus:border-[#e11d48]/70 cursor-pointer"
+                    >
+                      {seasons.map((s) => (
+                        <option key={s.season_number} value={s.season_number} className="bg-[#14141c] text-white">
+                          {s.name || `Season ${s.season_number}`}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#9e989a]" />
+                  </div>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setEpOrder((o) => (o === 1 ? -1 : 1))}
-                  aria-label="Reverse episode order"
-                  title="Reverse episode order"
-                  className="grid h-11 w-11 lg:h-9 lg:w-9 xl:h-10 xl:w-10 place-items-center rounded-lg bg-[#191921] text-[#d4ced0] hover:bg-[#24242e] hover:text-white transition-colors cursor-pointer"
-                >
-                  <ArrowUpDown className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCompactMode((c) => !c);
-                    setEpLimit((l) => (compactMode ? 24 : Math.max(60, l)));
-                  }}
-                  aria-pressed={compactMode}
-                  aria-label={compactMode ? 'Switch to detailed episode list' : 'Switch to numbered grid'}
-                  title={compactMode ? 'Detailed list' : 'Number grid'}
-                  className={`grid h-11 w-11 lg:h-9 lg:w-9 xl:h-10 xl:w-10 place-items-center rounded-lg transition-colors cursor-pointer ${
-                    compactMode
-                      ? 'bg-[#e11d48]/20 text-[#fb7185]'
-                      : 'bg-[#191921] text-[#d4ced0] hover:bg-[#24242e] hover:text-white'
-                  }`}
-                >
-                  {compactMode ? <List className="h-4 w-4" /> : <LayoutGrid className="h-4 w-4" />}
-                </button>
+                <div className="flex items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setEpOrder((o) => (o === 1 ? -1 : 1))}
+                    aria-label="Reverse episode order"
+                    title="Reverse episode order"
+                    className="grid h-10 w-10 lg:h-8 lg:w-8 xl:h-9 xl:w-9 place-items-center rounded-md text-[#b8b1b3] hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                  >
+                    <ArrowUpDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompactMode((c) => !c);
+                      setEpLimit((l) => (compactMode ? 24 : Math.max(60, l)));
+                    }}
+                    aria-pressed={compactMode}
+                    aria-label={compactMode ? 'Switch to detailed episode list' : 'Switch to numbered grid'}
+                    title={compactMode ? 'Detailed list' : 'Number grid'}
+                    className={`grid h-10 w-10 lg:h-8 lg:w-8 xl:h-9 xl:w-9 place-items-center rounded-md transition-colors cursor-pointer ${
+                      compactMode
+                        ? 'bg-[#e11d48]/22 text-[#fb7185]'
+                        : 'text-[#b8b1b3] hover:bg-white/[0.08] hover:text-white'
+                    }`}
+                  >
+                    {compactMode ? <List className="h-3.5 w-3.5" /> : <LayoutGrid className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!isFilmMode && totalEps > 0 && watchedCountInSeason > 0 && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/[0.04]">
+                <div
+                  className="h-full bg-[#e11d48] transition-[width] duration-300"
+                  style={{ width: `${Math.min(100, Math.round((watchedCountInSeason / totalEps) * 100))}%` }}
+                />
               </div>
             )}
           </div>
 
           {!isFilmMode && (
-            <div className="border-b border-white/[0.06] px-3.5 py-2.5 space-y-2">
-              {useChunks && chunkOptions.length > 1 && (
-                <select
-                  aria-label="Select episode range"
-                  value={safeChunk}
-                  onChange={(e) => setActiveEpChunk(Number(e.target.value))}
-                  className="min-h-[40px] lg:h-9 w-full rounded-lg border border-white/15 bg-[#191921] px-3 text-xs xl:text-sm font-semibold text-white tabular-nums focus:border-[#e11d48]"
+            <div className="border-b border-white/[0.06] px-3.5 py-2.5">
+              <div className="flex items-center gap-2">
+                {useChunks && chunkOptions.length > 1 && (
+                  <div className="relative shrink-0 w-[124px] sm:w-[136px] lg:w-[118px] xl:w-[132px]">
+                    <select
+                      aria-label="Select episode range"
+                      value={safeChunk}
+                      onChange={(e) => setActiveEpChunk(Number(e.target.value))}
+                      className="min-h-[40px] lg:h-9 w-full appearance-none rounded-lg border border-white/[0.09] bg-white/[0.04] pl-3 pr-7 text-xs font-semibold text-white tabular-nums transition-colors hover:bg-white/[0.07] focus:border-[#e11d48]/70 cursor-pointer"
+                    >
+                      {chunkOptions.map((c) => (
+                        <option key={c.idx} value={c.idx} className="bg-[#14141c] text-white">
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#9e989a]" />
+                  </div>
+                )}
+                <form
+                  onSubmit={handleJumpSubmit}
+                  className="flex min-w-0 flex-1 items-center rounded-lg border border-white/[0.09] bg-white/[0.04] p-0.5 transition-colors focus-within:border-[#e11d48]/70 focus-within:bg-white/[0.06]"
+                  noValidate
                 >
-                  {chunkOptions.map((c) => (
-                    <option key={c.idx} value={c.idx}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <form onSubmit={handleJumpSubmit} className="flex items-center gap-2" noValidate>
-                <input
-                  type="number"
-                  min={minEpNum}
-                  max={Math.max(minEpNum, maxEpNum)}
-                  value={jumpInput}
-                  onChange={(e) => {
-                    setJumpInput(e.target.value);
-                    setJumpMessage('');
-                    setJumpErr(false);
-                  }}
-                  placeholder={totalEps ? `Jump to ep (${minEpNum}–${maxEpNum})` : 'Jump to ep #'}
-                  disabled={totalEps === 0}
-                  aria-label="Jump to episode number"
-                  className="min-h-[44px] lg:h-9 xl:h-10 w-full rounded-lg border border-white/12 bg-[#16161d] px-3 text-xs xl:text-sm text-white placeholder:text-[#7f797c] focus:border-[#e11d48] disabled:opacity-45"
-                />
-                <button
-                  type="submit"
-                  disabled={totalEps === 0}
-                  className="min-h-[44px] lg:h-9 xl:h-10 shrink-0 rounded-lg border border-[#e11d48]/40 bg-[#e11d48]/15 px-4 text-xs xl:text-sm font-semibold text-white hover:bg-[#e11d48] disabled:opacity-45 transition-colors cursor-pointer"
-                >
-                  Go
-                </button>
-              </form>
+                  <input
+                    type="number"
+                    min={minEpNum}
+                    max={Math.max(minEpNum, maxEpNum)}
+                    value={jumpInput}
+                    onChange={(e) => {
+                      setJumpInput(e.target.value);
+                      setJumpMessage('');
+                      setJumpErr(false);
+                    }}
+                    placeholder={totalEps ? `Jump (${minEpNum}–${maxEpNum})` : 'Jump to ep #'}
+                    disabled={totalEps === 0}
+                    aria-label="Jump to episode number"
+                    className="min-h-[34px] lg:h-8 w-full min-w-0 bg-transparent px-2.5 text-xs xl:text-[13px] text-white placeholder:text-[#7f797c] focus:outline-none disabled:opacity-45 tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={totalEps === 0}
+                    className="min-h-[34px] lg:h-8 shrink-0 rounded-md bg-[#e11d48]/18 px-3.5 text-xs font-semibold text-[#fda4af] hover:bg-[#e11d48] hover:text-white disabled:opacity-45 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Go
+                  </button>
+                </form>
+              </div>
               {jumpMessage && (
                 <p className={`mt-1.5 text-[11px] xl:text-xs ${jumpErr ? 'text-[#fda4af]' : 'text-[#9e989a]'}`}>
                   {jumpMessage}
@@ -4737,7 +5572,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto p-3 xl:p-3.5">
+          <div className="episode-scroll flex-1 overflow-y-auto p-3">
             {isFilmMode ? (
               <div className="p-2 space-y-2.5">
                 <strong className="block text-sm xl:text-base font-semibold text-white">{currentTitle.title}</strong>
@@ -4760,7 +5595,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
               <p className="p-3 text-xs xl:text-sm text-[#9e989a]">No released episodes are available yet.</p>
             ) : compactMode ? (
               <div className="space-y-3">
-                <div className="grid grid-cols-5 sm:grid-cols-7 md:grid-cols-9 lg:grid-cols-4 gap-2">
+                <div className="grid grid-cols-5 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-5 gap-1.5">
                   {displayList.map((entry) => {
                     const isAnime = currentTitle.kind === 'Anime';
                     const epNum = isAnime ? Number(entry) : Number((entry as TMDBEpisode).episode_number);
@@ -4777,10 +5612,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         title={`Episode ${epNum}${isWatched ? ' (Watched)' : ''}`}
                         className={`relative min-h-[44px] xl:h-11 rounded-lg border text-xs xl:text-sm font-semibold tabular-nums transition-colors cursor-pointer ${
                           selected
-                            ? 'border-[#e11d48] bg-[#e11d48] text-white shadow-[0_4px_12px_rgba(225,29,72,0.35)]'
+                            ? 'border-[#e11d48] bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.4)]'
                             : isWatched
-                              ? 'border-white/[0.08] bg-[#181822] text-[#a8a2a5] hover:border-white/25 hover:text-white'
-                              : 'border-white/[0.08] bg-[#15151c] text-[#e4dfe0] hover:border-white/25 hover:bg-[#1d1d26] hover:text-white'
+                              ? 'border-white/[0.06] bg-white/[0.025] text-[#8e888a] hover:border-white/20 hover:bg-white/[0.06] hover:text-white'
+                              : 'border-white/[0.07] bg-white/[0.04] text-[#ece7e8] hover:border-white/22 hover:bg-white/[0.09] hover:text-white'
                         }`}
                       >
                         {String(epNum).padStart(2, '0')}
@@ -4796,7 +5631,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setEpLimit((l) => l + 48)}
-                    className="min-h-[44px] w-full rounded-lg border border-white/15 bg-[#17171c] py-2.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-[#e11d48] hover:text-white cursor-pointer"
+                    className="min-h-[44px] w-full rounded-lg border border-white/12 bg-white/[0.04] py-2.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-[#e11d48]/60 hover:bg-white/[0.07] hover:text-white transition-colors cursor-pointer"
                   >
                     Load {Math.min(48, totalEps - visibleLimit)} more episodes
                   </button>
@@ -4804,87 +5639,120 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </div>
             ) : (
               <div className="space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+                <div
+                  className={
+                    currentTitle.kind === 'Anime' &&
+                    !displayList.some((entry) => Boolean(animeEpMeta[Number(entry)]?.image || animeEpMeta[Number(entry)]?.title))
+                      ? 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-1 gap-1.5'
+                      : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2'
+                  }
+                >
                   {displayList.map((entry) => {
                     const isAnime = currentTitle.kind === 'Anime';
                     const epNum = isAnime ? Number(entry) : Number((entry as TMDBEpisode).episode_number);
                     const epObj = isAnime ? null : (entry as TMDBEpisode);
+                    const epMeta = isAnime ? animeEpMeta[epNum] : undefined;
                     const seasonNum = isAnime ? 1 : currentTitle.season;
                     const selected = epNum === Number(currentTitle.episode);
                     const isWatched = Boolean(watchedSet[episodeWatchEntryKey(seasonNum, epNum)]);
-                    // Only show episode stills when real episode artwork exists (no repetitive anime cover clones)
-                    const realEpisodeStill = epObj?.still_path ? `https://image.tmdb.org/t/p/w300${epObj.still_path}` : '';
+                    const realEpisodeStill = isAnime
+                      ? epMeta?.image || ''
+                      : epObj?.still_path
+                        ? `https://image.tmdb.org/t/p/w300${epObj.still_path}`
+                        : '';
+                    const displayTitle = isAnime
+                      ? epMeta?.title || `Episode ${epNum}`
+                      : epObj?.name || `Episode ${epNum}`;
+                    const runtimeMin = isAnime ? epMeta?.runtime || 0 : Number((epObj as any)?.runtime) || 0;
+                    const hasRealTitle = isAnime ? Boolean(epMeta?.title) : true;
+                    const compactRow = isAnime && !realEpisodeStill && !hasRealTitle;
 
                     return (
                       <div
                         key={epNum}
-                        className={`group flex items-center gap-2 rounded-xl border p-2 transition-colors ${
+                        className={`group flex items-center rounded-xl border transition-colors ${
+                          compactRow ? 'gap-1.5 px-2 py-1.5' : 'gap-2 p-2'
+                        } ${
                           selected
-                            ? 'border-[#e11d48]/55 bg-[#201419]'
-                            : 'border-white/[0.05] bg-[#14141b]/70 hover:border-white/[0.12] hover:bg-[#191922]'
+                            ? 'border-[#e11d48]/50 bg-[#e11d48]/[0.11]'
+                            : 'border-white/[0.045] bg-white/[0.025] hover:border-white/[0.13] hover:bg-white/[0.06]'
                         }`}
                       >
                         <button
                           ref={selected ? activeEpisodeBtnRef : null}
                           data-tv-initial={selected ? 'true' : undefined}
                           type="button"
+                          title={epMeta?.overview || displayTitle}
                           onClick={() => handleSelectEpisode(epNum)}
-                          className="flex min-h-[44px] flex-1 min-w-0 items-center gap-3 rounded-lg text-left cursor-pointer"
+                          className={`flex flex-1 min-w-0 items-center rounded-lg text-left cursor-pointer ${
+                            compactRow ? 'min-h-[40px] gap-2.5' : 'min-h-[44px] gap-3'
+                          }`}
                         >
-                          {realEpisodeStill ? (
-                            <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-[#181820]">
-                              <img
-                                src={realEpisodeStill}
-                                alt=""
-                                loading="lazy"
-                                referrerPolicy="no-referrer"
-                                className="h-full w-full object-cover"
-                              />
-                              {selected && (
-                                <span className="absolute inset-0 grid place-items-center bg-black/45">
-                                  <Play className="h-3.5 w-3.5 fill-white text-white" />
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <div
-                              className={`grid h-11 w-11 shrink-0 place-items-center rounded-lg text-xs xl:text-sm font-bold tabular-nums transition-colors ${
-                                selected
-                                  ? 'bg-[#e11d48] text-white'
-                                  : isWatched
-                                    ? 'bg-white/[0.05] text-[#8e888a]'
-                                    : 'bg-white/[0.07] text-[#e4dfe0] group-hover:bg-white/[0.12]'
-                              }`}
-                            >
-                              {selected ? <Play className="h-3.5 w-3.5 fill-current ml-0.5" /> : String(epNum).padStart(2, '0')}
-                            </div>
-                          )}
+                          <EpisodeThumb
+                            epNum={epNum}
+                            src={realEpisodeStill}
+                            selected={selected}
+                            isWatched={isWatched}
+                            size="md"
+                          />
 
                           <div className="min-w-0 flex-1">
-                            <div
-                              className={`text-[13px] xl:text-sm font-semibold truncate ${
-                                selected ? 'text-white' : isWatched ? 'text-[#a8a2a5]' : 'text-[#e4dfe0]'
-                              }`}
-                            >
-                              {isAnime ? `Episode ${epNum}` : epObj?.name || `Episode ${epNum}`}
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] xl:text-xs text-[#8e888a] tabular-nums">
-                              <span>
-                                {isAnime ? `Ep ${String(epNum).padStart(2, '0')}` : `S${String(seasonNum).padStart(2, '0')} · E${String(epNum).padStart(2, '0')}`}
-                              </span>
-                              {selected && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-medium text-[#fb7185]">Playing</span>
-                                </>
-                              )}
-                              {!selected && isWatched && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="text-[#9e989a]">Watched</span>
-                                </>
-                              )}
-                            </div>
+                            {!hasRealTitle ? (
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`text-[13px] xl:text-sm font-semibold truncate ${
+                                    selected ? 'text-white' : isWatched ? 'text-[#9e989a]' : 'text-[#ece7e8]'
+                                  }`}
+                                >
+                                  {displayTitle}
+                                </span>
+                                {selected && (
+                                  <span className="shrink-0 text-[11px] font-medium text-[#fb7185] whitespace-nowrap">
+                                    Playing
+                                  </span>
+                                )}
+                                {!selected && isWatched && (
+                                  <span className="shrink-0 text-[11px] text-[#8e888a] whitespace-nowrap">
+                                    Watched
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <>
+                                <div
+                                  className={`text-[13px] xl:text-sm font-semibold leading-snug line-clamp-1 ${
+                                    selected ? 'text-white' : isWatched ? 'text-[#a8a2a5]' : 'text-[#f2eeef]'
+                                  }`}
+                                >
+                                  {displayTitle}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] xl:text-xs text-[#918b8e] tabular-nums">
+                                  <span>
+                                    {isAnime
+                                      ? `EP ${String(epNum).padStart(2, '0')}`
+                                      : `S${String(seasonNum).padStart(2, '0')} · E${String(epNum).padStart(2, '0')}`}
+                                  </span>
+                                  {runtimeMin > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{`${runtimeMin}m`}</span>
+                                    </>
+                                  )}
+                                  {selected && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-semibold text-[#fb7185]">Playing</span>
+                                    </>
+                                  )}
+                                  {!selected && isWatched && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-[#9e989a]">Watched</span>
+                                    </>
+                                  )}
+                                </div>
+                              </>
+                            )}
                           </div>
                         </button>
 
@@ -4895,10 +5763,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           aria-label={isWatched ? `Mark episode ${epNum} unwatched` : `Mark episode ${epNum} watched`}
                           title={isWatched ? 'Watched · click to clear' : 'Mark watched'}
                           onClick={() => onToggleEpisodeWatched(currentTitle, seasonNum, epNum)}
-                          className={`grid h-11 w-11 lg:h-9 lg:w-9 shrink-0 place-items-center rounded-lg border transition-colors cursor-pointer ${
+                          className={`grid shrink-0 place-items-center rounded-lg border transition-colors cursor-pointer ${
+                            compactRow ? 'h-9 w-9' : 'h-10 w-10 lg:h-9 lg:w-9'
+                          } ${
                             isWatched
-                              ? 'border-[#e11d48]/50 bg-[#e11d48]/18 text-[#fb7185]'
-                              : 'border-transparent bg-transparent text-[#7d777a] hover:border-white/15 hover:bg-white/[0.06] hover:text-white'
+                              ? 'border-[#e11d48]/40 bg-[#e11d48]/15 text-[#fb7185]'
+                              : 'border-transparent bg-transparent text-[#6f696c] hover:border-white/12 hover:bg-white/[0.06] hover:text-white'
                           }`}
                         >
                           <Eye className="h-4 w-4" />
@@ -4912,7 +5782,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setEpLimit((l) => l + 24)}
-                    className="mt-2 min-h-[44px] w-full rounded-xl border border-white/12 bg-[#16161d] py-2.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
+                    className="mt-2 min-h-[44px] w-full rounded-xl border border-white/12 bg-white/[0.04] py-2.5 text-xs xl:text-sm font-medium text-[#e4dfe0] hover:border-[#e11d48]/60 hover:bg-white/[0.07] hover:text-white transition-colors cursor-pointer"
                   >
                     Load {Math.min(24, totalEps - visibleLimit)} more episodes
                   </button>

@@ -8,11 +8,14 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Moon,
   Pause,
+  PictureInPicture2,
   Play,
   RectangleHorizontal,
   RotateCcw,
   RotateCw,
+  Server,
   Settings2,
   SkipForward,
   Subtitles,
@@ -28,6 +31,11 @@ import {
   type OfflineDownloadStatus,
 } from '../services/offlineDownloads';
 import { findActiveSkipSegment, type SkipSegment } from '../services/skipSegments';
+import {
+  DEFAULT_PLAYER_PREFS,
+  shouldAutoSkipSegmentType,
+  type PlayerPreferences,
+} from '../services/playerPreferences';
 
 export interface DirectQualityMirrorOption {
   id: string;
@@ -51,6 +59,11 @@ interface DirectVideoPlayerProps {
   onSelectQualityMirror?: (mirrorId: string) => void;
   arSubEnabled: boolean;
   onToggleArSub: () => void;
+  activeServerLabel?: string;
+  onOpenQuickSwitch?: (tab: 'servers' | 'subtitles' | 'playback') => void;
+  playerPrefs?: PlayerPreferences;
+  sleepAtEnd?: boolean;
+  onSleepAtEndChange?: (enabled: boolean) => void;
   offlineStatus?: OfflineDownloadStatus | 'none';
   offlineProgressPercent?: number;
   onDownloadOffline?: () => void;
@@ -151,6 +164,11 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   onSelectQualityMirror,
   arSubEnabled,
   onToggleArSub,
+  activeServerLabel,
+  onOpenQuickSwitch,
+  playerPrefs = DEFAULT_PLAYER_PREFS,
+  sleepAtEnd = false,
+  onSleepAtEndChange,
   offlineStatus = 'none',
   offlineProgressPercent = 0,
   onDownloadOffline,
@@ -177,6 +195,8 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   const menuPanelRef = useRef<HTMLDivElement>(null);
   const speedTriggerRef = useRef<HTMLButtonElement>(null);
   const qualityTriggerRef = useRef<HTMLButtonElement>(null);
+  const sleepTriggerRef = useRef<HTMLButtonElement>(null);
+  const autoSkippedIdsRef = useRef<Set<string>>(new Set());
   const hlsRef = useRef<Hls | null>(null);
   const scrubTrackRef = useRef<HTMLDivElement>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -192,12 +212,17 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   const [volume, setVolume] = useState(1);
   const [playbackRate, setPlaybackRate] = useState<number>(loadSavedPlaybackRate);
   const [controlsVisible, setControlsVisible] = useState(true);
-  const [openMenu, setOpenMenu] = useState<'speed' | 'quality' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'speed' | 'quality' | 'sleep' | null>(null);
   const [hoverTime, setHoverTime] = useState<{ sec: number; leftPct: number } | null>(null);
   const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
   const [activeHlsLevel, setActiveHlsLevel] = useState<number>(-1);
   const [useProxiedHlsFallback, setUseProxiedHlsFallback] = useState(false);
   const [useProxiedMp4Fallback, setUseProxiedMp4Fallback] = useState(false);
+  const [sleepTargetAt, setSleepTargetAt] = useState<number | null>(null);
+  const [sleepRemainMin, setSleepRemainMin] = useState(0);
+  const [isPip, setIsPip] = useState(false);
+  const pipSupported =
+    typeof document !== 'undefined' && Boolean((document as any).pictureInPictureEnabled);
 
   const onLoadedRef = useRef(onLoaded);
   onLoadedRef.current = onLoaded;
@@ -208,10 +233,17 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+  const openMenuRef = useRef(openMenu);
+  openMenuRef.current = openMenu;
+
   const bumpControls = useCallback(() => {
     setControlsVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    if (!playingRef.current || openMenuRef.current) return;
     hideTimerRef.current = window.setTimeout(() => {
+      if (!playingRef.current || openMenuRef.current) return;
       if (hudRef.current && document.activeElement instanceof HTMLElement && hudRef.current.contains(document.activeElement)) {
         surfaceRef.current?.focus({ preventScroll: true });
       }
@@ -225,6 +257,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
     setHlsLevels([]);
     setActiveHlsLevel(-1);
     setBuffering(true);
+    autoSkippedIdsRef.current.clear();
   }, [src, streamKey]);
 
   useEffect(() => {
@@ -251,6 +284,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
       window.requestAnimationFrame(() => {
         if (prevMenu === 'speed') speedTriggerRef.current?.focus({ preventScroll: true });
         if (prevMenu === 'quality') qualityTriggerRef.current?.focus({ preventScroll: true });
+        if (prevMenu === 'sleep') sleepTriggerRef.current?.focus({ preventScroll: true });
       });
       return true;
     });
@@ -502,6 +536,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
 
   const handleSkipSegmentClick = useCallback(() => {
     if (!activeSkipSegment) return;
+    autoSkippedIdsRef.current.add(activeSkipSegment.id);
     if ((activeSkipSegment.type === 'ed' || activeSkipSegment.type === 'mixed-ed') && hasNextEpisode) {
       onNextEpisode();
       return;
@@ -515,6 +550,79 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
           : 'Skipped intro'
     );
   }, [activeSkipSegment, hasNextEpisode, onNextEpisode, seekTo, onShowToast]);
+
+  // Automatic Skip Intro / Recap / Outro (runs once per segment per episode)
+  useEffect(() => {
+    if (!playing || !activeSkipSegment) return;
+    if (!shouldAutoSkipSegmentType(activeSkipSegment.type, playerPrefs)) return;
+    if (autoSkippedIdsRef.current.has(activeSkipSegment.id)) return;
+    autoSkippedIdsRef.current.add(activeSkipSegment.id);
+
+    const isOutro = activeSkipSegment.type === 'ed' || activeSkipSegment.type === 'mixed-ed';
+    if (isOutro && hasNextEpisode && playerPrefs.autoNextEnabled && !sleepAtEnd) {
+      onShowToast('Auto-skipped outro · Next episode');
+      onNextEpisode();
+      return;
+    }
+    seekTo(activeSkipSegment.endTime);
+    onShowToast(
+      activeSkipSegment.type === 'recap'
+        ? 'Auto-skipped recap'
+        : isOutro
+          ? 'Auto-skipped outro'
+          : 'Auto-skipped intro'
+    );
+  }, [playing, activeSkipSegment, playerPrefs, hasNextEpisode, sleepAtEnd, onNextEpisode, seekTo, onShowToast]);
+
+  // Sleep Timer countdown
+  useEffect(() => {
+    if (!sleepTargetAt) {
+      setSleepRemainMin(0);
+      return;
+    }
+    const tick = () => {
+      const remainingMs = sleepTargetAt - Date.now();
+      if (remainingMs <= 0) {
+        setSleepTargetAt(null);
+        setSleepRemainMin(0);
+        videoRef.current?.pause();
+        onShowToast('Sleep timer paused playback');
+        return;
+      }
+      setSleepRemainMin(Math.max(1, Math.ceil(remainingMs / 60_000)));
+    };
+    tick();
+    const id = window.setInterval(tick, 10_000);
+    return () => window.clearInterval(id);
+  }, [sleepTargetAt, onShowToast]);
+
+  // Track native Picture-in-Picture state
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    const onEnter = () => setIsPip(true);
+    const onLeave = () => setIsPip(false);
+    vid.addEventListener('enterpictureinpicture', onEnter);
+    vid.addEventListener('leavepictureinpicture', onLeave);
+    return () => {
+      vid.removeEventListener('enterpictureinpicture', onEnter);
+      vid.removeEventListener('leavepictureinpicture', onLeave);
+    };
+  }, [src, streamKey]);
+
+  const togglePip = useCallback(async () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await vid.requestPictureInPicture();
+      }
+    } catch {
+      onShowToast('Picture-in-Picture unavailable on this video');
+    }
+  }, [onShowToast]);
 
   const handleScrubPointer = useCallback(
     (clientX: number, commit: boolean) => {
@@ -1110,20 +1218,156 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
               )
             )}
 
+            {onOpenQuickSwitch && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenQuickSwitch('servers');
+                }}
+                title="Quick switch server or mirror (V)"
+                aria-label="Quick switch server or mirror"
+                className={`inline-flex ${pillBtnClass} items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 font-semibold text-white hover:border-[#e11d48] hover:bg-[#e11d48] transition-colors cursor-pointer whitespace-nowrap`}
+              >
+                <Server className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="max-w-[110px] truncate">{activeServerLabel || 'Servers'}</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={onToggleArSub}
-              title="Toggle Arabic subtitles (S)"
+              onClick={() => {
+                if (isTvMode && onOpenQuickSwitch) {
+                  setOpenMenu(null);
+                  onOpenQuickSwitch('subtitles');
+                  return;
+                }
+                onToggleArSub();
+              }}
+              title={isTvMode && onOpenQuickSwitch ? 'Quick switch Arabic subtitles (C)' : 'Toggle Arabic subtitles (S)'}
               aria-pressed={arSubEnabled}
-              aria-label={arSubEnabled ? 'Disable Arabic subtitles' : 'Enable Arabic subtitles'}
-              className={`grid ${btnSizeClass} place-items-center rounded-lg transition-colors cursor-pointer ${
+              aria-label={
+                isTvMode && onOpenQuickSwitch
+                  ? 'Open subtitle switcher'
+                  : arSubEnabled
+                    ? 'Disable Arabic subtitles'
+                    : 'Enable Arabic subtitles'
+              }
+              className={`inline-flex ${isTvMode && onOpenQuickSwitch ? `${pillBtnClass} gap-1.5 font-semibold` : `${btnSizeClass} justify-center`} items-center rounded-lg transition-colors cursor-pointer ${
                 arSubEnabled
                   ? 'bg-[#e11d48] text-white'
                   : 'text-[#e4dfe0] hover:bg-white/15 hover:text-white'
               }`}
             >
-              <Subtitles className="h-4 w-4" aria-hidden="true" />
+              <Subtitles className="h-4 w-4 shrink-0" aria-hidden="true" />
+              {isTvMode && onOpenQuickSwitch && <span>Subs</span>}
             </button>
+
+            {/* Sleep Timer */}
+            <div className="relative">
+              <button
+                ref={sleepTriggerRef}
+                type="button"
+                aria-expanded={openMenu === 'sleep'}
+                onClick={() => setOpenMenu((m) => (m === 'sleep' ? null : 'sleep'))}
+                title="Sleep timer"
+                aria-label="Sleep timer"
+                className={`inline-flex ${
+                  sleepTargetAt || sleepAtEnd ? pillBtnClass : `${btnSizeClass} justify-center`
+                } items-center gap-1 rounded-lg font-semibold tabular-nums transition-colors cursor-pointer ${
+                  sleepTargetAt || sleepAtEnd || openMenu === 'sleep'
+                    ? 'bg-[#e11d48]/25 text-white border border-[#e11d48]/50'
+                    : 'text-[#e4dfe0] hover:bg-white/15 hover:text-white'
+                }`}
+              >
+                <Moon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {sleepTargetAt ? (
+                  <span>{sleepRemainMin}m</span>
+                ) : sleepAtEnd ? (
+                  <span>EoE</span>
+                ) : null}
+              </button>
+
+              {openMenu === 'sleep' && (
+                <div
+                  ref={menuPanelRef}
+                  role="menu"
+                  aria-label="Sleep timer"
+                  className="absolute bottom-12 right-0 z-40 w-44 rounded-xl border border-white/20 bg-[#0c0c12]/98 p-1.5 shadow-2xl"
+                >
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#9e989a]">
+                    Sleep Timer
+                  </div>
+                  {[
+                    { id: 'off', label: 'Off', mins: 0, eoe: false },
+                    { id: '15', label: '15 minutes', mins: 15, eoe: false },
+                    { id: '30', label: '30 minutes', mins: 30, eoe: false },
+                    { id: '45', label: '45 minutes', mins: 45, eoe: false },
+                    { id: '60', label: '60 minutes', mins: 60, eoe: false },
+                    ...(!isFilmMode
+                      ? [{ id: 'eoe', label: 'End of episode', mins: 0, eoe: true }]
+                      : []),
+                  ].map((opt) => {
+                    const active = opt.eoe
+                      ? sleepAtEnd
+                      : opt.mins === 0
+                        ? !sleepTargetAt && !sleepAtEnd
+                        : Boolean(sleepTargetAt && Math.abs(sleepRemainMin - opt.mins) <= 1 && !sleepAtEnd);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => {
+                          if (opt.eoe) {
+                            setSleepTargetAt(null);
+                            onSleepAtEndChange?.(true);
+                            onShowToast('Will pause after this episode');
+                          } else if (opt.mins === 0) {
+                            setSleepTargetAt(null);
+                            onSleepAtEndChange?.(false);
+                            onShowToast('Sleep timer turned off');
+                          } else {
+                            onSleepAtEndChange?.(false);
+                            setSleepTargetAt(Date.now() + opt.mins * 60_000);
+                            onShowToast(`Sleep timer set for ${opt.mins}m`);
+                          }
+                          setOpenMenu(null);
+                          window.requestAnimationFrame(() => sleepTriggerRef.current?.focus({ preventScroll: true }));
+                        }}
+                        className={`flex w-full min-h-[38px] items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                          active
+                            ? 'bg-[#e11d48] text-white'
+                            : 'text-[#e4dfe0] hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {active && <Check className="h-3 w-3" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Picture-in-Picture */}
+            {!isTvMode && pipSupported && (
+              <button
+                type="button"
+                onClick={() => void togglePip()}
+                title={isPip ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'}
+                aria-pressed={isPip}
+                aria-label={isPip ? 'Exit Picture-in-Picture' : 'Enter Picture-in-Picture'}
+                className={`hidden sm:grid ${btnSizeClass} place-items-center rounded-lg transition-colors cursor-pointer ${
+                  isPip
+                    ? 'bg-[#e11d48] text-white'
+                    : 'text-[#e4dfe0] hover:bg-white/15 hover:text-white'
+                }`}
+              >
+                <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
 
             <button
               type="button"

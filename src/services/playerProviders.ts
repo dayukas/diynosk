@@ -52,6 +52,12 @@ export type AnimeTitleContext = {
   witanimeSlug?: string;
 };
 
+const FOREIGN_ARABIC_SLUG_PREFIX_RE = /^(?:a4u|risto|myseed|aflaam|cimaclub)--/;
+
+export function isForeignArabicSlug(slug?: string | null): boolean {
+  return FOREIGN_ARABIC_SLUG_PREFIX_RE.test(String(slug || '').trim().toLowerCase());
+}
+
 export function isAnimeCompatibleTitle(title?: AnimeTitleContext | null): boolean {
   if (!title) return false;
   if (title.kind === 'Anime') return true;

@@ -47,6 +47,23 @@ const imdbCache = new Map<string, ResolvedImdbTarget | null>();
 const trackListCache = new Map<string, SubtitleFetchBundle>();
 const parsedCueCache = new Map<string, SubtitleCue[]>();
 
+const MAX_IMDB_CACHE_ENTRIES = 200;
+const MAX_TRACK_LIST_CACHE_ENTRIES = 120;
+const MAX_PARSED_CUE_CACHE_ENTRIES = 40;
+const MAX_MAPPING_CACHE_ENTRIES = 200;
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
 async function fetchJSON<T = any>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -116,7 +133,7 @@ async function resolveImdbTarget(
     if (title.kind === 'Film') {
       const apiId = String(title.apiId || '').trim();
       if (!/^\d+$/.test(apiId)) {
-        imdbCache.set(cacheKey, null);
+        setBoundedMapEntry(imdbCache, cacheKey, null, MAX_IMDB_CACHE_ENTRIES);
         return null;
       }
       const data = await fetchJSON<any>(
@@ -125,7 +142,7 @@ async function resolveImdbTarget(
       );
       const imdbId = String(data?.external_ids?.imdb_id || '').trim();
       if (!/^tt\d+$/.test(imdbId)) {
-        imdbCache.set(cacheKey, null);
+        setBoundedMapEntry(imdbCache, cacheKey, null, MAX_IMDB_CACHE_ENTRIES);
         return null;
       }
       const runtimeMin = Number(data?.runtime) || 105;
@@ -137,14 +154,14 @@ async function resolveImdbTarget(
         isMovie: true,
         runtimeSeconds: Math.max(300, Math.round(runtimeMin * 60)),
       };
-      imdbCache.set(cacheKey, resolved);
+      setBoundedMapEntry(imdbCache, cacheKey, resolved, MAX_IMDB_CACHE_ENTRIES);
       return resolved;
     }
 
     if (title.kind === 'Series') {
       const apiId = String(title.apiId || '').trim();
       if (!/^\d+$/.test(apiId)) {
-        imdbCache.set(cacheKey, null);
+        setBoundedMapEntry(imdbCache, cacheKey, null, MAX_IMDB_CACHE_ENTRIES);
         return null;
       }
       const [tvData, seasonData] = await Promise.all([
@@ -162,7 +179,7 @@ async function resolveImdbTarget(
       ]);
       const imdbId = String(tvData?.external_ids?.imdb_id || '').trim();
       if (!/^tt\d+$/.test(imdbId)) {
-        imdbCache.set(cacheKey, null);
+        setBoundedMapEntry(imdbCache, cacheKey, null, MAX_IMDB_CACHE_ENTRIES);
         return null;
       }
       const epMatch = Array.isArray(seasonData?.episodes)
@@ -181,7 +198,7 @@ async function resolveImdbTarget(
         isMovie: false,
         runtimeSeconds: Math.max(300, Math.round(runtimeMin * 60)),
       };
-      imdbCache.set(cacheKey, resolved);
+      setBoundedMapEntry(imdbCache, cacheKey, resolved, MAX_IMDB_CACHE_ENTRIES);
       return resolved;
     }
 
@@ -235,7 +252,7 @@ async function resolveImdbTarget(
               isMovie,
               runtimeSeconds: Math.max(180, Math.round(runtimeMin * 60)),
             };
-            imdbCache.set(cacheKey, resolved);
+            setBoundedMapEntry(imdbCache, cacheKey, resolved, MAX_IMDB_CACHE_ENTRIES);
             return resolved;
           }
         } catch (err) {
@@ -245,7 +262,7 @@ async function resolveImdbTarget(
 
       // Fallback: search TMDB by anime title
       const tmdbFallback = await resolveImdbViaTmdbSearch(title.title, isMovieHint, 1, ep, signal);
-      imdbCache.set(cacheKey, tmdbFallback);
+      setBoundedMapEntry(imdbCache, cacheKey, tmdbFallback, MAX_IMDB_CACHE_ENTRIES);
       return tmdbFallback;
     }
   } catch (err) {
@@ -302,7 +319,7 @@ async function fetchAniZipCached(anilistId: string, signal?: AbortSignal): Promi
       `https://api.ani.zip/mappings?anilist_id=${encodeURIComponent(anilistId)}`,
       signal
     );
-    aniZipCache.set(anilistId, data || null);
+    setBoundedMapEntry(aniZipCache, anilistId, data || null, MAX_MAPPING_CACHE_ENTRIES);
     return data || null;
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -320,7 +337,7 @@ export async function resolveAnimeMalId(
   const aniZip = await fetchAniZipCached(cleanId, signal);
   const mal = String(aniZip?.mappings?.mal_id || '').trim();
   const valid = /^\d+$/.test(mal) ? mal : '';
-  malIdCache.set(cleanId, valid);
+  setBoundedMapEntry(malIdCache, cleanId, valid, MAX_MAPPING_CACHE_ENTRIES);
   return valid;
 }
 
@@ -367,7 +384,7 @@ export async function resolveAnimeTmdbTarget(
           tmdbEpisodeOffset: 0,
           tmdbMediaType: 'movie',
         };
-        animeTmdbCache.set(cacheKey, movieTarget);
+        setBoundedMapEntry(animeTmdbCache, cacheKey, movieTarget, MAX_MAPPING_CACHE_ENTRIES);
         return movieTarget;
       }
       const ep1 = aniZip?.episodes?.['1'];
@@ -380,7 +397,7 @@ export async function resolveAnimeTmdbTarget(
           tmdbEpisodeOffset: Math.max(0, zipEp1 - 1),
           tmdbMediaType: 'tv',
         };
-        animeTmdbCache.set(cacheKey, tvTarget);
+        setBoundedMapEntry(animeTmdbCache, cacheKey, tvTarget, MAX_MAPPING_CACHE_ENTRIES);
         return tvTarget;
       }
     }
@@ -424,7 +441,7 @@ export async function resolveAnimeTmdbTarget(
   }
 
   if (!candidateTmdbId) {
-    animeTmdbCache.set(cacheKey, null);
+    setBoundedMapEntry(animeTmdbCache, cacheKey, null, MAX_MAPPING_CACHE_ENTRIES);
     return null;
   }
 
@@ -435,7 +452,7 @@ export async function resolveAnimeTmdbTarget(
       tmdbEpisodeOffset: 0,
       tmdbMediaType: 'movie',
     };
-    animeTmdbCache.set(cacheKey, res);
+    setBoundedMapEntry(animeTmdbCache, cacheKey, res, MAX_MAPPING_CACHE_ENTRIES);
     return res;
   }
 
@@ -462,7 +479,7 @@ export async function resolveAnimeTmdbTarget(
             tmdbEpisodeOffset: 0,
             tmdbMediaType: 'tv',
           };
-          animeTmdbCache.set(cacheKey, res);
+          setBoundedMapEntry(animeTmdbCache, cacheKey, res, MAX_MAPPING_CACHE_ENTRIES);
           return res;
         }
       }
@@ -513,7 +530,7 @@ export async function resolveAnimeTmdbTarget(
               tmdbEpisodeOffset: picked.epNum - 1,
               tmdbMediaType: 'tv',
             };
-            animeTmdbCache.set(cacheKey, res);
+            setBoundedMapEntry(animeTmdbCache, cacheKey, res, MAX_MAPPING_CACHE_ENTRIES);
             return res;
           }
         }
@@ -529,7 +546,7 @@ export async function resolveAnimeTmdbTarget(
     tmdbEpisodeOffset: 0,
     tmdbMediaType: 'tv',
   };
-  animeTmdbCache.set(cacheKey, fallbackRes);
+  setBoundedMapEntry(animeTmdbCache, cacheKey, fallbackRes, MAX_MAPPING_CACHE_ENTRIES);
   return fallbackRes;
 }
 
@@ -685,7 +702,7 @@ export async function fetchArabicSubtitleBundle(
         typeOverride: 'anime',
       });
       const bundle = { tracks: witTracks, runtimeSeconds: title.format === 'MOVIE' ? 5400 : 1440 };
-      trackListCache.set(key, bundle);
+      setBoundedMapEntry(trackListCache, key, bundle, MAX_TRACK_LIST_CACHE_ENTRIES);
       return bundle;
     }
     return { tracks: [], runtimeSeconds: 0 };
@@ -780,7 +797,7 @@ export async function fetchArabicSubtitleBundle(
   }
 
   const bundle = { tracks, runtimeSeconds: target.runtimeSeconds };
-  trackListCache.set(key, bundle);
+  setBoundedMapEntry(trackListCache, key, bundle, MAX_TRACK_LIST_CACHE_ENTRIES);
   return bundle;
 }
 
@@ -1061,7 +1078,7 @@ export async function fetchAndParseSubtitleTrack(
   const buffer = await res.arrayBuffer();
   const decoded = decodeSubtitleBytes(buffer);
   const cues = parseSubtitlesText(decoded);
-  if (cues.length) parsedCueCache.set(url, cues);
+  if (cues.length) setBoundedMapEntry(parsedCueCache, url, cues, MAX_PARSED_CUE_CACHE_ENTRIES);
   return cues;
 }
 

@@ -796,19 +796,28 @@ export async function startOfflineDownload(params: {
       });
     }
 
-    activeControllers.delete(id);
+    if (activeControllers.get(id) === controller) {
+      activeControllers.delete(id);
+    }
     return record;
   } catch (err: any) {
-    activeControllers.delete(id);
+    const isCurrentController = activeControllers.get(id) === controller;
+    if (isCurrentController) {
+      activeControllers.delete(id);
+    }
     if (err?.name === 'AbortError' || controller.signal.aborted) {
-      await deleteOfflineDownload(id);
+      if (isCurrentController) {
+        await deleteOfflineDownload(id);
+      }
       throw new DOMException('Download cancelled', 'AbortError');
     }
-    await deleteCachedFilesForId(id);
-    await updateRecord({
-      status: 'failed',
-      error: err?.message || 'Could not download this video.',
-    });
+    if (isCurrentController) {
+      await deleteCachedFilesForId(id);
+      await updateRecord({
+        status: 'failed',
+        error: err?.message || 'Could not download this video.',
+      });
+    }
     throw err;
   }
 }

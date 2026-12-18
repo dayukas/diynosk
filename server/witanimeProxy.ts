@@ -1,4 +1,8 @@
-import { lookupSharedWitEpisode, lookupSharedWitSlugFromTitles } from './witanimeCacheStore.ts';
+import {
+  isForeignArabicSlug,
+  lookupSharedWitEpisode,
+  lookupSharedWitSlugFromTitles,
+} from './witanimeCacheStore.ts';
 
 export const WITANIME_BASE_URL = 'https://witanime.site';
 export const WITANIME_ORG_BASE_URL = 'https://witanime.org';
@@ -204,8 +208,7 @@ export async function hydrateWitAnimeStore(): Promise<void> {
           if (
             v &&
             v.slug &&
-            !String(v.slug).startsWith('a4u--') &&
-            !String(v.slug).startsWith('risto--') &&
+            !isForeignArabicSlug(v.slug) &&
             Number(v.expiresAt) > now &&
             !slugCache.has(k)
           ) {
@@ -218,10 +221,8 @@ export async function hydrateWitAnimeStore(): Promise<void> {
           if (
             v &&
             v.detail &&
-            !k.startsWith('a4u--') &&
-            !k.startsWith('risto--') &&
-            !String(v.detail.slug || '').startsWith('a4u--') &&
-            !String(v.detail.slug || '').startsWith('risto--') &&
+            !isForeignArabicSlug(k) &&
+            !isForeignArabicSlug(v.detail.slug) &&
             !detailCache.has(k)
           ) {
             detailCache.set(k, v);
@@ -232,10 +233,7 @@ export async function hydrateWitAnimeStore(): Promise<void> {
         for (const [k, v] of Object.entries(parsed.catalogs)) {
           if (v && Array.isArray(v.items) && v.items.length > 0 && !catalogCache.has(k)) {
             const cleanItems = v.items.filter(
-              (item) =>
-                item?.slug &&
-                !String(item.slug).startsWith('a4u--') &&
-                !String(item.slug).startsWith('risto--')
+              (item) => item?.slug && !isForeignArabicSlug(item.slug)
             );
             if (cleanItems.length > 0) {
               catalogCache.set(k, { ...v, items: cleanItems });
@@ -248,8 +246,7 @@ export async function hydrateWitAnimeStore(): Promise<void> {
           if (
             v &&
             v.watchUrl &&
-            !k.startsWith('a4u--') &&
-            !k.startsWith('risto--') &&
+            !isForeignArabicSlug(k) &&
             !String(v.watchUrl).includes('animee4up.com') &&
             !String(v.watchUrl).includes('ristoanime.cc') &&
             !persistedEpisodes.has(k)
@@ -1366,6 +1363,12 @@ function extractSeasonNumber(raw: string): number {
   if (ordinalMatch) return Number(ordinalMatch[1]);
   const seasonMatch = s.match(/\b(?:season|part|cour)\s*(\d+)\b/);
   if (seasonMatch) return Number(seasonMatch[1]);
+  const arabicNumMatch = s.match(/الموسم\s*(\d{1,2})/);
+  if (arabicNumMatch) return Number(arabicNumMatch[1]);
+  if (/الموسم\s+الثان(?:ي|ى)/.test(s)) return 2;
+  if (/الموسم\s+الثالث/.test(s)) return 3;
+  if (/الموسم\s+الرابع/.test(s)) return 4;
+  if (/الموسم\s+الخامس/.test(s)) return 5;
   const romanMatch = s.match(/\b(ii|iii|iv|v)\b/);
   if (romanMatch) {
     const map: Record<string, number> = { ii: 2, iii: 3, iv: 4, v: 5 };
@@ -1395,7 +1398,6 @@ const STOP_WORDS = new Set([
   'season',
   'part',
   'movie',
-  'the',
 ]);
 
 function normalizeTitleForCompare(raw: string): string {
@@ -1415,19 +1417,26 @@ function tokenizeTitle(raw: string): string[] {
     .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
 }
 
+const SPINOFF_OR_SPECIAL_RE =
+  /\b(ova|ona|special|specials|recap|summary|chibi|mini|parody|junior\s+high|gaiden|omake|preview|trailer|pv)\b/i;
+
+const MOVIE_MARKER_RE = /\b(movie|film|theatrical)\b|(?:^|\s)(?:فيلم|فلم)(?=\s|$)/i;
+
 export function scoreCandidateTitle(
   candidate: WitAnimeCatalogEntry,
   targetTitles: string[],
   desiredFormat?: string
 ): number {
+  const candText = `${candidate.title} ${candidate.slug.replace(/-/g, ' ')}`;
   const candNorm = normalizeTitleForCompare(candidate.title);
   const candSlugNorm = normalizeTitleForCompare(candidate.slug.replace(/-/g, ' '));
   const candTokens = new Set([...tokenizeTitle(candidate.title), ...tokenizeTitle(candidate.slug.replace(/-/g, ' '))]);
-  const candSeason = extractSeasonNumber(`${candidate.title} ${candidate.slug.replace(/-/g, ' ')}`);
+  const candSeason = extractSeasonNumber(candText);
   const isSpecial =
-    /\b(ova|ona|special|recap|summary|chibi)\b/i.test(`${candidate.title} ${candidate.slug}`) ||
+    SPINOFF_OR_SPECIAL_RE.test(candText) ||
     candidate.format === 'OVA' ||
     candidate.format === 'SPECIAL';
+  const isMovie = candidate.format === 'MOVIE' || MOVIE_MARKER_RE.test(candText);
 
   let bestScore = -1000;
 
@@ -1464,21 +1473,28 @@ export function scoreCandidateTitle(
     const targetSeason = extractSeasonNumber(target);
     if (targetSeason >= 2) {
       if (candSeason === targetSeason) score += 260;
-      else if (candSeason === 0) score -= 240;
-      else score -= 320;
-    } else {
-      if (candSeason >= 2) score -= 240;
+      else if (candSeason === 0) score -= 650;
+      else score -= 750;
+    } else if (candSeason >= 2) {
+      score -= 650;
     }
 
+    const targetWantsSpecial = SPINOFF_OR_SPECIAL_RE.test(target);
+    const targetWantsMovie = MOVIE_MARKER_RE.test(target);
+
     if (desiredFormat === 'MOVIE') {
-      if (candidate.format === 'MOVIE' || /\b(movie|film)\b/i.test(`${candidate.title} ${candidate.slug}`)) {
-        score += 160;
+      if (isMovie) {
+        score += 180;
       } else {
         score -= 900;
       }
     } else if (desiredFormat && desiredFormat !== 'OVA' && desiredFormat !== 'SPECIAL') {
-      if (isSpecial && !/\b(ova|ona|special)\b/i.test(target)) score -= 220;
-      if (candidate.format === 'MOVIE' && !/\bmovie\b/i.test(target)) score -= 140;
+      if (isSpecial && !targetWantsSpecial) score -= 450;
+      if (isMovie && !targetWantsMovie) score -= 650;
+    } else if (!desiredFormat) {
+      // Even when format is unknown, avoid preferring OVAs/movies unless requested
+      if (isSpecial && !targetWantsSpecial) score -= 320;
+      if (isMovie && !targetWantsMovie) score -= 220;
     }
 
     if (score > bestScore) bestScore = score;
@@ -1501,45 +1517,47 @@ export function pickBestWitAnimeCandidate(
     })
     .sort((a, b) => b.baseScore - a.baseScore || a.queryIndex - b.queryIndex || a.rank - b.rank);
 
-  if (scored[0] && scored[0].baseScore >= 85) {
+  if (scored[0] && scored[0].baseScore >= 110) {
     return scored[0].entry.slug;
   }
 
-  // Fallback for English titles ("Attack on Titan" -> "Shingeki no Kyojin", "Demon Slayer" -> "Kimetsu no Yaiba")
-  // where WitAnime's own search endpoint already returned the matching anime with zero shared Romaji words.
+  // Conservative fallback for English->Romaji bridges ("Attack on Titan" -> "Shingeki no Kyojin")
+  // where search returned the matching anime with zero shared Latin words:
+  // only trust the #1 hit on the primary query when format, season, and non-special checks all agree.
+  const targetSeasons = targetTitles.map(extractSeasonNumber).filter((n) => n >= 2);
+  const wantedSeason = targetSeasons[0] || 0;
+  const anyTargetWantsSpecial = targetTitles.some((t) => SPINOFF_OR_SPECIAL_RE.test(t));
+
   const rankedBySearch = candidates
-    .map(({ entry, queryIndex, rank }) => {
+    .filter(({ entry, queryIndex, rank }) => {
+      const candText = `${entry.title} ${entry.slug.replace(/-/g, ' ')}`;
+      const candSeason = extractSeasonNumber(candText);
       const isSpecial =
-        /\b(ova|ona|special|recap|summary|chibi)\b/i.test(`${entry.title} ${entry.slug}`) ||
+        SPINOFF_OR_SPECIAL_RE.test(candText) ||
         entry.format === 'OVA' ||
         entry.format === 'SPECIAL';
-      const candSeason = extractSeasonNumber(`${entry.title} ${entry.slug.replace(/-/g, ' ')}`);
-      const targetSeasons = targetTitles.map(extractSeasonNumber).filter((n) => n >= 2);
-      const wantedSeason = targetSeasons[0] || 0;
+      const isMovie = entry.format === 'MOVIE' || MOVIE_MARKER_RE.test(candText);
+
+      if (wantedSeason >= 2 ? candSeason !== wantedSeason : candSeason >= 2) return false;
+      if (desiredFormat === 'MOVIE' && !isMovie) return false;
+      if (desiredFormat === 'TV' && isMovie) return false;
+      if (desiredFormat !== 'OVA' && desiredFormat !== 'SPECIAL' && isSpecial && !anyTargetWantsSpecial) {
+        return false;
+      }
+
       const baseScore = scoreCandidateTitle(entry, targetTitles, desiredFormat);
-
-      let trustScore = baseScore + Math.max(0, 130 - queryIndex * 25 - rank * 18);
-      if (wantedSeason >= 2) {
-        if (candSeason === wantedSeason) trustScore += 200;
-        else trustScore -= 240;
-      } else if (candSeason >= 2) {
-        trustScore -= 220;
-      }
-      if (
-        desiredFormat === 'MOVIE' &&
-        entry.format !== 'MOVIE' &&
-        !/\b(movie|film)\b/i.test(`${entry.title} ${entry.slug}`)
-      ) {
-        trustScore -= 900;
-      }
-      if (desiredFormat && desiredFormat !== 'OVA' && desiredFormat !== 'SPECIAL' && isSpecial) trustScore -= 220;
-
-      return { entry, trustScore, baseScore };
+      // Require either moderate token match OR strict top-result trust on the primary search query
+      return baseScore >= 55 || (queryIndex === 0 && rank === 0 && baseScore >= 0);
+    })
+    .map(({ entry, queryIndex, rank }) => {
+      const baseScore = scoreCandidateTitle(entry, targetTitles, desiredFormat);
+      const trustScore = baseScore + Math.max(0, 90 - queryIndex * 30 - rank * 25);
+      return { entry, trustScore };
     })
     .sort((a, b) => b.trustScore - a.trustScore);
 
   const fallbackWinner = rankedBySearch[0];
-  if (fallbackWinner && fallbackWinner.trustScore >= 75) {
+  if (fallbackWinner && fallbackWinner.trustScore >= 85) {
     return fallbackWinner.entry.slug;
   }
   return '';
@@ -1642,8 +1660,7 @@ async function resolveWitAnimeSlugFromTitles(
     if (
       cachedSlug &&
       cachedSlug.expiresAt > Date.now() &&
-      !cachedSlug.slug.startsWith('a4u--') &&
-      !cachedSlug.slug.startsWith('risto--')
+      !isForeignArabicSlug(cachedSlug.slug)
     ) {
       return { slug: cachedSlug.slug };
     }
@@ -1654,8 +1671,7 @@ async function resolveWitAnimeSlugFromTitles(
     if (
       cachedSingle &&
       cachedSingle.expiresAt > Date.now() &&
-      !cachedSingle.slug.startsWith('a4u--') &&
-      !cachedSingle.slug.startsWith('risto--')
+      !isForeignArabicSlug(cachedSingle.slug)
     ) {
       return { slug: cachedSingle.slug };
     }
@@ -1664,7 +1680,7 @@ async function resolveWitAnimeSlugFromTitles(
     const localMatchPool = new Map<string, WitAnimeCatalogEntry>();
     for (const d of detailCache.values()) {
       const det = d?.detail;
-      if (!det?.slug || det.slug.startsWith('a4u--') || det.slug.startsWith('risto--')) continue;
+      if (!det?.slug || isForeignArabicSlug(det.slug)) continue;
       localMatchPool.set(det.slug, {
         slug: det.slug,
         title: det.title,
@@ -1699,8 +1715,7 @@ async function resolveWitAnimeSlugFromTitles(
       for (const entry of c?.items || []) {
         if (
           entry?.slug &&
-          !entry.slug.startsWith('a4u--') &&
-          !entry.slug.startsWith('risto--') &&
+          !isForeignArabicSlug(entry.slug) &&
           !localMatchPool.has(entry.slug)
         ) {
           localMatchPool.set(entry.slug, entry);
@@ -2857,6 +2872,7 @@ export async function queryWitAnimeSubtitleTracks(opts: {
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
 };
 
 export async function handleWitAnimeCatalogRequest(url: URL): Promise<Response> {

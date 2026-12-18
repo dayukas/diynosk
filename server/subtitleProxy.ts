@@ -697,6 +697,40 @@ function collectZipCandidates(
   return candidates;
 }
 
+const MAX_DECOMPRESSED_SUBTITLE_BYTES = 8 * 1024 * 1024;
+
+async function readStreamWithLimit(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number
+): Promise<Uint8Array | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return null;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 async function extractMatchingSubtitleFromZip(
   zipBytes: Uint8Array,
   season: number,
@@ -706,10 +740,14 @@ async function extractMatchingSubtitleFromZip(
   const candidates = collectZipCandidates(zipBytes, season, episode, absEpisode);
   for (const entry of candidates) {
     const slice = zipBytes.subarray(entry.dataStart, entry.dataEnd);
-    if (entry.method === 0) return slice;
+    if (entry.method === 0) {
+      if (slice.byteLength > MAX_DECOMPRESSED_SUBTITLE_BYTES) continue;
+      return slice;
+    }
     try {
       const stream = new Blob([new Uint8Array(slice)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
+      const inflated = await readStreamWithLimit(stream, MAX_DECOMPRESSED_SUBTITLE_BYTES);
+      if (inflated) return inflated;
     } catch {
       // try next candidate
     }
@@ -913,13 +951,14 @@ function decodeSubtitleBytesServer(bytes: Uint8Array): string {
   return utf8;
 }
 
-function formatVttTimestamp(sec: number): string {
-  const clamped = Math.max(0, sec);
-  const h = Math.floor(clamped / 3600);
-  const m = Math.floor((clamped % 3600) / 60);
-  const s = Math.floor(clamped % 60);
-  const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+export function formatVttTimestamp(sec: number): string {
+  const safeSec = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  const totalMs = Math.round(safeSec * 1000);
+  const h = Math.floor(totalMs / 3_600_000);
+  const m = Math.floor((totalMs % 3_600_000) / 60_000);
+  const s = Math.floor((totalMs % 60_000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
 function parseAssTimeServer(raw: string): number {
@@ -1086,6 +1125,9 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
           8000
         );
         if (relayed.ok) {
+          if (upstream?.body) {
+            await upstream.body.cancel().catch(() => {});
+          }
           upstream = relayed;
           break;
         }
@@ -1117,7 +1159,11 @@ export async function handleSubtitleFileRequest(url: URL, env?: ProxySubtitleEnv
   if ((rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) || /\.gz(?:$|\?)/i.test(targetUrl)) {
     try {
       const gunzip = new Blob([new Uint8Array(rawBuf)]).stream().pipeThrough(new DecompressionStream('gzip'));
-      outBytes = new Uint8Array(await new Response(gunzip).arrayBuffer());
+      const inflated = await readStreamWithLimit(gunzip, MAX_DECOMPRESSED_SUBTITLE_BYTES);
+      if (!inflated) {
+        return Response.json({ error: 'Decompressed subtitle exceeds size limit.' }, { status: 413, headers: SUBTITLE_FILE_CORS_HEADERS });
+      }
+      outBytes = inflated;
     } catch {
       return Response.json({ error: 'Failed to decompress gzip subtitle.' }, { status: 502, headers: SUBTITLE_FILE_CORS_HEADERS });
     }

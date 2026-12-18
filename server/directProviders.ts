@@ -4,6 +4,7 @@ import {
   sanitizeDownloadFilename,
   type MediaRefererPreset,
 } from './mediaProxy.ts';
+import { isForeignArabicSlug } from './witanimeCacheStore.ts';
 import { resolveWitAnimeSources } from './witanimeProxy.ts';
 
 const UA =
@@ -138,6 +139,14 @@ export async function decryptVidRockStreamToken(token: string): Promise<string> 
   return new TextDecoder().decode(decrypted).trim();
 }
 
+function parseSkipPair(raw: unknown): [number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 2) return undefined;
+  const start = Number(raw[0]);
+  const end = Number(raw[1]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) return undefined;
+  return [start, end];
+}
+
 export function decodeZokoAnimePayload(encodedB64: string): {
   src?: string;
   backup_src?: string;
@@ -152,7 +161,23 @@ export function decodeZokoAnimePayload(encodedB64: string): {
     }
     const jsonText = new TextDecoder().decode(decoded);
     const parsed = JSON.parse(jsonText);
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rawSkip = (parsed as { skip?: { intro?: unknown; outro?: unknown } }).skip;
+    if (rawSkip && typeof rawSkip === 'object') {
+      const intro = parseSkipPair(rawSkip.intro);
+      const outro = parseSkipPair(rawSkip.outro);
+      return {
+        ...parsed,
+        skip:
+          intro || outro
+            ? {
+                ...(intro ? { intro } : {}),
+                ...(outro ? { outro } : {}),
+              }
+            : undefined,
+      };
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -359,7 +384,7 @@ async function resolveVidVaultDirect(params: {
     if (!isSafeMediaProxyUrl(streamUrl)) return { sources: [], subtitles: [] };
 
     const isMp4 = /\.mp4(\?|#|$)/i.test(streamUrl);
-    const ref: MediaRefererPreset = 'vidrock';
+    const ref: MediaRefererPreset = 'vidvault';
     const qualities = Array.isArray(data?.qualities) ? data.qualities.filter(Boolean) : [];
     return {
       sources: [
@@ -447,7 +472,12 @@ async function findZokoEmbedUrlViaHiAnimeSearch(
       const t = tag.match(/data-type="([^"]+)"/i)?.[1]?.toLowerCase();
       const hash = tag.match(/data-hash="([^"]+)"/i)?.[1];
       if (!hash || (t && t !== track)) continue;
-      const decoded = decodeBase64ToUtf8(hash);
+      let decoded = '';
+      try {
+        decoded = decodeBase64ToUtf8(hash);
+      } catch {
+        continue;
+      }
       if (decoded.includes('zokoanime.video') && isSafeMediaProxyUrl(decoded)) {
         return decoded;
       }
@@ -532,15 +562,13 @@ async function resolveZokoAnimeDirect(params: {
         }
       }
 
+      const intro = parseSkipPair(decoded.skip?.intro);
+      const outro = parseSkipPair(decoded.skip?.outro);
       const skip: DirectSkipHint | undefined =
-        decoded.skip && (decoded.skip.intro || decoded.skip.outro)
+        intro || outro
           ? {
-              ...(Array.isArray(decoded.skip.intro) && decoded.skip.intro.length === 2
-                ? { intro: [Number(decoded.skip.intro[0]), Number(decoded.skip.intro[1])] as [number, number] }
-                : {}),
-              ...(Array.isArray(decoded.skip.outro) && decoded.skip.outro.length === 2
-                ? { outro: [Number(decoded.skip.outro[0]), Number(decoded.skip.outro[1])] as [number, number] }
-                : {}),
+              ...(intro ? { intro } : {}),
+              ...(outro ? { outro } : {}),
             }
           : undefined;
 
@@ -770,7 +798,10 @@ export async function handleDirectStreamsRequest(requestUrl: URL): Promise<Respo
   if (tmdbId && !/^\d{1,12}$/.test(tmdbId)) {
     return new Response(JSON.stringify({ available: false, error: 'Invalid TMDB ID.' }), {
       status: 400,
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      },
     });
   }
 
@@ -778,7 +809,10 @@ export async function handleDirectStreamsRequest(requestUrl: URL): Promise<Respo
   if (malId && !/^\d{1,12}$/.test(malId)) {
     return new Response(JSON.stringify({ available: false, error: 'Invalid MAL ID.' }), {
       status: 400,
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      },
     });
   }
 
@@ -790,11 +824,12 @@ export async function handleDirectStreamsRequest(requestUrl: URL): Promise<Respo
   const track = requestUrl.searchParams.get('track') === 'dub' ? 'dub' : 'sub';
   const title = String(requestUrl.searchParams.get('title') || '').trim().slice(0, 140);
   const format = String(requestUrl.searchParams.get('format') || '').trim().slice(0, 24);
-  const witanimeSlug = String(requestUrl.searchParams.get('slug') || '')
+  const rawWitanimeSlug = String(requestUrl.searchParams.get('slug') || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, '')
     .slice(0, 120);
+  const witanimeSlug = isForeignArabicSlug(rawWitanimeSlug) ? '' : rawWitanimeSlug;
   const titlesParam = String(requestUrl.searchParams.get('titles') || '').trim();
   const titles = titlesParam
     ? titlesParam

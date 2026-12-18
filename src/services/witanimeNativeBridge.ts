@@ -245,12 +245,26 @@ function qualScore(q: string): number {
   return 10;
 }
 
+function isPrivateBridgeHost(rawHost: string): boolean {
+  const h = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true;
+  if (h === '::1' || h === '::' || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
+  if (h.startsWith('::ffff:')) {
+    const mapped = h.slice(7);
+    return mapped.includes('.') ? isPrivateBridgeHost(mapped) : true;
+  }
+  return false;
+}
+
 function isSafeExternalHttps(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (u.protocol !== 'https:') return false;
     const h = u.hostname.toLowerCase();
-    return !h.endsWith('witanime.site') && h !== 'localhost' && !/^(127\.|10\.|192\.168\.|169\.254\.)/.test(h);
+    return !h.endsWith('witanime.site') && !h.endsWith('witanime.org') && !isPrivateBridgeHost(h);
   } catch {
     return false;
   }
@@ -391,7 +405,7 @@ export async function resolveWitAnimeViaNativeBridge(opts: {
     .trim()
     .replace(/^\/+|\/+$/g, '');
   const slugLower = slug.toLowerCase();
-  if (slugLower.startsWith('a4u--') || slugLower.startsWith('risto--') || !/^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
+  if (/^(?:a4u|risto|myseed|aflaam|cimaclub)--/.test(slugLower) || !/^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
     slug = '';
   }
 
@@ -621,9 +635,25 @@ export async function resolveWitAnimeViaNativeBridge(opts: {
       gateHdrs
     );
     let rawUrl = decodeEntities(gateRes.location || '');
+    if (rawUrl && rawUrl.startsWith('/')) {
+      try {
+        rawUrl = new URL(rawUrl, WITANIME_BASE_URL).toString();
+      } catch {
+        rawUrl = '';
+      }
+    }
     if (!rawUrl && gateRes.status === 200 && gateRes.body) {
       const im = gateRes.body.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-      rawUrl = decodeEntities(im?.[1] || '');
+      const found = decodeEntities(im?.[1] || '');
+      if (found.startsWith('/')) {
+        try {
+          rawUrl = new URL(found, WITANIME_BASE_URL).toString();
+        } catch {
+          rawUrl = '';
+        }
+      } else {
+        rawUrl = found;
+      }
     }
     if (!rawUrl || !isSafeExternalHttps(rawUrl)) continue;
 

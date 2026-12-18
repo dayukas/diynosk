@@ -467,7 +467,7 @@ service cloud.firestore {
         data.slug.size() >= 1 &&
         data.slug.size() <= 120 &&
         data.slug.matches('^[a-z0-9][a-z0-9-]*$') &&
-        !data.slug.matches('^(a4u|risto)--.*') &&
+        !data.slug.matches('^(a4u|risto|myseed|aflaam|cimaclub)--.*') &&
         data.episode is number &&
         data.episode >= 0 &&
         data.episode <= 5000 &&

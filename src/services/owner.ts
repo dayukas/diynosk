@@ -156,10 +156,17 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
       ? 'witanime'
       : defaultAnimeServer;
 
-  const effectiveDefaultAnimeServer: PlayerSourceId =
-    seen.has('witanime') && migratedDefaultAnimeServer === 'witanime'
-      ? 'arabic'
-      : migratedDefaultAnimeServer;
+  const effectiveDefaultFilmServer: PlayerSourceId = seen.has(defaultFilmServer)
+    ? ALL_PLAYER_SERVERS.find(
+        (s) => s.id !== 'witanime' && (s.scope === 'all' || s.scope === 'film_series') && !seen.has(s.id)
+      )?.id || defaultFilmServer
+    : defaultFilmServer;
+
+  const effectiveDefaultAnimeServer: PlayerSourceId = seen.has(migratedDefaultAnimeServer)
+    ? ALL_PLAYER_SERVERS.find(
+        (s) => (s.scope === 'all' || s.scope === 'anime') && !seen.has(s.id)
+      )?.id || (seen.has('witanime') ? 'arabic' : migratedDefaultAnimeServer)
+    : migratedDefaultAnimeServer;
 
   return {
     configId: 'settings',
@@ -167,7 +174,7 @@ export function sanitizeSiteConfig(raw?: Partial<SiteConfigSettings> | null): Si
     announcementText: String(raw?.announcementText || '').trim().slice(0, 240),
     announcementTone,
     maintenanceNotice: String(raw?.maintenanceNotice || '').trim().slice(0, 240),
-    defaultFilmServer,
+    defaultFilmServer: effectiveDefaultFilmServer,
     defaultAnimeServer: effectiveDefaultAnimeServer,
     disabledServers,
     allowExplicitAnime: raw?.allowExplicitAnime !== false,
@@ -230,9 +237,9 @@ export function buildWitAnimeCacheDocId(
   track: 'sub' | 'dub'
 ): string {
   const rawLower = String(rawKey || '').trim().toLowerCase();
-  if (!rawLower || rawLower.startsWith('a4u--')) return '';
+  if (!rawLower || /^(?:a4u|risto|myseed|aflaam|cimaclub)--/.test(rawLower)) return '';
   const part = normalizeWitCacheKeyPart(rawLower);
-  if (!part || part.startsWith('a4u-')) return '';
+  if (!part || /^(?:a4u|risto|myseed|aflaam|cimaclub)-/.test(part)) return '';
   const safeEp = Math.max(1, Math.min(5000, Math.floor(Number(episode) || 1)));
   const safeTrack = track === 'dub' ? 'dub' : 'sub';
   const prefix = kind === 'slug' ? 's' : 't';

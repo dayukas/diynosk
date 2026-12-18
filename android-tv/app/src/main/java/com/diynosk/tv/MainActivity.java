@@ -325,6 +325,9 @@ public class MainActivity extends ComponentActivity {
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
                 if (customView != null) {
+                    if (callback != null) {
+                        callback.onCustomViewHidden();
+                    }
                     onHideCustomView();
                     return;
                 }
@@ -680,6 +683,10 @@ public class MainActivity extends ComponentActivity {
 
                 if (method.equals("POST")) {
                     byte[] bodyBytes = (bodyStr == null ? "" : bodyStr).getBytes(StandardCharsets.UTF_8);
+                    if (bodyBytes.length > 131072) {
+                        conn.disconnect();
+                        return buildErrorJson(413, "Request body too large");
+                    }
                     conn.setDoOutput(true);
                     conn.setFixedLengthStreamingMode(bodyBytes.length);
                     try (OutputStream os = conn.getOutputStream()) {

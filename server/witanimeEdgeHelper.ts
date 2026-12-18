@@ -1,5 +1,6 @@
 import {
   isContaminatedWitStreamData,
+  isForeignArabicSlug,
   lookupSharedWitEpisode,
   lookupSharedWitSlugFromTitles,
 } from './witanimeCacheStore.ts';
@@ -84,10 +85,7 @@ export function isValidWitCatalogBody(bodyText: string): boolean {
       Array.isArray(parsed?.items) &&
       parsed.items.length > 0 &&
       !parsed.rateLimited &&
-      !parsed.items.some((it: any) => {
-        const sl = String(it?.slug || '').toLowerCase();
-        return sl.startsWith('a4u--') || sl.startsWith('risto--');
-      })
+      !parsed.items.some((it: any) => isForeignArabicSlug(it?.slug))
     );
   } catch {
     return false;
@@ -98,7 +96,7 @@ export function isValidWitAnimeDetailBody(bodyText: string): boolean {
   try {
     const parsed = JSON.parse(bodyText);
     const sl = String(parsed?.slug || '').toLowerCase();
-    return Boolean(sl && !sl.startsWith('a4u--') && !sl.startsWith('risto--'));
+    return Boolean(sl && !isForeignArabicSlug(sl));
   } catch {
     return false;
   }
@@ -119,6 +117,7 @@ export function isValidWitSourcesBody(bodyText: string): boolean {
 const EDGE_CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
 };
 
 export async function resolveEdgeWitSourcesWithRelayAndSharedCache(opts: {
@@ -131,12 +130,8 @@ export async function resolveEdgeWitSourcesWithRelayAndSharedCache(opts: {
   const url = opts.url;
   const refresh = url.searchParams.get('refresh') === '1';
   const rawSlug = String(url.searchParams.get('slug') || '').trim();
-  const rawSlugLower = rawSlug.toLowerCase();
   let discoveredSlug =
-    rawSlug &&
-    !rawSlugLower.startsWith('a4u--') &&
-    !rawSlugLower.startsWith('risto--') &&
-    /^[a-z0-9][a-z0-9-]*$/i.test(rawSlug)
+    rawSlug && !isForeignArabicSlug(rawSlug) && /^[a-z0-9][a-z0-9-]*$/i.test(rawSlug)
       ? rawSlug
       : '';
   const episode = Math.max(1, Math.min(5000, Number(url.searchParams.get('episode')) || 1));
@@ -220,8 +215,7 @@ export async function resolveEdgeWitSourcesWithRelayAndSharedCache(opts: {
       // so we can immediately check the shared Firestore episode cache using that canonical slug!
       if (
         parsed.slug &&
-        !parsed.slug.toLowerCase().startsWith('a4u--') &&
-        !parsed.slug.toLowerCase().startsWith('risto--') &&
+        !isForeignArabicSlug(parsed.slug) &&
         /^[a-z0-9][a-z0-9-]*$/i.test(parsed.slug)
       ) {
         discoveredSlug = parsed.slug;

@@ -127,6 +127,120 @@ export function formatPlaybackTime(seconds: number): string {
   return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`;
 }
 
+function normalizeContinueTitle(raw: string): string {
+  return String(raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function continueBucket(entry: Pick<ContinueProgressEntry, 'kind' | 'format'>): 'movie' | 'episodic' {
+  const fmt = String(entry.format || '').toUpperCase();
+  if (entry.kind === 'Film' || fmt === 'MOVIE') return 'movie';
+  return 'episodic';
+}
+
+function getContinueMatchKeys(entry: ContinueProgressEntry): string[] {
+  const keys: string[] = [];
+  const bucket = continueBucket(entry);
+  const normTitle = normalizeContinueTitle(entry.title);
+  if (normTitle) keys.push(`title:${bucket}:${normTitle}`);
+  const anilist = String(entry.anilistId || '').trim();
+  if (/^\d+$/.test(anilist)) keys.push(`anilist:${anilist}`);
+  const apiId = String(entry.apiId || '').trim();
+  if (/^\d+$/.test(apiId) && entry.source) keys.push(`api:${entry.source}:${bucket}:${apiId}`);
+  const witSlug = String(entry.witanimeSlug || '').trim().toLowerCase();
+  if (witSlug && !/^(?:a4u|risto|myseed|aflaam|cimaclub)--/.test(witSlug)) {
+    keys.push(`wit:${witSlug}`);
+  }
+  return keys;
+}
+
+function mergeContinueMetadata(
+  winner: ContinueProgressEntry,
+  other: ContinueProgressEntry
+): ContinueProgressEntry {
+  return {
+    ...winner,
+    apiId: winner.apiId || other.apiId || '',
+    anilistId: winner.anilistId || other.anilistId || '',
+    malId: winner.malId || other.malId || '',
+    witanimeSlug: winner.witanimeSlug || other.witanimeSlug || '',
+    witanimeUrl: winner.witanimeUrl || other.witanimeUrl || '',
+    format: winner.format || other.format || '',
+    year: winner.year || other.year || '',
+    rating: winner.rating || other.rating || '',
+    overview: winner.overview || other.overview || '',
+    poster: winner.poster || other.poster || '',
+    backdrop: winner.backdrop || other.backdrop || '',
+    episodes: Math.max(Number(winner.episodes) || 0, Number(other.episodes) || 0),
+    genres: winner.genres?.length ? winner.genres : other.genres || [],
+    originLanguage: winner.originLanguage || other.originLanguage || '',
+    // If both are from the same provider/episode and winner lost duration metadata, keep it
+    durationSeconds:
+      Number(winner.durationSeconds) > 0
+        ? Number(winner.durationSeconds)
+        : Number(winner.season) === Number(other.season) &&
+            Number(winner.episode) === Number(other.episode)
+          ? Number(other.durationSeconds) || 0
+          : 0,
+  };
+}
+
+export function deduplicateContinueEntries(entries: ContinueProgressEntry[]): ContinueProgressEntry[] {
+  const sorted = [...entries]
+    .filter((e) => Boolean(e?.title))
+    .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+
+  const out: ContinueProgressEntry[] = [];
+  const keyToIndex = new Map<string, number>();
+
+  for (const entry of sorted) {
+    const keys = getContinueMatchKeys(entry);
+    let existingIdx = -1;
+    for (const k of keys) {
+      const idx = keyToIndex.get(k);
+      if (idx !== undefined) {
+        existingIdx = idx;
+        break;
+      }
+    }
+    if (existingIdx >= 0) {
+      out[existingIdx] = mergeContinueMetadata(out[existingIdx], entry);
+      for (const k of keys) {
+        if (!keyToIndex.has(k)) keyToIndex.set(k, existingIdx);
+      }
+    } else {
+      const nextIdx = out.length;
+      out.push(entry);
+      for (const k of keys) {
+        keyToIndex.set(k, nextIdx);
+      }
+    }
+  }
+
+  return out;
+}
+
+export function findMatchingContinueTitles(
+  entries: ContinueProgressEntry[],
+  targetTitle: string
+): string[] {
+  const target = entries.find((e) => e.title === targetTitle);
+  if (!target) return [targetTitle];
+  const targetKeys = new Set(getContinueMatchKeys(target));
+  const matches = new Set<string>([targetTitle]);
+  for (const entry of entries) {
+    const keys = getContinueMatchKeys(entry);
+    if (keys.some((k) => targetKeys.has(k))) {
+      matches.add(entry.title);
+    }
+  }
+  return [...matches];
+}
+
 export interface DiynoskBackupPayload {
   version: 1;
   exportedAt: string;
@@ -268,6 +382,7 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
           genres: Array.isArray(rec.genres)
             ? rec.genres.filter((g): g is string => typeof g === 'string').slice(0, 10)
             : [],
+          originLanguage: typeof rec.originLanguage === 'string' ? rec.originLanguage.slice(0, 16) : undefined,
           season: Math.max(1, Number(rec.season) || 1),
           episode: Math.max(1, Number(rec.episode) || 1),
           provider: typeof rec.provider === 'string' ? (rec.provider.slice(0, 32) as ContinueProgressEntry['provider']) : '',
@@ -281,7 +396,7 @@ export function parseBackupPayload(rawText: string): DiynoskBackupPayload | null
     const watchedEpisodes: EpisodeWatchMap = {};
     if (parsed.watchedEpisodes && typeof parsed.watchedEpisodes === 'object' && !Array.isArray(parsed.watchedEpisodes)) {
       for (const [k, v] of Object.entries(parsed.watchedEpisodes)) {
-        const key = String(k || '').trim().slice(0, 180);
+        const key = String(k || '').trim().slice(0, 300);
         if (!key || !v || typeof v !== 'object' || Array.isArray(v)) continue;
         const cleanMap: Record<string, number> = {};
         for (const [epKey, ts] of Object.entries(v)) {

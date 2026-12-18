@@ -55,11 +55,13 @@ test('handleDirectStreamsRequest validates tmdbId and malId inputs', async () =>
     new URL('http://127.0.0.1:3000/api/streams/direct?kind=Film&tmdbId=abc')
   );
   assert.equal(badTmdb.status, 400);
+  assert.equal(badTmdb.headers.get('Access-Control-Allow-Origin'), '*');
 
   const badMal = await handleDirectStreamsRequest(
     new URL('http://127.0.0.1:3000/api/streams/direct?kind=Anime&malId=xyz123')
   );
   assert.equal(badMal.status, 400);
+  assert.equal(badMal.headers.get('Access-Control-Allow-Origin'), '*');
 
   const missingTmdb = await handleDirectStreamsRequest(
     new URL('http://127.0.0.1:3000/api/streams/direct?kind=Film')
@@ -67,4 +69,23 @@ test('handleDirectStreamsRequest validates tmdbId and malId inputs', async () =>
   assert.equal(missingTmdb.status, 200);
   const body = (await missingTmdb.json()) as { available: boolean };
   assert.equal(body.available, false);
+});
+
+test('decodeZokoAnimePayload rejects malformed or inverted skip timestamp pairs', () => {
+  const key = new TextEncoder().encode('otaku-embed-v1');
+  const payload = JSON.stringify({
+    src: 'https://cdn.zoko.example/ep2/master.m3u8',
+    skip: { intro: [120, 60], outro: [-5, 30] },
+  });
+  const plainBytes = new TextEncoder().encode(payload);
+  const encoded = new Uint8Array(plainBytes.length);
+  for (let i = 0; i < plainBytes.length; i++) {
+    encoded[i] = plainBytes[i] ^ key[i % key.length];
+  }
+
+  const parsed = decodeZokoAnimePayload(bytesToBase64Url(encoded));
+  assert.ok(parsed);
+  assert.equal(parsed?.src, 'https://cdn.zoko.example/ep2/master.m3u8');
+  assert.equal(parsed?.skip?.intro, undefined);
+  assert.equal(parsed?.skip?.outro, undefined);
 });

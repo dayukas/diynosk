@@ -2234,4 +2234,17 @@ test('Arabic Film & Series merges MySeed, Aflaam, and CimaClub, unwraps EarnVids
   }
 });
 
+test('isForeignArabicSlug and sanitizeWitSlugCachePayload block all foreign Arabic prefixes and formatVttTimestamp handles rollover', async () => {
+  const { isForeignArabicSlug, sanitizeWitSlugCachePayload } = await import('./witanimeCacheStore');
+  const { formatVttTimestamp } = await import('./subtitleProxy');
+
+  for (const slug of ['a4u--x', 'risto--x', 'myseed--x', 'aflaam--x', 'cimaclub--x']) {
+    assert.equal(isForeignArabicSlug(slug), true, `Expected foreign Arabic slug rejected: ${slug}`);
+    assert.equal(sanitizeWitSlugCachePayload('Some Title', slug, 'TV'), null);
+  }
+  assert.equal(isForeignArabicSlug('one-piece'), false);
+  assert.equal(formatVttTimestamp(1.9999), '00:00:02.000');
+  assert.equal(formatVttTimestamp(3599.9999), '01:00:00.000');
+});
+
 

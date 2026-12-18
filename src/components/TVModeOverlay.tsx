@@ -166,7 +166,16 @@ interface TvPosterCardProps {
 
 const TvPosterCard: React.FC<TvPosterCardProps> = React.memo(
   ({ item, railCard, onFocusItem, onSelectItem }) => {
-    const poster = trustedArtworkUrl(item.poster) || trustedArtworkUrl(item.backdrop);
+    const primaryArt = trustedArtworkUrl(item.poster);
+    const secondaryArt = trustedArtworkUrl(item.backdrop);
+    const artCandidates = [primaryArt, secondaryArt].filter(
+      (u, idx, arr): u is string => Boolean(u) && arr.indexOf(u) === idx
+    );
+    const [artIdx, setArtIdx] = useState(0);
+    useEffect(() => {
+      setArtIdx(0);
+    }, [primaryArt, secondaryArt]);
+    const poster = artCandidates[artIdx] || '';
     const kindLabel = item.kind === 'Film' ? 'Movie' : item.kind;
 
     return (
@@ -188,10 +197,11 @@ const TvPosterCard: React.FC<TvPosterCardProps> = React.memo(
               loading="lazy"
               decoding="async"
               referrerPolicy="no-referrer"
+              onError={() => setArtIdx((prev) => prev + 1)}
               className="h-full w-full object-cover"
             />
           ) : (
-            <div className="grid h-full w-full place-items-center text-xl font-bold text-[#fb7185]">
+            <div className="flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(circle_at_30%_20%,rgba(225,29,72,0.28),transparent_58%),linear-gradient(135deg,#1d171c_0%,#0f1016_60%,#0a0a0f_100%)] text-2xl font-extrabold tracking-wider text-white/45">
               {item.title.slice(0, 2).toUpperCase()}
             </div>
           )}
@@ -308,7 +318,25 @@ interface TvContinueCardProps {
 
 const TvContinueCard: React.FC<TvContinueCardProps> = React.memo(
   ({ entry, onFocusContinue, onResumeEntry }) => {
-    const artwork = trustedArtworkUrl(entry.backdrop || entry.poster);
+    const backdropArt = trustedArtworkUrl(entry.backdrop);
+    const posterArt = trustedArtworkUrl(entry.poster);
+    const artCandidates = [backdropArt, posterArt].filter(
+      (u, idx, arr): u is string => Boolean(u) && arr.indexOf(u) === idx
+    );
+    const [artIdx, setArtIdx] = useState(0);
+    useEffect(() => {
+      setArtIdx(0);
+    }, [backdropArt, posterArt]);
+    const artwork = artCandidates[artIdx] || '';
+    const initials =
+      entry.title
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((w) => w[0])
+        .join('')
+        .toUpperCase() || 'D';
     const pct = entry.durationSeconds
       ? Math.min(99, Math.max(4, Math.round((entry.watchedSeconds / entry.durationSeconds) * 100)))
       : 0;
@@ -329,10 +357,15 @@ const TvContinueCard: React.FC<TvContinueCardProps> = React.memo(
             loading="lazy"
             decoding="async"
             referrerPolicy="no-referrer"
+            onError={() => setArtIdx((prev) => prev + 1)}
             className="h-full w-full object-cover opacity-85"
           />
         ) : (
-          <div className="h-full w-full bg-[#171720]" />
+          <div className="flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(circle_at_30%_20%,rgba(225,29,72,0.28),transparent_58%),linear-gradient(135deg,#1d171c_0%,#0f1016_60%,#0a0a0f_100%)] pb-8">
+            <span className="font-display text-2xl font-extrabold tracking-wider text-white/40">
+              {initials}
+            </span>
+          </div>
         )}
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070709] via-[#070709]/45 to-transparent" />
         <div className="absolute inset-x-0 bottom-0 p-4 space-y-1.5">

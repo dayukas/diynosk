@@ -721,3 +721,43 @@ test('searchCatalog includes WitAnime by default, collapses TMDB+AniList anime d
     globalThis.fetch = prevFetch;
   }
 });
+
+test('isForeignArabicSlug, sanitizeSiteConfig film fallback, and parseBackupPayload preserve data integrity', async () => {
+  const { isForeignArabicSlug } = await import('./playerProviders');
+  const { sanitizeSiteConfig } = await import('./owner');
+  const { parseBackupPayload } = await import('./storage');
+
+  for (const prefix of ['a4u--', 'risto--', 'myseed--', 'aflaam--', 'cimaclub--']) {
+    assert.equal(isForeignArabicSlug(`${prefix}demo`), true);
+  }
+  assert.equal(isForeignArabicSlug('jujutsu-kaisen'), false);
+
+  const sanitized = sanitizeSiteConfig({
+    defaultFilmServer: 'arabic',
+    defaultAnimeServer: 'witanime',
+    disabledServers: ['arabic'],
+    updatedAtMs: Date.now(),
+  });
+  assert.notEqual(sanitized.defaultFilmServer, 'arabic');
+
+  const backup = parseBackupPayload(
+    JSON.stringify({
+      version: 1,
+      continueProgress: {
+        'tmdb:95479': {
+          title: 'Jujutsu Kaisen',
+          kind: 'Series',
+          source: 'TMDB',
+          apiId: '95479',
+          originLanguage: 'ja',
+          season: 1,
+          episode: 2,
+          watchedSeconds: 120,
+          durationSeconds: 1440,
+          updatedAt: Date.now(),
+        },
+      },
+    })
+  );
+  assert.equal(backup?.continueProgress?.['tmdb:95479']?.originLanguage, 'ja');
+});

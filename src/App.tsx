@@ -42,10 +42,12 @@ const loadFirebaseModule = () => {
 import {
   buildBackupPayload,
   clearRecentSearches,
+  deduplicateContinueEntries,
   dismissAllEpisodeAlertKeys,
   dismissEpisodeAlertKey,
   episodeWatchEntryKey,
   episodeWatchIdentity,
+  findMatchingContinueTitles,
   loadContinueProgress,
   loadCustomLists,
   loadDismissedEpisodeAlerts,
@@ -813,8 +815,8 @@ export default function App() {
     return list;
   }, [searchItems, searchGenre, searchOrigin, searchYear, searchRating, searchSort]);
 
-  // Continue watching entries
-  const continueEntries = useMemo(() => {
+  // Raw continue watching entries (kept so dismiss clears matching duplicates across TMDB/AniList)
+  const rawContinueEntries = useMemo(() => {
     return [...watchingSet]
       .map((title) => {
         const progress = continueProgress[title];
@@ -851,6 +853,11 @@ export default function App() {
       .filter((e) => e.title)
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }, [watchingSet, continueProgress, titleCache]);
+
+  const continueEntries = useMemo(
+    () => deduplicateContinueEntries(rawContinueEntries),
+    [rawContinueEntries]
+  );
 
   // Library Lookup Map
   const libraryLookup = useMemo(() => {
@@ -3422,15 +3429,16 @@ export default function App() {
                                 }
                                 onResume={(e) => openPlayer(e)}
                                 onRemove={(title) => {
+                                  const titlesToRemove = findMatchingContinueTitles(rawContinueEntries, title);
                                   setWatchingSet((prev) => {
                                     const next = new Set(prev);
-                                    next.delete(title);
+                                    for (const t of titlesToRemove) next.delete(t);
                                     saveList('watching', next);
                                     return next;
                                   });
                                   setContinueProgress((prev) => {
                                     const next = { ...prev };
-                                    delete next[title];
+                                    for (const t of titlesToRemove) delete next[t];
                                     saveContinueProgress(next);
                                     return next;
                                   });

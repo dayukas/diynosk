@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bookmark, Check, Heart, Play, Star, ThumbsDown, ThumbsUp, X } from 'lucide-react';
+import { Bookmark, Check, Film, Heart, Play, Sparkles, Star, ThumbsDown, ThumbsUp, Tv, X } from 'lucide-react';
 import type { ContinueProgressEntry, MediaItem, PersonalReaction } from '../types/media';
 import { trustedArtworkUrl } from '../services/catalogApi';
 import { formatPlaybackTime } from '../services/storage';
@@ -459,13 +459,27 @@ export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
   onResume,
   onRemove,
 }) => {
-  const [imgFailed, setImgFailed] = useState(false);
-  const artwork = trustedArtworkUrl(entry.backdrop) || trustedArtworkUrl(entry.poster);
-  const showImage = Boolean(artwork) && !imgFailed;
+  const backdropUrl = trustedArtworkUrl(entry.backdrop);
+  const posterUrl = trustedArtworkUrl(entry.poster);
+  const artworkCandidates = [backdropUrl, posterUrl].filter(
+    (u, idx, arr): u is string => Boolean(u) && arr.indexOf(u) === idx
+  );
+  const [candidateIdx, setCandidateIdx] = useState(0);
+  const artwork = artworkCandidates[candidateIdx] || '';
+  const showImage = Boolean(artwork);
+  const initials =
+    entry.title
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0])
+      .join('')
+      .toUpperCase() || 'D';
 
   useEffect(() => {
-    setImgFailed(false);
-  }, [artwork]);
+    setCandidateIdx(0);
+  }, [backdropUrl, posterUrl]);
 
   const watched = Math.max(0, Number(entry.watchedSeconds) || 0);
   const duration = Math.max(0, Number(entry.durationSeconds) || 0);
@@ -510,11 +524,22 @@ export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
             loading="lazy"
             decoding="async"
             referrerPolicy="no-referrer"
-            onError={() => setImgFailed(true)}
+            onError={() => setCandidateIdx((prev) => prev + 1)}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04] group-focus-visible:scale-[1.04]"
           />
         ) : (
-          <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1d171a] to-[#0c0c10]" />
+          <div className="relative flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(circle_at_30%_20%,rgba(225,29,72,0.28),transparent_58%),linear-gradient(135deg,#1d171c_0%,#0f1016_60%,#0a0a0f_100%)] pb-5">
+            {entry.kind === 'Anime' ? (
+              <Sparkles className="mb-1 h-5 w-5 text-[#fb7185]/70" aria-hidden="true" />
+            ) : entry.kind === 'Series' ? (
+              <Tv className="mb-1 h-5 w-5 text-[#fb7185]/70" aria-hidden="true" />
+            ) : (
+              <Film className="mb-1 h-5 w-5 text-[#fb7185]/70" aria-hidden="true" />
+            )}
+            <span className="font-display text-lg font-extrabold tracking-wider text-white/35 select-none">
+              {initials}
+            </span>
+          </div>
         )}
 
         <div

@@ -1,6 +1,7 @@
 const ALLOWED_MEDIA_CONTENT_PREFIXES = [
   'video/',
   'audio/',
+  'application/mp4',
   'application/vnd.apple.mpegurl',
   'application/x-mpegurl',
   'application/mpegurl',
@@ -8,6 +9,47 @@ const ALLOWED_MEDIA_CONTENT_PREFIXES = [
   'binary/octet-stream',
   'text/plain',
 ];
+
+const MAX_HLS_MANIFEST_BYTES = 5 * 1024 * 1024;
+const MAX_DISGUISED_SEGMENT_BYTES = 16 * 1024 * 1024;
+
+async function readBodyWithByteLimit(response: Response, maxBytes: number): Promise<Uint8Array | null> {
+  const clHeader = response.headers.get('content-length');
+  if (clHeader) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return null;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
 
 const BLOCKED_HOSTNAMES = new Set([
   'localhost',
@@ -394,7 +436,11 @@ export async function handleMediaProxyRequest(
 
     // Rewrite HLS playlists so child manifests and segments stay routed safely through /api/media/proxy
     if (isLikelyHlsManifest(ct, currentUrl, fmtHint)) {
-      const manifestText = await upstream.text();
+      const manifestBytes = await readBodyWithByteLimit(upstream, MAX_HLS_MANIFEST_BYTES);
+      if (!manifestBytes) {
+        return jsonError(502, 'Upstream playlist exceeded allowed size limit.');
+      }
+      const manifestText = new TextDecoder('utf-8').decode(manifestBytes);
       if (!manifestText.trimStart().startsWith('#EXTM3U')) {
         return jsonError(502, 'Upstream playlist was not valid HLS.');
       }
@@ -410,7 +456,10 @@ export async function handleMediaProxyRequest(
 
     // Verify disguised image/* HLS segments really contain MPEG-TS and strip fake PNG/image wrapper bytes
     if (ct.toLowerCase().startsWith('image/')) {
-      const rawBuf = new Uint8Array(await upstream.arrayBuffer());
+      const rawBuf = await readBodyWithByteLimit(upstream, MAX_DISGUISED_SEGMENT_BYTES);
+      if (!rawBuf) {
+        return jsonError(502, 'Upstream segment exceeded allowed size limit.');
+      }
       const { data: cleanBuf, isMpegTs } = stripDisguisedImageWrapper(rawBuf);
       if (!isMpegTs) {
         return jsonError(502, 'Upstream image asset did not contain a valid MPEG-TS segment.');

@@ -9,6 +9,7 @@ import { handleArabicAnimeSourcesRequest } from './server/anime4upFallback.ts';
 import { handleDirectStreamsRequest } from './server/directProviders.ts';
 import { handleMediaProxyRequest } from './server/mediaProxy.ts';
 import { handleSubtitleFileRequest, handleSubtitleSearchRequest } from './server/subtitleProxy.ts';
+import { DEFAULT_WITANIME_RELAY_ORIGINS } from './server/witanimeEdgeHelper.ts';
 import {
   handleWitAnimeAnimeRequest,
   handleWitAnimeCatalogRequest,
@@ -106,7 +107,7 @@ app.get('/api/subtitles', async (req, res) => {
     const webRes = await handleSubtitleSearchRequest(url, {
       SUBDL_API_KEY: process.env.SUBDL_API_KEY,
       WYZIE_API_KEY: process.env.WYZIE_API_KEY,
-      WITANIME_RELAY_URL: process.env.WITANIME_RELAY_URL,
+      WITANIME_RELAY_URL: process.env.WITANIME_RELAY_URL || DEFAULT_WITANIME_RELAY_ORIGINS,
       requestOrigin: getIncomingExternalOrigin(req),
     });
     await sendWebResponse(res, webRes);
@@ -125,7 +126,7 @@ app.get('/api/subtitles/file', async (req, res) => {
     const webRes = await handleSubtitleFileRequest(url, {
       SUBDL_API_KEY: process.env.SUBDL_API_KEY,
       WYZIE_API_KEY: process.env.WYZIE_API_KEY,
-      WITANIME_RELAY_URL: process.env.WITANIME_RELAY_URL,
+      WITANIME_RELAY_URL: process.env.WITANIME_RELAY_URL || DEFAULT_WITANIME_RELAY_ORIGINS,
       requestOrigin: getIncomingExternalOrigin(req),
     });
     await sendWebResponse(res, webRes);
