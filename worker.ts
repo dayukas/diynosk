@@ -457,6 +457,8 @@ export default {
                 parsed?.available &&
                   (slug.startsWith('a4u--') || slug.startsWith('risto--')) &&
                   !slug.startsWith('myseed--') &&
+                  !slug.startsWith('aflaam--') &&
+                  !slug.startsWith('cimaclub--') &&
                   Array.isArray(parsed?.sources) &&
                   parsed.sources.length > 0
               );

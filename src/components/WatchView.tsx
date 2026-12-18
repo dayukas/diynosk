@@ -864,7 +864,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
       currentTitle.witanimeSlug &&
       (currentTitle.witanimeSlug.startsWith('a4u--') ||
         currentTitle.witanimeSlug.startsWith('risto--') ||
-        currentTitle.witanimeSlug.startsWith('myseed--'))
+        currentTitle.witanimeSlug.startsWith('myseed--') ||
+        currentTitle.witanimeSlug.startsWith('aflaam--') ||
+        currentTitle.witanimeSlug.startsWith('cimaclub--'))
         ? currentTitle.witanimeSlug
         : '';
     const requestSig = [

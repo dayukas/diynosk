@@ -6,6 +6,8 @@ import type {
 } from './witanimeProxy.ts';
 
 export const MYSEED_BASE_URL = 'https://myseed.sbs';
+export const AFLAAM_BASE_URL = 'https://aflaam.com';
+export const CIMACLUB_BASE_URL = 'https://cimaaclub.net';
 
 const MYSEED_HEADERS: Record<string, string> = {
   'User-Agent':
@@ -15,13 +17,37 @@ const MYSEED_HEADERS: Record<string, string> = {
 };
 
 const searchCache = new Map<string, { expiresAt: number; items: MySeedSearchEntry[] }>();
+const aflaamSearchCache = new Map<string, { expiresAt: number; items: AflaamSearchEntry[] }>();
+const cimaClubSearchCache = new Map<string, { expiresAt: number; items: CimaClubSearchEntry[] }>();
 const slugUrlCache = new Map<string, { expiresAt: number; url: string }>();
 const filmResultCache = new Map<string, { expiresAt: number; result: WitAnimeStreamResult }>();
 
 export function resetArabicFilmCachesForTests(): void {
   searchCache.clear();
+  aflaamSearchCache.clear();
+  cimaClubSearchCache.clear();
   slugUrlCache.clear();
   filmResultCache.clear();
+}
+
+export interface AflaamSearchEntry {
+  slug: string;
+  title: string;
+  url: string;
+  isSeries: boolean;
+  seasonHint: number;
+  year: string;
+}
+
+export interface CimaClubSearchEntry {
+  slug: string;
+  title: string;
+  url: string;
+  itemType: 'film' | 'series' | 'season' | 'episode';
+  seasonHint: number;
+  episodeHint: number;
+  year: string;
+  isDubbed: boolean;
 }
 
 export interface MySeedSearchEntry {
@@ -112,7 +138,17 @@ function isDisallowedEmbedHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
   if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return true;
-  if (h === 'myseed.sbs' || h.endsWith('.myseed.sbs') || h.endsWith('.myseed.pics')) return true;
+  if (
+    h === 'myseed.sbs' ||
+    h.endsWith('.myseed.sbs') ||
+    h.endsWith('.myseed.pics') ||
+    h === 'aflaam.com' ||
+    h.endsWith('.aflaam.com') ||
+    h === 'cimaaclub.net' ||
+    h.endsWith('.cimaaclub.net')
+  ) {
+    return true;
+  }
   for (const pat of DEAD_EMBED_DOMAINS) {
     if (pat.endsWith('.')) {
       if (h.includes(pat)) return true;
@@ -173,11 +209,38 @@ function canonicalMySeedEmbedHost(embedUrl: string): { id: string; label: string
   } catch {
     host = '';
   }
-  if (host.includes('mixdrop') || host.includes('mxdrop')) {
-    return { id: 'mixdrop', label: 'MixDrop', priority: 90 };
+  if (host.includes('uqload')) {
+    return { id: 'uqload', label: 'Uqload', priority: 95 };
+  }
+  if (host.includes('lulustream') || host.includes('luluvdo') || host.includes('luplaylu')) {
+    return { id: 'lulustream', label: 'LuluStream', priority: 93 };
+  }
+  if (host.includes('mixdrop') || host.includes('mxdrop') || host.includes('m1xdrop')) {
+    return { id: 'mixdrop', label: 'MixDrop', priority: 91 };
+  }
+  if (
+    host.includes('earnvids') ||
+    host.includes('fastvid') ||
+    host.includes('fastved') ||
+    host.includes('streamwish') ||
+    host.includes('filelions') ||
+    host.includes('fdewsdc') ||
+    host.includes('fsdcmo') ||
+    host.includes('wish')
+  ) {
+    return { id: 'earnvids', label: 'EarnVids', priority: 89 };
   }
   if (host.includes('vidmoly')) {
-    return { id: 'vidmoly', label: 'Vidmoly', priority: 86 };
+    return { id: 'vidmoly', label: 'Vidmoly', priority: 87 };
+  }
+  if (host.includes('sendvid')) {
+    return { id: 'sendvid', label: 'Sendvid', priority: 85 };
+  }
+  if (host === 'ok.ru' || host.endsWith('.ok.ru')) {
+    return { id: 'ok', label: 'OK.ru', priority: 84 };
+  }
+  if (host === 'vk.com' || host.endsWith('.vk.com') || host.includes('vkvideo')) {
+    return { id: 'vk', label: 'VK', priority: 83 };
   }
   if (host.includes('voe.')) {
     return { id: 'voe', label: 'Voe', priority: 82 };
@@ -188,8 +251,11 @@ function canonicalMySeedEmbedHost(embedUrl: string): { id: string; label: string
   if (host.includes('bysezejataos') || host.includes('filemoon')) {
     return { id: 'filemoon', label: 'Filemoon', priority: 74 };
   }
-  if (host.includes('streamwish') || host.includes('wish')) {
-    return { id: 'streamwish', label: 'StreamWish', priority: 76 };
+  if (host.includes('dood') || host.includes('ds2play') || host.includes('d000') || host.includes('playmogo')) {
+    return { id: 'doodstream', label: 'DoodStream', priority: 72 };
+  }
+  if (host.includes('vudeo')) {
+    return { id: 'vudeo', label: 'Vudeo', priority: 70 };
   }
   const short = host.replace(/^www\./, '').split('.')[0] || 'mirror';
   const cleanId = short.replace(/[^a-z0-9_-]/g, '') || 'mirror';
@@ -206,6 +272,13 @@ function qualityScoreLabel(q: string): { label: string; score: number } {
   if (num >= 1080) return { label: 'FHD', score: 1080 };
   if (num >= 720) return { label: 'HD', score: 720 };
   return { label: 'SD', score: num || 480 };
+}
+
+function qualityRankPriority(qualityLabel: string, providerBoost = 0): number {
+  const q = qualityLabel.trim().toUpperCase();
+  const base =
+    q === '4K' ? 300 : q === 'FHD' ? 260 : q === 'HD' ? 220 : 180;
+  return base + providerBoost;
 }
 
 function normalizeFilmTitleForCompare(raw: string): string {
@@ -571,84 +644,446 @@ async function fetchMySeedSearch(query: string, kind: 'Film' | 'Series'): Promis
   return items;
 }
 
-export async function resolveArabicFilmSeriesSources(
-  opts: {
-    slug?: string;
-    title?: string;
-    titles?: string[];
-    kind: 'Film' | 'Series';
-    season?: number;
-    episode?: number;
-    year?: string;
-    prefer?: string;
-    refresh?: boolean;
-  },
-  helpers?: {
-    extractMixDropMp4?: (url: string) => Promise<string>;
-    extractVidmolyHls?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
-    extractSendvidMp4?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
-    probeArabicMirrorHealth?: (url: string, referer?: string) => Promise<'ok' | 'challenge' | 'dead'>;
+function toAsciiUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).href;
+  } catch {
+    return encodeURI(rawUrl);
   }
-): Promise<WitAnimeStreamResult> {
-  const kind = opts.kind;
-  const season = Math.max(1, Number(opts.season) || 1);
-  const episode = Math.max(1, Number(opts.episode) || 1);
-  const year = String(opts.year || '').match(/\b(19\d\d|20\d\d)\b/)?.[1] || '';
-  const preferClean = String(opts.prefer || '').trim().toLowerCase();
-  const titles = Array.from(
-    new Set(
-      [opts.title, ...(Array.isArray(opts.titles) ? opts.titles : [])]
-        .map((t) => String(t || '').trim())
-        .filter(Boolean)
-    )
+}
+
+function encodeProviderSlug(prefix: string, baseUrl: string, rawUrl: string): string {
+  const escapedBase = baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const path = safeDecodeUri(rawUrl).replace(new RegExp(`^${escapedBase}/?`, 'i'), '').replace(/\/+$/, '');
+  if (!path || typeof Buffer === 'undefined') return '';
+  return `${prefix}--${Buffer.from(path, 'utf8').toString('base64url')}`;
+}
+
+function decodeProviderSlug(slug: string, prefix: string, baseUrl: string): string {
+  const token = `${prefix}--`;
+  if (!slug.startsWith(token)) return '';
+  const body = slug.slice(token.length);
+  if (!body || typeof Buffer === 'undefined') return '';
+  try {
+    const decoded = Buffer.from(body, 'base64url').toString('utf8').replace(/^\/+|\/+$/g, '');
+    if (!decoded || decoded.includes('..') || decoded.includes('http:') || decoded.includes('https:')) {
+      return '';
+    }
+    return toAsciiUrl(`${baseUrl}/${decoded}`);
+  } catch {
+    return '';
+  }
+}
+
+async function verifyByteRangeMp4(mp4Url: string, referer: string): Promise<boolean> {
+  try {
+    const checkRes = await fetchWithTimeout(
+      mp4Url,
+      {
+        headers: {
+          'User-Agent': MYSEED_HEADERS['User-Agent'],
+          Referer: referer,
+          Range: 'bytes=0-1',
+        },
+      },
+      4500
+    );
+    try {
+      await checkRes.body?.cancel();
+    } catch {
+      // ignore stream cancel error
+    }
+    if (checkRes.status !== 200 && checkRes.status !== 206) {
+      return false;
+    }
+    const ct = String(checkRes.headers.get('content-type') || '').toLowerCase();
+    return !ct.includes('text/html');
+  } catch {
+    return false;
+  }
+}
+
+type ProviderHelpers = {
+  extractMixDropMp4?: (url: string) => Promise<string>;
+  extractVidmolyHls?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+  extractSendvidMp4?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+  extractUqloadHls?: (url: string) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+  extractLuluStreamHls?: (url: string) => Promise<string>;
+  extractEarnVidsStreamWishHls?: (
+    url: string
+  ) => Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>;
+  probeArabicMirrorHealth?: (url: string, referer?: string) => Promise<'ok' | 'challenge' | 'dead'>;
+};
+
+type RankedCandidate = WitAnimeResolvedSource & { priority: number; health?: 'ok' | 'challenge' };
+
+async function unwrapExternalEmbeds(
+  rawCandidates: Array<{ id: string; hostId: string; label: string; url: string; quality: string; priority: number }>,
+  watchUrl: string,
+  idPrefix: string,
+  helpers?: ProviderHelpers
+): Promise<RankedCandidate[]> {
+  const results: RankedCandidate[] = [];
+  const safeReferer = toAsciiUrl(watchUrl);
+
+  await Promise.all(
+    rawCandidates.slice(0, 7).map(async (cand) => {
+      const hostId = cand.hostId || '';
+      const outId = idPrefix ? `${idPrefix}_${cand.id}` : cand.id;
+      const outLabel = idPrefix ? `${idPrefix === 'cc' ? 'CimaClub' : idPrefix} · ${cand.label}` : cand.label;
+
+      if (hostId === 'uqload' && helpers?.extractUqloadHls) {
+        const uq = await helpers.extractUqloadHls(cand.url).catch(() => ({
+          dead: false,
+          directUrl: '',
+          mediaType: 'iframe' as const,
+        }));
+        if (uq.dead) return;
+        if (uq.directUrl) {
+          results.push({
+            id: `${outId}_hls`,
+            label: `${outLabel} Direct`,
+            url: uq.directUrl,
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: qualityRankPriority(cand.quality || 'HD', 4),
+            health: 'ok',
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'lulustream' && helpers?.extractLuluStreamHls) {
+        const luluHls = await helpers.extractLuluStreamHls(cand.url).catch(() => '');
+        if (luluHls) {
+          results.push({
+            id: `${outId}_hls`,
+            label: `${outLabel} Direct`,
+            url: buildMediaProxyPath(luluHls, { ref: 'lulustream', fmt: 'hls' }),
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: qualityRankPriority(cand.quality || 'HD', 3),
+            health: 'ok',
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'earnvids' && helpers?.extractEarnVidsStreamWishHls) {
+        const ev = await helpers.extractEarnVidsStreamWishHls(cand.url).catch(() => ({
+          dead: false,
+          directUrl: '',
+          mediaType: 'iframe' as const,
+        }));
+        if (ev.dead) return;
+        if (ev.directUrl) {
+          results.push({
+            id: `${outId}_hls`,
+            label: `${outLabel} Direct`,
+            url: ev.directUrl,
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: qualityRankPriority(cand.quality || 'HD', 2),
+            health: 'ok',
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'vidmoly' && helpers?.extractVidmolyHls) {
+        const vm = await helpers.extractVidmolyHls(cand.url).catch(() => ({
+          dead: false,
+          directUrl: '',
+          mediaType: 'iframe' as const,
+        }));
+        if (vm.dead) return;
+        if (vm.directUrl) {
+          results.push({
+            id: `${outId}_hls`,
+            label: `${outLabel} Direct`,
+            url: vm.directUrl,
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: qualityRankPriority(cand.quality || 'HD', 1),
+            health: 'ok',
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'sendvid' && helpers?.extractSendvidMp4) {
+        const sv = await helpers.extractSendvidMp4(cand.url).catch(() => ({
+          dead: false,
+          directUrl: '',
+          mediaType: 'iframe' as const,
+        }));
+        if (sv.dead) return;
+        if (sv.directUrl) {
+          results.push({
+            id: `${outId}_mp4`,
+            label: `${outLabel} Direct`,
+            url: sv.directUrl,
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: qualityRankPriority(cand.quality || 'HD', 0),
+            health: 'ok',
+          });
+          return;
+        }
+      }
+
+      if (hostId === 'mixdrop' && helpers?.extractMixDropMp4) {
+        const mdMp4 = await helpers.extractMixDropMp4(cand.url).catch(() => '');
+        if (mdMp4) {
+          results.push({
+            id: `${outId}_mp4`,
+            label: `${outLabel} MP4`,
+            url: buildMediaProxyPath(mdMp4, { ref: 'mixdrop', fmt: 'mp4' }),
+            quality: cand.quality || 'HD',
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+            priority: qualityRankPriority(cand.quality || 'HD', -1),
+            health: 'ok',
+          });
+          return;
+        }
+      }
+
+      if (helpers?.probeArabicMirrorHealth) {
+        const status = await helpers.probeArabicMirrorHealth(cand.url, safeReferer).catch(() => 'ok' as const);
+        if (status === 'dead') return;
+        results.push({
+          id: outId,
+          label: outLabel,
+          url: cand.url,
+          quality: cand.quality || 'HD',
+          mediaType: 'iframe',
+          referrerPolicy: 'no-referrer',
+          priority: cand.priority + (status === 'ok' ? 20 : -25),
+          health: status,
+        });
+      } else {
+        results.push({
+          id: outId,
+          label: outLabel,
+          url: cand.url,
+          quality: cand.quality || 'HD',
+          mediaType: 'iframe',
+          referrerPolicy: 'no-referrer',
+          priority: cand.priority,
+          health: 'ok',
+        });
+      }
+    })
   );
 
-  const resultCacheKey = [
-    kind,
-    opts.slug || '',
-    titles[0]?.toLowerCase() || '',
-    year,
-    season,
-    episode,
-  ].join('::');
+  return results;
+}
 
-  if (!opts.refresh) {
-    const cached = filmResultCache.get(resultCacheKey);
-    if (cached && cached.expiresAt > Date.now() && cached.result.available) {
-      if (!preferClean) return cached.result;
-      const prefMatch = cached.result.mirrors?.find((m) => m.url && m.id === preferClean);
-      if (prefMatch?.url) {
-        return {
-          ...cached.result,
-          sources: [
-            {
-              id: prefMatch.id,
-              label: prefMatch.label,
-              url: prefMatch.url,
-              quality: prefMatch.quality,
-              mediaType: prefMatch.mediaType || 'iframe',
-              referrerPolicy: prefMatch.referrerPolicy || 'no-referrer',
-            },
-          ],
-        };
+/* ---------------- Aflaam (Ad-Free Direct MP4 Cinema & Series) ---------------- */
+
+function cleanAflaamTitle(raw: string): string {
+  return stripTags(raw)
+    .replace(/^\d+(?:\.\d+)?\s+(?:Blu-?Ray|WEB-?DL|HDTV|HDRip|BRRip|DVD|CAM|TS)\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseAflaamSearchHtml(html: string): AflaamSearchEntry[] {
+  const map = new Map<string, AflaamSearchEntry>();
+  const linkRe = /<a\b[^>]*href=["'](https:\/\/aflaam\.com\/(movie|series)\/\d+\/[^"'?#]+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = linkRe.exec(html)) !== null) {
+    const rawUrl = m[1].replace(/\/+$/, '');
+    const pathType = m[2].toLowerCase();
+    const text = cleanAflaamTitle(m[3] || '');
+    const slugUrl = encodeProviderSlug('aflaam', AFLAAM_BASE_URL, rawUrl);
+    if (!slugUrl) continue;
+
+    const existing = map.get(rawUrl);
+    if (existing && (!text || existing.title)) continue;
+
+    const urlSeg = safeDecodeUri(rawUrl.split('/').pop() || '').replace(/-/g, ' ');
+    const title = text || urlSeg;
+    if (!title) continue;
+
+    const isSeries = pathType === 'series';
+    const yearMatch = title.match(/\b(19\d\d|20\d\d)\b/);
+    let seasonHint = 0;
+    if (isSeries) {
+      seasonHint =
+        extractArabicSeasonNumber(title) ||
+        Number(title.match(/\s(\d{1,2})$/)?.[1] || 0) ||
+        Number(urlSeg.match(/\b(\d{1,2})\s+\d+$/)?.[1] || 0);
+    }
+
+    map.set(rawUrl, {
+      slug: slugUrl,
+      title,
+      url: toAsciiUrl(rawUrl),
+      isSeries,
+      seasonHint,
+      year: yearMatch?.[1] || '',
+    });
+  }
+
+  return [...map.values()];
+}
+
+export function pickBestAflaamCandidate(
+  entries: AflaamSearchEntry[],
+  targetTitles: string[],
+  kind: 'Film' | 'Series',
+  season = 1,
+  year?: string
+): AflaamSearchEntry | null {
+  const cleanTargets = targetTitles.map(normalizeFilmTitleForCompare).filter(Boolean);
+  if (entries.length === 0 || cleanTargets.length === 0) return null;
+
+  let best: AflaamSearchEntry | null = null;
+  let bestScore = -1;
+  const wantSeries = kind === 'Series';
+
+  for (const entry of entries) {
+    if (wantSeries && !entry.isSeries) continue;
+    if (!wantSeries && entry.isSeries) continue;
+
+    const baseTitle = wantSeries
+      ? entry.title.replace(/\s+(?:season\s*\d+|الموسم\s+.*|\d{1,2})$/i, '').trim()
+      : entry.title;
+    const normEntry = normalizeFilmTitleForCompare(baseTitle || entry.title);
+    if (!normEntry) continue;
+    const entryTokens = normEntry.split(' ').filter(Boolean);
+
+    let titleScore = 0;
+    for (const target of cleanTargets) {
+      if (normEntry === target) {
+        titleScore = Math.max(titleScore, 120);
+        continue;
       }
+      const targetTokens = target.split(' ').filter(Boolean);
+      const overlap = targetTokens.filter((t) => entryTokens.includes(t)).length;
+      if (overlap === 0) continue;
+      const recall = overlap / Math.max(1, targetTokens.length);
+      const precision = overlap / Math.max(1, entryTokens.length);
+      if (recall >= 0.8 && precision >= 0.5) {
+        titleScore = Math.max(titleScore, Math.round(recall * 60 + precision * 35));
+      }
+    }
+
+    if (titleScore < 50) continue;
+
+    let total = titleScore;
+    if (wantSeries && entry.seasonHint > 0) {
+      if (entry.seasonHint === season) total += 45;
+      else total -= 45;
+    } else if (wantSeries && season === 1 && entry.seasonHint === 0) {
+      total += 15;
+    }
+    if (year && entry.year) {
+      if (entry.year === year) total += 30;
+      else total -= 25;
+    }
+
+    if (total > bestScore) {
+      bestScore = total;
+      best = entry;
     }
   }
 
-  let entryUrl = decodeSlugUrl(String(opts.slug || '').trim());
-  let resolvedSlug = String(opts.slug || '').trim();
+  return bestScore >= 60 ? best : null;
+}
 
-  if (!entryUrl && titles.length > 0) {
-    const slugKey = `${kind}::${titles[0].toLowerCase()}::${year}`;
+export function parseAflaamEpisodesHtml(html: string): Array<{ episode: number; url: string }> {
+  const out: Array<{ episode: number; url: string }> = [];
+  const seen = new Set<number>();
+  const aRe = /<a\b([^>]*href=["'](https:\/\/aflaam\.com\/episode\/\d+\/[^"'?#]+)["'][^>]*)>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = aRe.exec(html)) !== null) {
+    const rawUrl = m[2];
+    const label = `${stripTags(m[3] || '')} ${safeDecodeUri(rawUrl)}`;
+    const epMatch =
+      label.match(/(?:الحلقة|حلقة|episode)[-_\s]*(\d{1,4})/i) ||
+      safeDecodeUri(rawUrl).match(/\/(\d{1,4})$/);
+    const ep = epMatch ? Number(epMatch[1]) : 0;
+    if (ep > 0 && !seen.has(ep)) {
+      seen.add(ep);
+      out.push({ episode: ep, url: toAsciiUrl(rawUrl) });
+    }
+  }
+  return out.sort((a, b) => a.episode - b.episode);
+}
+
+export function parseAflaamWatchMp4Sources(html: string): Array<{ url: string; qualityNum: string }> {
+  const out: Array<{ url: string; qualityNum: string }> = [];
+  const seen = new Set<string>();
+  const sourceRe = /<source\b([^>]*)>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = sourceRe.exec(html)) !== null) {
+    const attrs = m[1] || '';
+    const src = decodeHtml(attrs.match(/\bsrc=["'](https:\/\/[^"']+\.mp4[^"']*)["']/i)?.[1] || '');
+    if (!src || seen.has(src)) continue;
+    seen.add(src);
+    const q = attrs.match(/\bsize=["']?(\d{3,4})["']?/i)?.[1] || '720';
+    out.push({ url: src, qualityNum: q });
+  }
+  return out;
+}
+
+async function fetchAflaamSearch(query: string): Promise<AflaamSearchEntry[]> {
+  const clean = String(query || '').trim();
+  if (!clean) return [];
+  const cacheKey = clean.toLowerCase();
+  const cached = aflaamSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.items;
+
+  const res = await fetchWithTimeout(
+    `${AFLAAM_BASE_URL}/search?q=${encodeURIComponent(clean)}`,
+    { headers: MYSEED_HEADERS },
+    6500
+  ).catch(() => null);
+  const items = res?.ok ? parseAflaamSearchHtml(await res.text()) : [];
+  if (items.length > 0) {
+    aflaamSearchCache.set(cacheKey, { expiresAt: Date.now() + 20 * 60 * 1000, items });
+    pruneMap(aflaamSearchCache, 120);
+  }
+  return items;
+}
+
+async function resolveAflaamProviderSources(opts: {
+  slug?: string;
+  titles: string[];
+  kind: 'Film' | 'Series';
+  season: number;
+  episode: number;
+  year: string;
+}): Promise<{
+  slug: string;
+  watchUrl: string;
+  candidates: RankedCandidate[];
+} | null> {
+  let entryUrl = decodeProviderSlug(String(opts.slug || '').trim(), 'aflaam', AFLAAM_BASE_URL);
+  let resolvedSlug = entryUrl ? String(opts.slug || '').trim() : '';
+
+  if (!entryUrl && opts.titles.length > 0) {
+    const slugKey = `aflaam::${opts.kind}::${opts.titles[0].toLowerCase()}::${opts.season}::${opts.year}`;
     const hit = slugUrlCache.get(slugKey);
     if (hit && hit.expiresAt > Date.now()) {
       entryUrl = hit.url;
-      resolvedSlug = slugEncodeUrl(entryUrl);
+      resolvedSlug = encodeProviderSlug('aflaam', AFLAAM_BASE_URL, entryUrl);
     } else {
-      for (const queryTitle of titles.slice(0, 3)) {
+      for (const queryTitle of opts.titles.slice(0, 2)) {
         const cleanQuery = normalizeFilmTitleForCompare(queryTitle) || queryTitle;
-        const found = await fetchMySeedSearch(cleanQuery, kind);
-        const picked = pickBestMySeedCandidate(found, titles, kind, year);
+        const found = await fetchAflaamSearch(cleanQuery);
+        const picked = pickBestAflaamCandidate(found, opts.titles, opts.kind, opts.season, opts.year);
         if (picked) {
           entryUrl = picked.url;
           resolvedSlug = picked.slug;
@@ -660,57 +1095,602 @@ export async function resolveArabicFilmSeriesSources(
     }
   }
 
-  if (!entryUrl) {
-    return {
-      available: false,
-      slug: '',
-      episode,
-      watchUrl: MYSEED_BASE_URL,
-      sources: [],
-      mirrors: [],
-      downloads: [],
-      subtitleTracks: [],
-      reason: `Could not find "${titles[0] || 'this title'}" on Arabic ${kind === 'Series' ? 'series' : 'movie'} servers.`,
-    };
+  if (!entryUrl) return null;
+
+  let itemPageUrl = entryUrl;
+  const itemRes = await fetchWithTimeout(entryUrl, { headers: MYSEED_HEADERS }, 6500).catch(() => null);
+  if (!itemRes?.ok) return null;
+  let itemHtml = await itemRes.text();
+
+  if (opts.kind === 'Series') {
+    const episodes = parseAflaamEpisodesHtml(itemHtml);
+    const epMatch = episodes.find((e) => e.episode === opts.episode);
+    if (!epMatch) return null;
+    itemPageUrl = epMatch.url;
+    const epRes = await fetchWithTimeout(
+      itemPageUrl,
+      { headers: { ...MYSEED_HEADERS, Referer: entryUrl } },
+      6500
+    ).catch(() => null);
+    if (!epRes?.ok) return null;
+    itemHtml = await epRes.text();
   }
 
-  let watchTargetBase = entryUrl;
-  if (kind === 'Series') {
-    const seriesRes = await fetchWithTimeout(entryUrl, { headers: MYSEED_HEADERS }, 7000).catch(() => null);
-    if (!seriesRes || !seriesRes.ok) {
-      return {
-        available: false,
-        slug: resolvedSlug,
-        episode,
-        watchUrl: entryUrl,
-        sources: [],
-        mirrors: [],
-        downloads: [],
-        subtitleTracks: [],
-        reason: 'Arabic series page could not be loaded.',
-      };
+  const watchLinks = [
+    ...new Set(
+      [...itemHtml.matchAll(/https:\/\/aflaam\.com\/watch\/\d+\/\d+\/[^"'?#<>\s]+/gi)].map((m) =>
+        toAsciiUrl(m[0])
+      )
+    ),
+  ].slice(0, 2);
+
+  if (watchLinks.length === 0) return null;
+
+  const rawMp4s: Array<{ url: string; qualityNum: string }> = [];
+  await Promise.all(
+    watchLinks.map(async (wLink) => {
+      const wRes = await fetchWithTimeout(
+        wLink,
+        { headers: { ...MYSEED_HEADERS, Referer: itemPageUrl } },
+        6500
+      ).catch(() => null);
+      if (!wRes?.ok) return;
+      const wHtml = await wRes.text();
+      rawMp4s.push(...parseAflaamWatchMp4Sources(wHtml));
+    })
+  );
+
+  const byQuality = new Map<string, string>();
+  for (const item of rawMp4s) {
+    if (!byQuality.has(item.qualityNum)) {
+      byQuality.set(item.qualityNum, item.url);
     }
+  }
+
+  const verifiedCandidates: RankedCandidate[] = [];
+  await Promise.all(
+    [...byQuality.entries()].map(async ([qNum, mp4Url]) => {
+      const ok = await verifyByteRangeMp4(mp4Url, `${AFLAAM_BASE_URL}/`);
+      if (!ok) return;
+      const qMeta = qualityScoreLabel(qNum);
+      verifiedCandidates.push({
+        id: `aflaam_${qNum}`,
+        label: `Aflaam Direct · ${qNum}p`,
+        url: buildMediaProxyPath(mp4Url, { ref: 'aflaam', fmt: 'mp4' }),
+        quality: qMeta.label,
+        mediaType: 'video',
+        referrerPolicy: 'no-referrer',
+        priority: qualityRankPriority(qMeta.label, 6),
+        health: 'ok',
+      });
+    })
+  );
+
+  if (verifiedCandidates.length === 0) return null;
+
+  return {
+    slug: resolvedSlug,
+    watchUrl: watchLinks[0],
+    candidates: verifiedCandidates,
+  };
+}
+
+/* ---------------- CimaClub (2024–2026 Catalog + Multi-Mirror Engine) ---------------- */
+
+function cleanCimaClubTitle(raw: string): string {
+  return stripTags(raw)
+    .replace(/^(?:افلام|مسلسلات)\s+(?:اجنبي|عربي|انمي|تركي|هندي|اسيوي)\s+/gi, '')
+    .replace(/^الحلقة\s+\d+(?:\s+والاخيرة)?\s+(?:افلام|مسلسلات)\s+\S+\s+/gi, '')
+    .replace(/^\d+(?:\.\d+)?\s+/g, '')
+    .replace(/(?:مشاهدة وتحميل|اون لاين).*$/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseCimaClubSearchHtml(html: string): CimaClubSearchEntry[] {
+  const map = new Map<string, CimaClubSearchEntry>();
+  const linkRe =
+    /<a\b([^>]*href=["'](https:\/\/cimaaclub\.net\/(film|movie|series|season|episode)\/([^"'?#]+))["'][^>]*)>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = linkRe.exec(html)) !== null) {
+    const attrs = m[1] || '';
+    const fullUrl = toAsciiUrl(m[2]);
+    const rawType = m[3].toLowerCase();
+    const itemType: CimaClubSearchEntry['itemType'] =
+      rawType === 'series'
+        ? 'series'
+        : rawType === 'season'
+          ? 'season'
+          : rawType === 'episode'
+            ? 'episode'
+            : 'film';
+
+    if (map.has(fullUrl)) continue;
+    const rawTitle = decodeHtml(attrs.match(/\btitle=["']([^"']+)["']/i)?.[1] || '') || cleanCimaClubTitle(m[5] || '');
+    const decodedSlugTitle = safeDecodeUri(m[4] || '').replace(/-/g, ' ');
+    const title = rawTitle || decodedSlugTitle;
+    if (!title) continue;
+
+    const slug = encodeProviderSlug('cimaclub', CIMACLUB_BASE_URL, fullUrl);
+    if (!slug) continue;
+
+    const combinedText = `${title} ${decodedSlugTitle}`;
+    const yearMatch = combinedText.match(/\b(19\d\d|20\d\d)\b/);
+    const seasonHint = extractArabicSeasonNumber(combinedText);
+    const epMatch = combinedText.match(/(?:الحلقة|حلقة|episode)\s*(\d{1,4})/i);
+
+    map.set(fullUrl, {
+      slug,
+      title,
+      url: fullUrl,
+      itemType,
+      seasonHint,
+      episodeHint: epMatch ? Number(epMatch[1]) : 0,
+      year: yearMatch?.[1] || '',
+      isDubbed: /مدبلج/.test(combinedText),
+    });
+  }
+
+  return [...map.values()];
+}
+
+export function pickBestCimaClubCandidate(
+  entries: CimaClubSearchEntry[],
+  targetTitles: string[],
+  kind: 'Film' | 'Series',
+  season = 1,
+  year?: string
+): CimaClubSearchEntry | null {
+  const cleanTargets = targetTitles.map(normalizeFilmTitleForCompare).filter(Boolean);
+  if (entries.length === 0 || cleanTargets.length === 0) return null;
+
+  let best: CimaClubSearchEntry | null = null;
+  let bestScore = -1;
+  const wantSeries = kind === 'Series';
+
+  for (const entry of entries) {
+    if (wantSeries && entry.itemType === 'film') continue;
+    if (!wantSeries && entry.itemType !== 'film') continue;
+
+    const cleanEntryTitle = wantSeries
+      ? entry.title
+          .replace(/(?:الموسم\s+.*|الحلقة\s+\d+.*)$/i, '')
+          .replace(/\b(?:والاخيرة|والأخيرة)\b/g, ' ')
+      : entry.title;
+    const normEntry = normalizeFilmTitleForCompare(cleanEntryTitle);
+    if (!normEntry) continue;
+    const entryTokens = normEntry.split(' ').filter(Boolean);
+
+    let titleScore = 0;
+    for (const target of cleanTargets) {
+      if (normEntry === target) {
+        titleScore = Math.max(titleScore, 120);
+        continue;
+      }
+      const targetTokens = target.split(' ').filter(Boolean);
+      const overlap = targetTokens.filter((t) => entryTokens.includes(t)).length;
+      if (overlap === 0) continue;
+      const recall = overlap / Math.max(1, targetTokens.length);
+      const precision = overlap / Math.max(1, entryTokens.length);
+      if (recall >= 0.8 && precision >= 0.5) {
+        titleScore = Math.max(titleScore, Math.round(recall * 60 + precision * 35));
+      }
+    }
+
+    if (titleScore < 50) continue;
+
+    let total = titleScore;
+    if (entry.itemType === 'series') total += 30;
+    else if (entry.itemType === 'season') total += 20;
+    if (wantSeries && entry.seasonHint > 0) {
+      if (entry.seasonHint === season) total += 25;
+    }
+    if (year && entry.year) {
+      if (entry.year === year) total += 30;
+      else total -= 30;
+    }
+    if (!entry.isDubbed) total += 10;
+
+    if (total > bestScore) {
+      bestScore = total;
+      best = entry;
+    }
+  }
+
+  return bestScore >= 60 ? best : null;
+}
+
+export function parseCimaClubWatchScripts(html: string): {
+  watchResolveKey: string;
+  csrfToken: string;
+  servers: Array<{ name: string; resolve_token: string; rank: number }>;
+} {
+  const watchResolveKey = html.match(/watchResolveKey\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+  const csrfToken = html.match(/csrfToken\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+  const serversRaw = html.match(/const\s+servers\s*=\s*(\[[^\]]+\])/i)?.[1] || '[]';
+  let servers: Array<{ name?: string; resolve_token?: string; rank?: number }> = [];
+  try {
+    servers = JSON.parse(serversRaw);
+  } catch {
+    servers = [];
+  }
+  return {
+    watchResolveKey,
+    csrfToken,
+    servers: servers
+      .filter((s) => Boolean(s?.name && s?.resolve_token))
+      .map((s, idx) => ({
+        name: String(s.name || ''),
+        resolve_token: String(s.resolve_token || ''),
+        rank: Number(s.rank) || idx + 1,
+      })),
+  };
+}
+
+function cimaClubServerMeta(rawName: string): { hostId: string; label: string; priority: number } {
+  const lower = rawName.toLowerCase();
+  if (lower.includes('uqload')) return { hostId: 'uqload', label: 'Uqload', priority: 95 };
+  if (lower.includes('lulustream') || lower.includes('luluvdo') || lower.includes('lulu')) {
+    return { hostId: 'lulustream', label: 'LuluStream', priority: 93 };
+  }
+  if (lower.includes('mxdrop') || lower.includes('mixdrop') || lower.includes('m1xdrop')) {
+    return { hostId: 'mixdrop', label: 'MixDrop', priority: 91 };
+  }
+  if (
+    lower.includes('earnvids') ||
+    lower.includes('fsdcmo') ||
+    lower.includes('streamwish') ||
+    lower.includes('filelions') ||
+    lower.includes('vidhide')
+  ) {
+    return { hostId: 'earnvids', label: rawName.trim() || 'EarnVids', priority: 89 };
+  }
+  if (lower.includes('vidmoly')) return { hostId: 'vidmoly', label: 'Vidmoly', priority: 87 };
+  if (lower.includes('sendvid')) return { hostId: 'sendvid', label: 'Sendvid', priority: 85 };
+  if (lower === 'ok' || lower.includes('ok.ru')) return { hostId: 'ok', label: 'OK.ru', priority: 84 };
+  if (lower === 'vk' || lower.includes('vk.com')) return { hostId: 'vk', label: 'VK', priority: 83 };
+  if (lower.includes('voe')) return { hostId: 'voe', label: 'Voe', priority: 82 };
+  if (lower.includes('dood') || lower.includes('playmogo')) {
+    return { hostId: 'doodstream', label: 'DoodStream', priority: 72 };
+  }
+  if (lower.includes('vudeo')) return { hostId: 'vudeo', label: 'Vudeo', priority: 70 };
+  if (lower.includes('listeamed') || lower.includes('vidguard')) {
+    return { hostId: 'vidguard', label: 'VidGuard', priority: 68 };
+  }
+  return {
+    hostId: lower.replace(/[^a-z0-9_-]/g, '') || 'mirror',
+    label: rawName.trim() || 'Mirror',
+    priority: 64,
+  };
+}
+
+async function fetchCimaClubSearch(query: string): Promise<CimaClubSearchEntry[]> {
+  const clean = String(query || '').trim();
+  if (!clean) return [];
+  const cacheKey = clean.toLowerCase();
+  const cached = cimaClubSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.items;
+
+  const res = await fetchWithTimeout(
+    `${CIMACLUB_BASE_URL}/search?s=${encodeURIComponent(clean)}`,
+    { headers: MYSEED_HEADERS },
+    6500
+  ).catch(() => null);
+  const items = res?.ok ? parseCimaClubSearchHtml(await res.text()) : [];
+  if (items.length > 0) {
+    cimaClubSearchCache.set(cacheKey, { expiresAt: Date.now() + 20 * 60 * 1000, items });
+    pruneMap(cimaClubSearchCache, 120);
+  }
+  return items;
+}
+
+function collectSeasonAndEpisodeLinks(html: string): {
+  seriesLinks: string[];
+  seasons: Array<{ season: number; url: string }>;
+  episodes: Array<{ episode: number; url: string }>;
+} {
+  const seriesLinks = [
+    ...new Set(
+      [...html.matchAll(/https:\/\/cimaaclub\.net\/series\/[^"'?#<>\s]+/gi)].map((m) => toAsciiUrl(m[0]))
+    ),
+  ];
+
+  const seasons: Array<{ season: number; url: string }> = [];
+  const seenSeasons = new Set<number>();
+  for (const m of html.matchAll(/https:\/\/cimaaclub\.net\/season\/[^"'?#<>\s]+/gi)) {
+    const asciiUrl = toAsciiUrl(m[0]);
+    const sNum = extractArabicSeasonNumber(safeDecodeUri(m[0]));
+    if (sNum > 0 && !seenSeasons.has(sNum)) {
+      seenSeasons.add(sNum);
+      seasons.push({ season: sNum, url: asciiUrl });
+    }
+  }
+
+  const episodes: Array<{ episode: number; url: string }> = [];
+  const seenEps = new Set<number>();
+  for (const m of html.matchAll(/https:\/\/cimaaclub\.net\/episode\/[^"'?#<>\s]+/gi)) {
+    const asciiUrl = toAsciiUrl(m[0]);
+    const epMatch = safeDecodeUri(m[0]).match(/(?:الحلقة|حلقة|episode)[-_\s]*(\d{1,4})/i);
+    const ep = epMatch ? Number(epMatch[1]) : 0;
+    if (ep > 0 && !seenEps.has(ep)) {
+      seenEps.add(ep);
+      episodes.push({ episode: ep, url: asciiUrl });
+    }
+  }
+
+  return { seriesLinks, seasons, episodes };
+}
+
+async function resolveCimaClubProviderSources(
+  opts: {
+    slug?: string;
+    titles: string[];
+    kind: 'Film' | 'Series';
+    season: number;
+    episode: number;
+    year: string;
+  },
+  helpers?: ProviderHelpers
+): Promise<{
+  slug: string;
+  watchUrl: string;
+  candidates: RankedCandidate[];
+} | null> {
+  let entryUrl = decodeProviderSlug(String(opts.slug || '').trim(), 'cimaclub', CIMACLUB_BASE_URL);
+  let resolvedSlug = entryUrl ? String(opts.slug || '').trim() : '';
+
+  if (!entryUrl && opts.titles.length > 0) {
+    const slugKey = `cimaclub::${opts.kind}::${opts.titles[0].toLowerCase()}::${opts.year}`;
+    const hit = slugUrlCache.get(slugKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      entryUrl = hit.url;
+      resolvedSlug = encodeProviderSlug('cimaclub', CIMACLUB_BASE_URL, entryUrl);
+    } else {
+      for (const queryTitle of opts.titles.slice(0, 2)) {
+        const cleanQuery = normalizeFilmTitleForCompare(queryTitle) || queryTitle;
+        const found = await fetchCimaClubSearch(cleanQuery);
+        const picked = pickBestCimaClubCandidate(found, opts.titles, opts.kind, opts.season, opts.year);
+        if (picked) {
+          entryUrl = picked.url;
+          resolvedSlug = picked.slug;
+          slugUrlCache.set(slugKey, { expiresAt: Date.now() + 24 * 60 * 60 * 1000, url: entryUrl });
+          pruneMap(slugUrlCache, 250);
+          break;
+        }
+      }
+    }
+  }
+
+  if (!entryUrl) return null;
+
+  let targetPageUrl = entryUrl;
+  const pageRes = await fetchWithTimeout(entryUrl, { headers: MYSEED_HEADERS }, 6500).catch(() => null);
+  if (!pageRes?.ok) return null;
+  let pageHtml = await pageRes.text();
+
+  if (opts.kind === 'Series') {
+    let nav = collectSeasonAndEpisodeLinks(pageHtml);
+
+    // If landed on an episode or season that doesn't show the right season, traverse to /series/
+    const directSeason = nav.seasons.find((s) => s.season === opts.season);
+    if (!directSeason && nav.seriesLinks[0] && !entryUrl.includes('/series/')) {
+      const serRes = await fetchWithTimeout(nav.seriesLinks[0], { headers: MYSEED_HEADERS }, 6500).catch(() => null);
+      if (serRes?.ok) {
+        pageHtml = await serRes.text();
+        targetPageUrl = nav.seriesLinks[0];
+        nav = collectSeasonAndEpisodeLinks(pageHtml);
+      }
+    }
+
+    const matchedSeason = nav.seasons.find((s) => s.season === opts.season);
+    if (matchedSeason && matchedSeason.url !== targetPageUrl) {
+      const sRes = await fetchWithTimeout(
+        matchedSeason.url,
+        { headers: { ...MYSEED_HEADERS, Referer: targetPageUrl } },
+        6500
+      ).catch(() => null);
+      if (sRes?.ok) {
+        pageHtml = await sRes.text();
+        targetPageUrl = matchedSeason.url;
+        nav = collectSeasonAndEpisodeLinks(pageHtml);
+      }
+    } else if (nav.seasons.length > 0 && !matchedSeason) {
+      return null;
+    }
+
+    const epMatch = nav.episodes.find((e) => e.episode === opts.episode);
+    if (!epMatch) return null;
+    targetPageUrl = epMatch.url;
+    const epRes = await fetchWithTimeout(
+      targetPageUrl,
+      { headers: { ...MYSEED_HEADERS, Referer: entryUrl } },
+      6500
+    ).catch(() => null);
+    if (!epRes?.ok) return null;
+    pageHtml = await epRes.text();
+  }
+
+  const watchMatch = pageHtml.match(/https:\/\/cimaaclub\.net\/watch\/[^"'?#<>\s]+/i);
+  if (!watchMatch) return null;
+  const watchUrl = toAsciiUrl(watchMatch[0]);
+
+  const watchRes = await fetchWithTimeout(
+    watchUrl,
+    { headers: { ...MYSEED_HEADERS, Referer: targetPageUrl } },
+    6500
+  ).catch(() => null);
+  if (!watchRes?.ok) return null;
+
+  const setCookies =
+    typeof watchRes.headers.getSetCookie === 'function'
+      ? watchRes.headers.getSetCookie()
+      : watchRes.headers.get('set-cookie')
+        ? [watchRes.headers.get('set-cookie') as string]
+        : [];
+  const cookieHeader = setCookies.map((c) => c.split(';')[0]).filter(Boolean).join('; ');
+  const watchHtml = await watchRes.text();
+  const parsedScripts = parseCimaClubWatchScripts(watchHtml);
+  if (!parsedScripts.watchResolveKey || !parsedScripts.csrfToken || parsedScripts.servers.length === 0) {
+    return null;
+  }
+
+  const rankedServers = parsedScripts.servers
+    .map((srv) => ({ srv, meta: cimaClubServerMeta(srv.name) }))
+    .sort((a, b) => b.meta.priority - a.meta.priority)
+    .slice(0, 6);
+
+  const rawEmbeds: Array<{ id: string; hostId: string; label: string; url: string; quality: string; priority: number }> =
+    [];
+  const usedIds = new Set<string>();
+  const seenUrls = new Set<string>();
+
+  await Promise.all(
+    rankedServers.map(async ({ srv, meta }) => {
+      try {
+        const res = await fetchWithTimeout(
+          `${CIMACLUB_BASE_URL}/watch/resolve`,
+          {
+            method: 'POST',
+            headers: {
+              ...MYSEED_HEADERS,
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+              'X-CSRF-TOKEN': parsedScripts.csrfToken,
+              'X-Requested-With': 'XMLHttpRequest',
+              Origin: CIMACLUB_BASE_URL,
+              Referer: watchUrl,
+              ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            },
+            body: JSON.stringify({
+              key: parsedScripts.watchResolveKey,
+              token: srv.resolve_token,
+              human_signal: null,
+            }),
+          },
+          5500
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as { ok?: boolean; url?: string };
+        if (!json?.ok || !json.url) return;
+
+        const bridgeUrl = toAsciiUrl(new URL(json.url, CIMACLUB_BASE_URL).href);
+        const bridgeRes = await fetchWithTimeout(
+          bridgeUrl,
+          {
+            headers: {
+              ...MYSEED_HEADERS,
+              Referer: watchUrl,
+              ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            },
+            redirect: 'manual',
+          },
+          5500
+        );
+
+        let rawExternal = '';
+        if (bridgeRes.status >= 300 && bridgeRes.status < 400) {
+          rawExternal = bridgeRes.headers.get('location') || '';
+        } else if (bridgeRes.ok) {
+          const bridgeHtml = await bridgeRes.text();
+          rawExternal =
+            bridgeHtml.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] ||
+            bridgeHtml.match(/window\.location(?:\.href)?\s*=\s*["']([^"']+)["']/i)?.[1] ||
+            '';
+        }
+        const safeExternal = normalizeExternalHttpsUrl(rawExternal);
+        if (!safeExternal || seenUrls.has(safeExternal)) return;
+        seenUrls.add(safeExternal);
+
+        const hostMeta = canonicalMySeedEmbedHost(safeExternal);
+        const finalHostId = hostMeta.id === 'mirror' ? meta.hostId : hostMeta.id;
+        const finalLabel = hostMeta.id === 'mirror' ? meta.label : hostMeta.label;
+        let id = finalHostId;
+        let suffix = 2;
+        while (usedIds.has(id)) id = `${finalHostId}${suffix++}`;
+        usedIds.add(id);
+
+        rawEmbeds.push({
+          id,
+          hostId: finalHostId,
+          label: finalLabel,
+          url: safeExternal,
+          quality: 'HD',
+          priority: Math.max(meta.priority, hostMeta.priority),
+        });
+      } catch {
+        // ignore single CimaClub mirror resolve failure
+      }
+    })
+  );
+
+  if (rawEmbeds.length === 0) return null;
+  rawEmbeds.sort((a, b) => b.priority - a.priority);
+  const unpacked = await unwrapExternalEmbeds(rawEmbeds, watchUrl, 'cc', helpers);
+  if (unpacked.length === 0) return null;
+
+  return {
+    slug: resolvedSlug,
+    watchUrl,
+    candidates: unpacked,
+  };
+}
+
+async function resolveMySeedProviderSources(
+  opts: {
+    slug?: string;
+    titles: string[];
+    kind: 'Film' | 'Series';
+    season: number;
+    episode: number;
+    year: string;
+  },
+  helpers?: ProviderHelpers
+): Promise<{
+  slug: string;
+  watchUrl: string;
+  candidates: RankedCandidate[];
+} | null> {
+  let entryUrl = decodeSlugUrl(String(opts.slug || '').trim());
+  let resolvedSlug = entryUrl ? String(opts.slug || '').trim() : '';
+
+  if (!entryUrl && opts.titles.length > 0) {
+    const slugKey = `${opts.kind}::${opts.titles[0].toLowerCase()}::${opts.year}`;
+    const hit = slugUrlCache.get(slugKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      entryUrl = hit.url;
+      resolvedSlug = slugEncodeUrl(entryUrl);
+    } else {
+      for (const queryTitle of opts.titles.slice(0, 3)) {
+        const cleanQuery = normalizeFilmTitleForCompare(queryTitle) || queryTitle;
+        const found = await fetchMySeedSearch(cleanQuery, opts.kind);
+        const picked = pickBestMySeedCandidate(found, opts.titles, opts.kind, opts.year);
+        if (picked) {
+          entryUrl = picked.url;
+          resolvedSlug = picked.slug;
+          slugUrlCache.set(slugKey, { expiresAt: Date.now() + 24 * 60 * 60 * 1000, url: entryUrl });
+          pruneMap(slugUrlCache, 250);
+          break;
+        }
+      }
+    }
+  }
+
+  if (!entryUrl) return null;
+
+  let watchTargetBase = entryUrl;
+  if (opts.kind === 'Series') {
+    const seriesRes = await fetchWithTimeout(entryUrl, { headers: MYSEED_HEADERS }, 7000).catch(() => null);
+    if (!seriesRes || !seriesRes.ok) return null;
     let seasonHtml = await seriesRes.text();
     const seasons = parseMySeedSeasonsHtml(seasonHtml);
     if (seasons.length > 0) {
-      const targetSeason = seasons.find((s) => s.season === season);
-      if (!targetSeason) {
-        return {
-          available: false,
-          slug: resolvedSlug,
-          episode,
-          watchUrl: entryUrl,
-          sources: [],
-          mirrors: [],
-          downloads: [],
-          subtitleTracks: [],
-          reason: `Season ${season} is not available yet on Arabic servers.`,
-        };
-      }
+      const targetSeason = seasons.find((s) => s.season === opts.season);
+      if (!targetSeason) return null;
       if (targetSeason.url.replace(/\/+$/, '') !== entryUrl.replace(/\/+$/, '')) {
         const sRes = await fetchWithTimeout(
-          targetSeason.url,
-          { headers: { ...MYSEED_HEADERS, Referer: entryUrl } },
+          toAsciiUrl(targetSeason.url),
+          { headers: { ...MYSEED_HEADERS, Referer: toAsciiUrl(entryUrl) } },
           7000
         ).catch(() => null);
         if (sRes?.ok) {
@@ -720,49 +1700,25 @@ export async function resolveArabicFilmSeriesSources(
     }
 
     const episodes = parseMySeedEpisodesHtml(seasonHtml);
-    const epMatch = episodes.find((e) => e.episode === episode);
-    if (!epMatch) {
-      return {
-        available: false,
-        slug: resolvedSlug,
-        episode,
-        watchUrl: entryUrl,
-        sources: [],
-        mirrors: [],
-        downloads: [],
-        subtitleTracks: [],
-        reason: `Season ${season} · Episode ${episode} is not available yet on Arabic servers.`,
-      };
-    }
+    const epMatch = episodes.find((e) => e.episode === opts.episode);
+    if (!epMatch) return null;
     watchTargetBase = epMatch.url;
   }
 
-  const watchUrl = `${watchTargetBase.replace(/\/+$/, '')}/watch/`;
+  const watchUrl = toAsciiUrl(`${watchTargetBase.replace(/\/+$/, '')}/watch/`);
   const watchRes = await fetchWithTimeout(
     watchUrl,
-    { headers: { ...MYSEED_HEADERS, Referer: watchTargetBase } },
+    { headers: { ...MYSEED_HEADERS, Referer: toAsciiUrl(watchTargetBase) } },
     7000
   ).catch(() => null);
-  if (!watchRes || !watchRes.ok) {
-    return {
-      available: false,
-      slug: resolvedSlug,
-      episode,
-      watchUrl,
-      sources: [],
-      mirrors: [],
-      downloads: [],
-      subtitleTracks: [],
-      reason: 'Arabic watch page did not respond.',
-    };
-  }
+  if (!watchRes || !watchRes.ok) return null;
 
   const watchHtml = await watchRes.text();
   const parsedWatch = parseMySeedWatchHtml(watchHtml);
   const qualities = parsedWatch.qualities.length > 0 ? parsedWatch.qualities : ['1080', '720', '480'];
   const initialDirect = parsedWatch.servers.find((s) => s.isDirectArabseed || s.serverIndex === '0');
 
-  const resolveDirectForQuality = async (q: string): Promise<WitAnimeResolvedSource | null> => {
+  const resolveDirectForQuality = async (q: string): Promise<RankedCandidate | null> => {
     try {
       let vidsPath = '';
       if (initialDirect && initialDirect.quality === q && initialDirect.rawLink) {
@@ -806,6 +1762,8 @@ export async function resolveArabicFilmSeriesSources(
         quality: qMeta.label,
         mediaType: 'video',
         referrerPolicy: 'no-referrer',
+        priority: qualityRankPriority(qMeta.label, 8),
+        health: 'ok',
       };
     } catch {
       return null;
@@ -814,10 +1772,16 @@ export async function resolveArabicFilmSeriesSources(
 
   const orderedQualities = [...qualities].sort((a, b) => Number(b) - Number(a)).slice(0, 3);
   const directResults = await Promise.all(orderedQualities.map((q) => resolveDirectForQuality(q)));
-  const directSources = directResults.filter((x): x is WitAnimeResolvedSource => Boolean(x));
+  const directSources = directResults.filter((x): x is RankedCandidate => Boolean(x));
 
-  type EmbedCandidate = WitAnimeResolvedSource & { priority?: number; hostId?: string };
-  const rawEmbedCandidates: EmbedCandidate[] = [];
+  const rawEmbedCandidates: Array<{
+    id: string;
+    hostId: string;
+    label: string;
+    url: string;
+    quality: string;
+    priority: number;
+  }> = [];
   const usedEmbedIds = new Set<string>();
   const seenEmbedUrls = new Set<string>();
 
@@ -839,116 +1803,198 @@ export async function resolveArabicFilmSeriesSources(
       label: meta.label,
       url: decodedUrl,
       quality: qualityScoreLabel(srv.quality).label,
-      mediaType: 'iframe',
-      referrerPolicy: 'no-referrer',
       priority: meta.priority,
     });
   }
 
-  rawEmbedCandidates.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+  rawEmbedCandidates.sort((a, b) => b.priority - a.priority);
+  const embedResults = await unwrapExternalEmbeds(rawEmbedCandidates, watchUrl, '', helpers);
+  const allCandidates = [...directSources, ...embedResults];
+  if (allCandidates.length === 0) return null;
 
-  const verifiedEmbeds: EmbedCandidate[] = [];
-  const extractedDirectEmbeds: EmbedCandidate[] = [];
-  await Promise.all(
-    rawEmbedCandidates.slice(0, 6).map(async (cand) => {
-      const hostId = cand.hostId || '';
+  return {
+    slug: resolvedSlug,
+    watchUrl,
+    candidates: allCandidates,
+  };
+}
 
-      if (hostId === 'vidmoly' && helpers?.extractVidmolyHls) {
-        const vm = await helpers.extractVidmolyHls(cand.url).catch(() => ({
-          dead: false,
-          directUrl: '',
-          mediaType: 'iframe' as const,
-        }));
-        if (vm.dead) return;
-        if (vm.directUrl) {
-          extractedDirectEmbeds.push({
-            id: `${cand.id}_hls`,
-            label: `${cand.label} Direct`,
-            url: vm.directUrl,
-            quality: cand.quality,
-            mediaType: 'video',
-            referrerPolicy: 'no-referrer',
-            priority: cand.priority || 80,
-          });
-          return;
-        }
-      }
-
-      if (hostId === 'sendvid' && helpers?.extractSendvidMp4) {
-        const sv = await helpers.extractSendvidMp4(cand.url).catch(() => ({
-          dead: false,
-          directUrl: '',
-          mediaType: 'iframe' as const,
-        }));
-        if (sv.dead) return;
-        if (sv.directUrl) {
-          extractedDirectEmbeds.push({
-            id: `${cand.id}_mp4`,
-            label: `${cand.label} Direct`,
-            url: sv.directUrl,
-            quality: cand.quality,
-            mediaType: 'video',
-            referrerPolicy: 'no-referrer',
-            priority: cand.priority || 78,
-          });
-          return;
-        }
-      }
-
-      if (hostId === 'mixdrop' && helpers?.extractMixDropMp4) {
-        const mdMp4 = await helpers.extractMixDropMp4(cand.url).catch(() => '');
-        if (mdMp4) {
-          extractedDirectEmbeds.push({
-            id: `${cand.id}_mp4`,
-            label: 'MixDrop MP4',
-            url: buildMediaProxyPath(mdMp4, { ref: 'mixdrop', fmt: 'mp4' }),
-            quality: cand.quality || 'HD',
-            mediaType: 'video',
-            referrerPolicy: 'no-referrer',
-            priority: cand.priority || 70,
-          });
-          return;
-        }
-      }
-
-      if (helpers?.probeArabicMirrorHealth) {
-        const status = await helpers.probeArabicMirrorHealth(cand.url, watchUrl).catch(() => 'ok' as const);
-        if (status === 'dead') return;
-        verifiedEmbeds.push({
-          ...cand,
-          priority: (cand.priority || 60) + (status === 'ok' ? 20 : 0),
-        });
-      } else {
-        verifiedEmbeds.push(cand);
-      }
-    })
+export async function resolveArabicFilmSeriesSources(
+  opts: {
+    slug?: string;
+    title?: string;
+    titles?: string[];
+    kind: 'Film' | 'Series';
+    season?: number;
+    episode?: number;
+    year?: string;
+    prefer?: string;
+    refresh?: boolean;
+  },
+  helpers?: ProviderHelpers
+): Promise<WitAnimeStreamResult> {
+  const kind = opts.kind;
+  const season = Math.max(1, Number(opts.season) || 1);
+  const episode = Math.max(1, Number(opts.episode) || 1);
+  const year = String(opts.year || '').match(/\b(19\d\d|20\d\d)\b/)?.[1] || '';
+  const preferClean = String(opts.prefer || '').trim().toLowerCase();
+  const incomingSlug = String(opts.slug || '').trim();
+  const titles = Array.from(
+    new Set(
+      [opts.title, ...(Array.isArray(opts.titles) ? opts.titles : [])]
+        .map((t) => String(t || '').trim())
+        .filter(Boolean)
+    )
   );
 
-  extractedDirectEmbeds.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-  verifiedEmbeds.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+  const resultCacheKey = [
+    kind,
+    incomingSlug,
+    titles[0]?.toLowerCase() || '',
+    year,
+    season,
+    episode,
+  ].join('::');
 
-  const allSources = [...directSources, ...extractedDirectEmbeds, ...verifiedEmbeds.slice(0, 4)].map((item) => {
-    const clean = { ...item } as EmbedCandidate;
-    delete clean.priority;
-    delete clean.hostId;
-    return clean as WitAnimeResolvedSource;
-  });
+  if (!opts.refresh) {
+    const cached = filmResultCache.get(resultCacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.result.available) {
+      if (!preferClean) return cached.result;
+      const prefMatch = cached.result.mirrors?.find((m) => m.url && m.id === preferClean);
+      if (prefMatch?.url) {
+        return {
+          ...cached.result,
+          sources: [
+            {
+              id: prefMatch.id,
+              label: prefMatch.label,
+              url: prefMatch.url,
+              quality: prefMatch.quality,
+              mediaType: prefMatch.mediaType || 'iframe',
+              referrerPolicy: prefMatch.referrerPolicy || 'no-referrer',
+            },
+          ],
+        };
+      }
+    }
+  }
 
-  if (allSources.length === 0) {
+  const runMySeed = !incomingSlug || incomingSlug.startsWith('myseed--') || titles.length > 0;
+  const runAflaam = !incomingSlug || incomingSlug.startsWith('aflaam--') || titles.length > 0;
+  const runCimaClub = !incomingSlug || incomingSlug.startsWith('cimaclub--') || titles.length > 0;
+
+  const [mySeedRes, aflaamRes, cimaClubRes] = await Promise.all([
+    runMySeed
+      ? resolveMySeedProviderSources(
+          {
+            slug: incomingSlug.startsWith('myseed--') ? incomingSlug : '',
+            titles,
+            kind,
+            season,
+            episode,
+            year,
+          },
+          helpers
+        ).catch(() => null)
+      : Promise.resolve(null),
+    runAflaam
+      ? resolveAflaamProviderSources({
+          slug: incomingSlug.startsWith('aflaam--') ? incomingSlug : '',
+          titles,
+          kind,
+          season,
+          episode,
+          year,
+        }).catch(() => null)
+      : Promise.resolve(null),
+    runCimaClub
+      ? resolveCimaClubProviderSources(
+          {
+            slug: incomingSlug.startsWith('cimaclub--') ? incomingSlug : '',
+            titles,
+            kind,
+            season,
+            episode,
+            year,
+          },
+          helpers
+        ).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const providers = [mySeedRes, aflaamRes, cimaClubRes].filter(
+    (p): p is NonNullable<typeof mySeedRes> => Boolean(p && p.candidates.length > 0)
+  );
+
+  if (providers.length === 0) {
     return {
       available: false,
-      slug: resolvedSlug,
+      slug: '',
       episode,
-      watchUrl,
+      watchUrl: MYSEED_BASE_URL,
       sources: [],
       mirrors: [],
       downloads: [],
       subtitleTracks: [],
-      reason: 'Arabic mirrors are unavailable for this title right now.',
+      reason: `Could not find "${titles[0] || 'this title'}" on Arabic ${kind === 'Series' ? 'series' : 'movie'} servers.`,
     };
   }
 
-  const mirrors: WitAnimeMirrorOption[] = allSources.map((s) => ({
+  const combinedCandidates: RankedCandidate[] = [];
+  const usedIds = new Set<string>();
+  const usedLabels = new Set<string>();
+  const seenUrls = new Set<string>();
+
+  for (const prov of providers) {
+    for (const c of prov.candidates) {
+      if (!c.url || seenUrls.has(c.url)) continue;
+      seenUrls.add(c.url);
+      let id = c.id || 'mirror';
+      let n = 2;
+      while (usedIds.has(id)) {
+        id = `${c.id || 'mirror'}_${n++}`;
+      }
+      usedIds.add(id);
+
+      let label = c.label;
+      let ln = 2;
+      while (usedLabels.has(label)) {
+        label = `${c.label} ${ln++}`;
+      }
+      usedLabels.add(label);
+
+      combinedCandidates.push({ ...c, id, label });
+    }
+  }
+
+  combinedCandidates.sort((a, b) => b.priority - a.priority);
+
+  const directCandidates = combinedCandidates.filter((c) => c.mediaType === 'video');
+  const cleanIframes = combinedCandidates.filter((c) => c.mediaType !== 'video' && c.health !== 'challenge');
+  const challengeIframes = combinedCandidates.filter((c) => c.mediaType !== 'video' && c.health === 'challenge');
+
+  const orderedForMirrors = [
+    ...directCandidates,
+    ...cleanIframes.slice(0, 6),
+    ...challengeIframes.slice(0, 2),
+  ];
+
+  const stripCandidateMeta = (item: RankedCandidate): WitAnimeResolvedSource => {
+    const clean: WitAnimeResolvedSource = {
+      id: item.id,
+      label: item.label,
+      url: item.url,
+      quality: item.quality,
+      mediaType: item.mediaType || 'iframe',
+      referrerPolicy: item.referrerPolicy || 'no-referrer',
+    };
+    return clean;
+  };
+
+  const allClean = orderedForMirrors.map(stripCandidateMeta);
+  const directClean = directCandidates.map(stripCandidateMeta);
+
+  const mirrors: WitAnimeMirrorOption[] = allClean.map((s) => ({
     id: s.id || 'mirror',
     label: s.label,
     quality: s.quality || 'HD',
@@ -959,37 +2005,40 @@ export async function resolveArabicFilmSeriesSources(
     referrerPolicy: s.referrerPolicy || 'no-referrer',
   }));
 
+  const primaryProvider =
+    providers.find((p) => p.candidates.some((c) => c.url === allClean[0]?.url)) || providers[0];
+
   const selectedSources = preferClean
     ? (() => {
         const picked = mirrors.find((m) => m.id === preferClean);
-        if (!picked) return directSources.length > 0 ? directSources : allSources.slice(0, 2);
+        if (!picked) return directClean.length > 0 ? directClean : allClean.slice(0, 2);
         return [
           {
             id: picked.id,
             label: picked.label,
-            url: picked.url || allSources[0].url,
+            url: picked.url || allClean[0].url,
             quality: picked.quality,
             mediaType: picked.mediaType || 'iframe',
             referrerPolicy: picked.referrerPolicy || 'no-referrer',
           },
         ];
       })()
-    : directSources.length > 0
-      ? directSources
-      : allSources.slice(0, 2);
+    : directClean.length > 0
+      ? directClean
+      : allClean.slice(0, 2);
 
   const result: WitAnimeStreamResult = {
     available: true,
-    slug: resolvedSlug,
+    slug: primaryProvider.slug,
     episode,
-    watchUrl,
+    watchUrl: primaryProvider.watchUrl,
     sources: selectedSources,
     mirrors,
     downloads: [],
     subtitleTracks: [],
   };
 
-  // Keep MySeed result cache short (4 min) since CDN tokens are signed with short lifetimes.
+  // Keep result cache short (4 min) since CDN tokens are signed with short lifetimes.
   filmResultCache.set(resultCacheKey, { expiresAt: Date.now() + 4 * 60 * 1000, result });
   pruneMap(filmResultCache, 120);
 

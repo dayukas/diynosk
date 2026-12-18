@@ -303,7 +303,7 @@ export async function verifyPlayableStreamUrl(
 }
 
 const DEAD_EMBED_TEXT_RE =
-  /Request forbidden by administrative rules|This video not found!?|Video not found|File Not Found|File was deleted|This file has been deleted|Video removed|This video has been removed|This video has been deleted|has left the building|no longer available|does not exist|Автор данного видео не найден|Видео удалено|заблокировано|The author of this video has not been found|Video has been blocked|Error\.\s*Page cannot be displayed|Please contact your service provider for more details/i;
+  /Request forbidden by administrative rules|This video not found!?|Video not found|File Not Found|File was deleted|This file has been deleted|File is no longer available|expired or has been deleted|Video removed|This video has been removed|This video has been deleted|has left the building|no longer available|does not exist|Автор данного видео не найден|Видео удалено|заблокировано|The author of this video has not been found|Video has been blocked|Error\.\s*Page cannot be displayed|Please contact your service provider for more details/i;
 
 export type ArabicMirrorHealthStatus = 'ok' | 'challenge' | 'dead';
 
@@ -638,6 +638,87 @@ export async function extractSendvidMp4(
     }
   } catch {
     // ignore transient error
+  }
+  return { dead: false, directUrl: '', mediaType: 'iframe' };
+}
+
+export async function extractEarnVidsStreamWishHls(
+  embedUrl: string
+): Promise<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }> {
+  const cleanUrl = normalizeStreamUrl(embedUrl);
+  if (!cleanUrl) return { dead: true, directUrl: '', mediaType: 'iframe' };
+  const cacheKey = `earnvids::${cleanUrl}`;
+  const cached = getDirectCache<{ dead: boolean; directUrl: string; mediaType: 'video' | 'iframe' }>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          ...A4U_HEADERS,
+          Referer: 'https://cimaaclub.net/',
+        },
+      },
+      5500
+    );
+    const html = await res.text().catch(() => '');
+    if (res.status === 404 || res.status === 410 || DEAD_EMBED_TEXT_RE.test(html)) {
+      const deadOutcome = { dead: true, directUrl: '', mediaType: 'iframe' as const };
+      setDirectCache(cacheKey, deadOutcome, 20 * 60 * 1000);
+      return deadOutcome;
+    }
+    if (res.ok) {
+      const resolvedPage = normalizeStreamUrl(res.url || cleanUrl) || cleanUrl;
+      const candidates = [...unpackPackerScripts(html), html];
+      const hlsCandidates: string[] = [];
+
+      for (const src of candidates) {
+        const linksMatch = src.match(/\blinks\s*=\s*(\{[^}]+\})/i);
+        if (linksMatch) {
+          try {
+            const parsed = JSON.parse(linksMatch[1]) as Record<string, string>;
+            for (const key of ['hls4', 'hls2', 'hls3']) {
+              const raw = parsed[key];
+              if (!raw) continue;
+              const resolved = normalizeStreamUrl(new URL(raw, resolvedPage).href);
+              if (resolved && !hlsCandidates.includes(resolved)) {
+                hlsCandidates.push(resolved);
+              }
+            }
+          } catch {
+            // ignore partial JSON match
+          }
+        }
+        const m =
+          src.match(/file\s*:\s*["'](https?:\/\/[^"']+\.m3u8[^"']*)["']/i) ||
+          src.match(/["'](\/stream\/[^"']+\.m3u8[^"']*)["']/i);
+        if (m?.[1]) {
+          try {
+            const resolved = normalizeStreamUrl(new URL(m[1], resolvedPage).href);
+            if (resolved && !hlsCandidates.includes(resolved)) {
+              hlsCandidates.push(resolved);
+            }
+          } catch {
+            // ignore invalid URL
+          }
+        }
+      }
+
+      for (const hlsUrl of hlsCandidates.slice(0, 3)) {
+        if (await verifyPlayableStreamUrl(hlsUrl, undefined, 'hls')) {
+          const outcome = {
+            dead: false,
+            directUrl: buildMediaProxyPath(hlsUrl, { fmt: 'hls' }),
+            mediaType: 'video' as const,
+          };
+          setDirectCache(cacheKey, outcome, 15 * 60 * 1000);
+          return outcome;
+        }
+      }
+    }
+  } catch {
+    // keep iframe fallback on transient error
   }
   return { dead: false, directUrl: '', mediaType: 'iframe' };
 }
@@ -2236,6 +2317,9 @@ export async function resolveArabicAnimeSources(opts: {
         extractMixDropMp4,
         extractVidmolyHls,
         extractSendvidMp4,
+        extractUqloadHls,
+        extractLuluStreamHls,
+        extractEarnVidsStreamWishHls,
         probeArabicMirrorHealth,
       }
     );

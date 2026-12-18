@@ -1986,3 +1986,252 @@ test('worker.ts relays /api/streams/direct, /api/arabic/sources, and blocked /ap
   }
 });
 
+test('Arabic Film & Series merges MySeed, Aflaam, and CimaClub, unwraps EarnVids HLS, and ranks 1080p > HD > 480p', async () => {
+  const {
+    parseAflaamEpisodesHtml,
+    parseAflaamSearchHtml,
+    parseAflaamWatchMp4Sources,
+    parseCimaClubSearchHtml,
+    parseCimaClubWatchScripts,
+    pickBestAflaamCandidate,
+    pickBestCimaClubCandidate,
+    resetArabicFilmCachesForTests,
+  } = await import('./arabicFilms');
+  const {
+    extractEarnVidsStreamWishHls,
+    resetAnime4upMemoryCachesForTests,
+    resolveArabicAnimeSources,
+  } = await import('./anime4upFallback');
+
+  // 1. Aflaam parsers & season selection
+  const aflaamHtml = `
+    <a href="https://aflaam.com/movie/101/inception-2010">7.8 WEB-DL Inception</a>
+    <a href="https://aflaam.com/series/201/severance-season-1">الموسم الاول Severance</a>
+    <a href="https://aflaam.com/series/202/severance-season-2">الموسم الثاني Severance 2</a>
+  `;
+  const aflaamEntries = parseAflaamSearchHtml(aflaamHtml);
+  assert.equal(aflaamEntries.length, 3);
+  assert.equal(pickBestAflaamCandidate(aflaamEntries, ['Inception'], 'Film', 1, '2010')?.url, 'https://aflaam.com/movie/101/inception-2010');
+  assert.equal(pickBestAflaamCandidate(aflaamEntries, ['Severance'], 'Series', 2)?.url, 'https://aflaam.com/series/202/severance-season-2');
+
+  const aflaamEps = parseAflaamEpisodesHtml(`
+    <a href="https://aflaam.com/episode/5001/severance-s2-ep-10">الحلقة 10</a>
+    <a href="https://aflaam.com/episode/5000/severance-s2-ep-9">الحلقة 9</a>
+  `);
+  assert.deepEqual(aflaamEps, [
+    { episode: 9, url: 'https://aflaam.com/episode/5000/severance-s2-ep-9' },
+    { episode: 10, url: 'https://aflaam.com/episode/5001/severance-s2-ep-10' },
+  ]);
+
+  const aflaamMp4s = parseAflaamWatchMp4Sources(`
+    <video>
+      <source src="https://af3.dl365s.com/film/1080.mp4" size="1080" />
+      <source src="https://af3.dl365s.com/film/720.mp4" size="720" />
+    </video>
+  `);
+  assert.deepEqual(aflaamMp4s, [
+    { url: 'https://af3.dl365s.com/film/1080.mp4', qualityNum: '1080' },
+    { url: 'https://af3.dl365s.com/film/720.mp4', qualityNum: '720' },
+  ]);
+
+  // 2. CimaClub parsers
+  const cimaSearchHtml = `
+    <a href="https://cimaaclub.net/film/inception-2010" title="فيلم Inception 2010 مترجم">Inception</a>
+    <a href="https://cimaaclub.net/series/severance" title="مسلسل Severance مترجم">Severance</a>
+    <a href="https://cimaaclub.net/series/severance-dub" title="مسلسل Severance مدبلج">Severance Dub</a>
+  `;
+  const cimaEntries = parseCimaClubSearchHtml(cimaSearchHtml);
+  assert.equal(cimaEntries.length, 3);
+  assert.equal(pickBestCimaClubCandidate(cimaEntries, ['Inception'], 'Film', 1, '2010')?.url, 'https://cimaaclub.net/film/inception-2010');
+  assert.equal(pickBestCimaClubCandidate(cimaEntries, ['Severance'], 'Series', 2)?.url, 'https://cimaaclub.net/series/severance');
+
+  const cimaWatchParsed = parseCimaClubWatchScripts(`
+    <script>
+      const watchResolveKey = "rKey99";
+      const csrfToken = "csrf88";
+      const servers = [{"name":"earnvids","resolve_token":"tok1","rank":1},{"name":"playmogo","resolve_token":"tok2","rank":2}];
+    </script>
+  `);
+  assert.equal(cimaWatchParsed.watchResolveKey, 'rKey99');
+  assert.equal(cimaWatchParsed.csrfToken, 'csrf88');
+  assert.equal(cimaWatchParsed.servers.length, 2);
+
+  // 3. Integrated resolution + EarnVids HLS unpacking + quality-first sorting
+  const prevFetch = globalThis.fetch;
+  resetArabicFilmCachesForTests();
+  resetAnime4upMemoryCachesForTests();
+
+  const packedEarnVids = `eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c.toString(a)+'\\\\b','g'),k[c]);return p}('0 1={"2":"https://3.4/5/6.7"};',8,8,'var|links|hls4|cdn|fastvid|s|master|m3u8'.split('|')))`;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+    // EarnVids direct test + merged test
+    if (u === 'https://fastvid.net/e/abc123') {
+      return new Response(`<script>${packedEarnVids}</script>`, { status: 200 });
+    }
+    if (u === 'https://cdn.fastvid/s/master.m3u8') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nindex.m3u8', {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+      });
+    }
+
+    // --- Scenario A: Inception (Film) present on MySeed (480p), Aflaam (1080p), and CimaClub (EarnVids + Playmogo) ---
+    if (u.startsWith('https://myseed.sbs/find/')) {
+      if (u.toLowerCase().includes('inception')) {
+        return new Response(`<a title="فيلم Inception 2010 مترجم" href="https://myseed.sbs/inception-2010/">Inception</a>`, {
+          status: 200,
+        });
+      }
+      // Severance absent from MySeed to test Aflaam + CimaClub fallback
+      return new Response('<div>No results</div>', { status: 200 });
+    }
+    if (u === 'https://myseed.sbs/inception-2010/watch/') {
+      return new Response(
+        `<div data-post="77"></div>
+         <script>var csrf__token = "msCsrf";</script>
+         <button data-quality="480"></button>
+         <ul><li data-link="/vids.php?t=ms480" data-server="0" data-qu="480" data-direct-arabseed="1"></li></ul>`,
+        { status: 200 }
+      );
+    }
+    if (u === 'https://myseed.sbs/vids.php?t=ms480') {
+      return new Response(`<iframe src="https://d.myseed.tv/gw?q=480"></iframe>`, { status: 200 });
+    }
+    if (u === 'https://d.myseed.tv/gw?q=480') {
+      return new Response(`<video><source src="https://ms.cdn.makeup/inception480.mp4" /></video>`, { status: 200 });
+    }
+    if (u === 'https://ms.cdn.makeup/inception480.mp4') {
+      return new Response(new Uint8Array([0, 0]), { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+    }
+
+    // Aflaam endpoints
+    if (u.startsWith('https://aflaam.com/search?q=')) {
+      return new Response(aflaamHtml, { status: 200 });
+    }
+    if (u === 'https://aflaam.com/movie/101/inception-2010') {
+      return new Response(`<a href="https://aflaam.com/watch/101/1/inception-watch">Watch</a>`, { status: 200 });
+    }
+    if (u === 'https://aflaam.com/watch/101/1/inception-watch') {
+      return new Response(`<video><source src="https://af3.dl365s.com/film/1080.mp4" size="1080" /></video>`, {
+        status: 200,
+      });
+    }
+    if (u === 'https://af3.dl365s.com/film/1080.mp4') {
+      return new Response(new Uint8Array([0, 0]), { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+    }
+    if (u === 'https://aflaam.com/series/202/severance-season-2') {
+      return new Response(`<a href="https://aflaam.com/episode/5001/severance-s2-ep-10">الحلقة 10</a>`, { status: 200 });
+    }
+    if (u === 'https://aflaam.com/episode/5001/severance-s2-ep-10') {
+      return new Response(`<a href="https://aflaam.com/watch/5001/1/sev-s2-e10">Watch</a>`, { status: 200 });
+    }
+    if (u === 'https://aflaam.com/watch/5001/1/sev-s2-e10') {
+      return new Response(`<video><source src="https://af3.dl365s.com/sev/720.mp4" size="720" /></video>`, {
+        status: 200,
+      });
+    }
+    if (u === 'https://af3.dl365s.com/sev/720.mp4') {
+      return new Response(new Uint8Array([0, 0]), { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+    }
+
+    // CimaClub endpoints
+    if (u.startsWith('https://cimaaclub.net/search?s=')) {
+      return new Response(cimaSearchHtml, { status: 200 });
+    }
+    if (u === 'https://cimaaclub.net/film/inception-2010') {
+      return new Response(`<a href="https://cimaaclub.net/watch/film/inception-2010">Watch</a>`, { status: 200 });
+    }
+    if (u === 'https://cimaaclub.net/watch/film/inception-2010') {
+      return new Response(
+        `<script>
+          const watchResolveKey = "ccKey";
+          const csrfToken = "ccCsrf";
+          const servers = [{"name":"earnvids","resolve_token":"tokEv","rank":1},{"name":"playmogo","resolve_token":"tokPm","rank":2}];
+        </script>`,
+        { status: 200, headers: { 'set-cookie': 'cc_sess=xyz; Path=/' } }
+      );
+    }
+    if (u === 'https://cimaaclub.net/watch/resolve') {
+      const b = String(init?.body || '');
+      if (b.includes('tokEv')) return Response.json({ ok: true, url: 'https://cimaaclub.net/m/ev1' });
+      if (b.includes('tokPm')) return Response.json({ ok: true, url: 'https://cimaaclub.net/m/pm1' });
+      return Response.json({ ok: false });
+    }
+    if (u === 'https://cimaaclub.net/m/ev1') {
+      return new Response('', { status: 302, headers: { Location: 'https://fastvid.net/e/abc123' } });
+    }
+    if (u === 'https://cimaaclub.net/m/pm1') {
+      return new Response('', { status: 302, headers: { Location: 'https://playmogo.com/e/pm999' } });
+    }
+    if (u === 'https://playmogo.com/e/pm999') {
+      return new Response('<html><body>dood player</body></html>', { status: 200 });
+    }
+    if (u === 'https://cimaaclub.net/series/severance') {
+      return new Response(
+        `<a href="https://cimaaclub.net/season/severance-s2">الموسم الثاني</a>`,
+        { status: 200 }
+      );
+    }
+    if (u === 'https://cimaaclub.net/season/severance-s2') {
+      return new Response(
+        `<a href="https://cimaaclub.net/episode/severance-s2-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-10">الحلقة 10</a>`,
+        { status: 200 }
+      );
+    }
+    if (u.startsWith('https://cimaaclub.net/episode/severance-s2-')) {
+      return new Response(`<a href="https://cimaaclub.net/watch/series/sev-s2-e10">Watch</a>`, { status: 200 });
+    }
+    if (u === 'https://cimaaclub.net/watch/series/sev-s2-e10') {
+      return new Response(
+        `<script>
+          const watchResolveKey = "ccKeyS";
+          const csrfToken = "ccCsrfS";
+          const servers = [{"name":"earnvids","resolve_token":"tokEv","rank":1}];
+        </script>`,
+        { status: 200 }
+      );
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const ev = await extractEarnVidsStreamWishHls('https://fastvid.net/e/abc123');
+    assert.equal(ev.dead, false);
+    assert.equal(ev.mediaType, 'video');
+    assert.equal(
+      ev.directUrl,
+      '/api/media/proxy?url=https%3A%2F%2Fcdn.fastvid%2Fs%2Fmaster.m3u8&fmt=hls'
+    );
+
+    const inceptionRes = await resolveArabicAnimeSources({
+      title: 'Inception',
+      kind: 'Film',
+      year: '2010',
+    });
+    assert.equal(inceptionRes.available, true);
+    assert.equal(inceptionRes.sources[0]?.label, 'Aflaam Direct · 1080p');
+    assert.equal(inceptionRes.sources[1]?.label, 'CimaClub · EarnVids Direct');
+    assert.equal(inceptionRes.sources[2]?.label, 'MySeed Direct · 480p');
+    assert.ok(inceptionRes.mirrors?.some((m) => m.label === 'CimaClub · DoodStream'));
+
+    const sevRes = await resolveArabicAnimeSources({
+      title: 'Severance',
+      kind: 'Series',
+      season: 2,
+      episode: 10,
+    });
+    assert.equal(sevRes.available, true);
+    assert.ok(sevRes.slug.startsWith('aflaam--'));
+    assert.equal(sevRes.sources[0]?.label, 'Aflaam Direct · 720p');
+    assert.equal(sevRes.sources[1]?.label, 'CimaClub · EarnVids Direct');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetArabicFilmCachesForTests();
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+
+

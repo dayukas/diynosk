@@ -32,6 +32,7 @@ export type MediaRefererPreset =
   | 'ok'
   | 'mail'
   | 'myseed'
+  | 'aflaam'
   | 'vidmoly'
   | 'sendvid';
 
@@ -48,6 +49,7 @@ const REFERER_PRESETS: Record<Exclude<MediaRefererPreset, ''>, { referer: string
   ok: { referer: 'https://ok.ru/', origin: 'https://ok.ru' },
   mail: { referer: 'https://my.mail.ru/', origin: 'https://my.mail.ru' },
   myseed: { referer: 'https://d.myseed.tv/', origin: 'https://d.myseed.tv' },
+  aflaam: { referer: 'https://aflaam.com/', origin: 'https://aflaam.com' },
   vidmoly: { referer: 'https://vidmoly.net/', origin: 'https://vidmoly.net' },
   sendvid: { referer: 'https://sendvid.com/', origin: 'https://sendvid.com' },
 };

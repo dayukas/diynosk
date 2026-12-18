@@ -1658,7 +1658,11 @@ export async function fetchArabicAnimeSources(
   const episode = Math.max(1, Number(opts.episode) || 1);
   const cleanSlug = String(opts.slug || '').trim();
   const arabicSlug =
-    cleanSlug.startsWith('a4u--') || cleanSlug.startsWith('risto--') || cleanSlug.startsWith('myseed--')
+    cleanSlug.startsWith('a4u--') ||
+    cleanSlug.startsWith('risto--') ||
+    cleanSlug.startsWith('myseed--') ||
+    cleanSlug.startsWith('aflaam--') ||
+    cleanSlug.startsWith('cimaclub--')
       ? cleanSlug
       : '';
   const titleNorm = witTitleCacheKey(opts.title || opts.titles?.[0] || '');
@@ -1678,8 +1682,12 @@ export async function fetchArabicAnimeSources(
       ? `diynosk-ar-src-v1:${kind}:title:${titleNorm}::${epKeyPart}`
       : '';
   const cacheMaxAgeMs =
-    kind === 'Film' || kind === 'Series' || mappedSlug.startsWith('myseed--')
-      ? 1000 * 60 * 8
+    kind === 'Film' ||
+    kind === 'Series' ||
+    mappedSlug.startsWith('myseed--') ||
+    mappedSlug.startsWith('aflaam--') ||
+    mappedSlug.startsWith('cimaclub--')
+      ? 1000 * 60 * 6
       : 1000 * 60 * 60 * 24 * 7;
 
   if (!opts.refresh && primaryStorageKey) {
