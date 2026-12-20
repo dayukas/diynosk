@@ -249,10 +249,10 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
         <div className="p-5 space-y-4">
           <p className="text-xs leading-relaxed text-[#a8a2a5]">
             Choose a working server and quality for{' '}
-            <span className="font-semibold text-white">Download Offline (.diynosk)</span> — encrypted
-            chunks inside DIYNOSK — or pick{' '}
+            <span className="font-semibold text-white">Download Offline (YORU-ENC)</span> — AES-256-GCM
+            encrypted chunks saved inside DIYNOSK — or pick{' '}
             <span className="font-semibold text-white">Download MP4</span> for a standard playable
-            file.
+            external file.
           </p>
 
           {alreadySavedQuality && (
@@ -621,7 +621,7 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
               <Download className="h-4 w-4" aria-hidden="true" />
               <span>
                 {canSaveOffline && selectedOption
-                  ? `Save offline · ${selectedOption.label} (.diynosk)`
+                  ? `Save offline · ${selectedOption.label} (YORU-ENC)`
                   : checkingCount > 0
                     ? 'Checking servers…'
                     : 'Select a working server to save'}
@@ -710,8 +710,8 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
           </div>
 
           <p className="text-center text-[10px] leading-relaxed text-[#7f797c]">
-            Offline .diynosk files use AES-GCM encryption bound to this browser/account (not hardware
-            DRM).
+            Offline YORU-ENC videos use AES-256-GCM encryption bound to this browser. Clearing site
+            data or switching browsers/devices will remove saved videos and encryption keys.
           </p>
         </div>
       </div>

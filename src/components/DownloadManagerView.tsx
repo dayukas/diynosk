@@ -38,6 +38,13 @@ import {
   type StorageBreakdownSegment,
 } from '../services/offlineDownloads';
 import { buildEpisodeDownloadFilename, exportStreamAsMp4 } from '../services/mp4Downloader';
+import {
+  getYoruVirtualPaths,
+  useYoruDownloads,
+  yoruDownloadManager,
+  YORU_STATE_LABELS,
+  type YoruVideoRecord,
+} from '../services/yoruOffline';
 
 type ManagerFilter = 'all' | 'active' | 'completed' | 'failed';
 
@@ -84,6 +91,36 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
   const [importingContainer, setImportingContainer] = useState(false);
   const mp4ExportAbortRef = useRef<AbortController | null>(null);
   const containerImportInputRef = useRef<HTMLInputElement | null>(null);
+  const yoruDownloads = useYoruDownloads();
+
+  const playYoruRecord = (yrec: YoruVideoRecord) => {
+    if (yrec.status !== 'completed' || !onPlayOffline) return;
+    const mapped: OfflineVideoRecord = {
+      id: yrec.mediaKey,
+      watchIdentity: yrec.watchIdentity,
+      title: yrec.title,
+      kind: yrec.kind,
+      format: yrec.format,
+      season: yrec.season,
+      episode: yrec.episode,
+      episodeLabel: yrec.episodeLabel,
+      poster: yrec.poster,
+      year: yrec.year,
+      genres: yrec.genres,
+      quality: yrec.quality,
+      streamFormat: yrec.streamFormat === 'hls' ? 'hls' : 'mp4',
+      sourceLabel: yrec.sourceLabel,
+      status: 'completed',
+      bytesDownloaded: yrec.bytesDownloaded,
+      totalBytes: yrec.totalBytes,
+      progressPercent: 100,
+      durationSeconds: yrec.durationSeconds,
+      createdAt: yrec.createdAt,
+      completedAt: yrec.completedAt,
+      encrypted: true,
+    };
+    onPlayOffline(mapped);
+  };
 
   useEffect(() => {
     if (!confirmClearAll) return;
@@ -392,6 +429,193 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Browser Storage & Key Retention Notice */}
+      <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-4 py-3 text-xs text-amber-100/90">
+        <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+        <p className="leading-relaxed">
+          <span className="font-semibold text-white">YORU-ENC encrypted storage:</span> Offline
+          videos are encrypted with AES-256-GCM using a non-exportable key stored inside this
+          browser. Clearing site data, uninstalling the browser, or switching devices will lose
+          saved offline files and decryption keys.
+        </p>
+      </div>
+
+      {/* YORU-ENC Live Queue & Verified Downloads */}
+      {yoruDownloads.length > 0 && (
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-[0.08em] text-[#e4dfe0]">
+              YORU-ENC Encrypted Queue ({yoruDownloads.length})
+            </h3>
+            <span className="text-[11px] text-[#9e989a]">
+              OPFS + IndexedDB · Service Worker Range Playback
+            </span>
+          </div>
+          <div className="rounded-xl border border-emerald-500/20 bg-[#101016] divide-y divide-white/[0.07]">
+            {yoruDownloads.map((yrec) => {
+              const isBusy =
+                yrec.status === 'waiting' ||
+                yrec.status === 'resolving' ||
+                yrec.status === 'downloading' ||
+                yrec.status === 'encrypting' ||
+                yrec.status === 'verifying';
+              const isDone = yrec.status === 'completed';
+              const isPaused = yrec.status === 'paused';
+              const isFailed = yrec.status === 'failed';
+              const posterSrc = yrec.hasPosterChunk
+                ? getYoruVirtualPaths(yrec.id, yrec.streamFormat, yrec.masterManifestKey).posterUrl
+                : yrec.poster;
+
+              return (
+                <div
+                  key={yrec.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 transition-colors hover:bg-white/[0.015]"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                    {posterSrc ? (
+                      <img
+                        src={posterSrc}
+                        alt=""
+                        className="h-20 w-14 shrink-0 rounded-md object-cover bg-[#181820]"
+                      />
+                    ) : (
+                      <div className="grid h-20 w-14 shrink-0 place-items-center rounded-md bg-[#181820] text-[#7f797c]">
+                        <WifiOff className="h-5 w-5" aria-hidden="true" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="truncate text-sm font-bold text-white">{yrec.title}</h4>
+                        <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                          YORU-ENC
+                        </span>
+                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-[#c8c2c5]">
+                          {YORU_STATE_LABELS[yrec.status]}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#b5afb2] tabular-nums">
+                        {yrec.episodeLabel} · {yrec.quality} · {yrec.streamFormat.toUpperCase()}
+                        {yrec.bytesDownloaded > 0 && ` · ${formatBytesCompact(yrec.bytesDownloaded)}`}
+                        {yrec.totalBytes > 0 && !isDone ? ` / ${formatBytesCompact(yrec.totalBytes)}` : ''}
+                        {` · ${yrec.storageBackend === 'opfs' ? 'OPFS' : 'IndexedDB'}`}
+                      </p>
+                      {isBusy && (
+                        <div className="mt-2 max-w-md space-y-1">
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
+                              <div
+                                className="h-full bg-[#e11d48] transition-all duration-300"
+                                style={{ width: `${Math.max(4, yrec.progressPercent)}%` }}
+                              />
+                            </div>
+                            <span className="text-[11px] font-semibold text-[#fb7185] tabular-nums">
+                              {yrec.progressPercent}%
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#9e989a] tabular-nums">
+                            {YORU_STATE_LABELS[yrec.status]}
+                            {yrec.speedBytesPerSec > 0 ? ` · ${formatSpeedCompact(yrec.speedBytesPerSec)}` : ''}
+                          </p>
+                        </div>
+                      )}
+                      {isFailed && (
+                        <p className="mt-1 text-xs text-[#fda4af] truncate">
+                          {yrec.error || 'Download failed'}
+                        </p>
+                      )}
+                      {isPaused && (
+                        <p className="mt-1 text-xs text-amber-200/85 truncate">
+                          {yrec.error || 'Paused — resume anytime from saved chunks.'}
+                        </p>
+                      )}
+                      {isDone && (
+                        <p className="mt-1 flex items-center gap-1.5 text-xs text-emerald-300 tabular-nums">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            Verified offline · {yrec.chunkCount} encrypted chunks
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
+                    {isBusy && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void yoruDownloadManager.pause(yrec.id)}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                        >
+                          <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Pause</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void yoruDownloadManager.cancel(yrec.id)}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs text-[#e4dfe0] hover:border-[#e11d48] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Cancel</span>
+                        </button>
+                      </>
+                    )}
+                    {isPaused && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void yoruDownloadManager.resume(yrec.id).catch((err: any) => {
+                            onShowToast?.(err?.message || 'Could not resume download.');
+                          })
+                        }
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-3.5 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        <span>Resume</span>
+                      </button>
+                    )}
+                    {isFailed && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void yoruDownloadManager.retry(yrec.id).catch((err: any) => {
+                            onShowToast?.(err?.message || 'Could not retry download.');
+                          })
+                        }
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#e11d48]/50 bg-[#e11d48]/14 hover:bg-[#e11d48] px-3.5 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Retry</span>
+                      </button>
+                    )}
+                    {isDone && onPlayOffline && (
+                      <button
+                        type="button"
+                        onClick={() => playYoruRecord(yrec)}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        <span>Play offline</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void yoruDownloadManager.delete(yrec.id);
+                        onShowToast?.(`Removed YORU-ENC download for ${yrec.title}`);
+                      }}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs text-[#d4ced0] hover:border-[#e11d48] hover:text-white cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Filter Bar */}
       {downloads.length > 0 && (

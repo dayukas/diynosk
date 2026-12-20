@@ -106,6 +106,7 @@ import {
 import { buildEpisodeDownloadFilename, exportStreamAsMp4 } from '../services/mp4Downloader';
 import {
   buildOfflineDownloadId,
+  buildProxiedMediaUrl,
   cancelOfflineDownload,
   classifyProbeHttpStatus,
   fetchStreamWithFallback,
@@ -124,6 +125,12 @@ import {
   type OfflinePlaybackResource,
   type OfflineQualityOption,
 } from '../services/offlineDownloads';
+import {
+  buildYoruVideoId,
+  createYoruPlaybackHandle,
+  useYoruDownloads,
+  yoruDownloadManager,
+} from '../services/yoruOffline';
 import { DirectVideoPlayer, type DirectQualityMirrorOption } from './DirectVideoPlayer';
 import { OfflineDownloadModal, type ExternalDownloadLink } from './OfflineDownloadModal';
 
@@ -375,7 +382,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [mp4Downloading, setMp4Downloading] = useState(false);
   const [mp4ProgressPercent, setMp4ProgressPercent] = useState(0);
   const mp4AbortRef = useRef<AbortController | null>(null);
-  const [offlinePlaybackResource, setOfflinePlaybackResource] = useState<OfflinePlaybackResource | null>(null);
+  const [offlinePlaybackResource, setOfflinePlaybackResource] = useState<
+    | (Omit<OfflinePlaybackResource, 'streamFormat'> & {
+        streamFormat: 'mp4' | 'webm' | 'hls' | 'dash';
+      })
+    | null
+  >(null);
   const [offlinePlaybackError, setOfflinePlaybackError] = useState('');
   const [offlineRetryNonce, setOfflineRetryNonce] = useState(0);
   const [offlineForceOnline, setOfflineForceOnline] = useState(false);
@@ -2559,13 +2571,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
         : `Episode ${currentTitle.episode}`;
 
   const offlineDownloads = useOfflineDownloads();
+  const yoruDownloads = useYoruDownloads();
   const currentOfflineId = useMemo(
     () => buildOfflineDownloadId(watchIdentity, currentTitle.season, currentTitle.episode),
+    [watchIdentity, currentTitle.season, currentTitle.episode]
+  );
+  const currentYoruId = useMemo(
+    () => buildYoruVideoId(watchIdentity, currentTitle.season, currentTitle.episode),
     [watchIdentity, currentTitle.season, currentTitle.episode]
   );
   const currentOfflineRecord = useMemo(
     () => offlineDownloads.find((r) => r.id === currentOfflineId),
     [offlineDownloads, currentOfflineId]
+  );
+  const currentYoruRecord = useMemo(
+    () => yoruDownloads.find((r) => r.id === currentYoruId),
+    [yoruDownloads, currentYoruId]
   );
 
   const currentOfflineRecordRef = useRef(currentOfflineRecord);
@@ -2573,23 +2594,68 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const currentOfflineRecordId = currentOfflineRecord?.id || '';
   const currentOfflineRecordStatus = currentOfflineRecord?.status || '';
   const currentOfflineRecordCompletedAt = currentOfflineRecord?.completedAt || 0;
+  const currentYoruRecordRef = useRef(currentYoruRecord);
+  currentYoruRecordRef.current = currentYoruRecord;
+  const currentYoruStatus = currentYoruRecord?.status || '';
+  const currentYoruCompletedAt = currentYoruRecord?.completedAt || 0;
 
   useEffect(() => {
     setOfflineForceOnline(false);
-  }, [currentOfflineId, currentTitle.preferOffline]);
+  }, [currentOfflineId, currentYoruId, currentTitle.preferOffline]);
 
   useEffect(() => {
     let cancelled = false;
-    let activeRes: OfflinePlaybackResource | null = null;
+    let activeCleanup: (() => void) | null = null;
+    const yoruRec = currentYoruRecordRef.current;
     const record = currentOfflineRecordRef.current;
     if (!currentTitle.preferOffline || offlineForceOnline) {
       setOfflinePlaybackError('');
       setOfflinePlaybackResource(null);
       return;
     }
+
+    // Prefer verified YORU-ENC offline copy first (Service Worker HTTP 206 / HLS / DASH)
+    if (yoruRec && currentYoruStatus === 'completed') {
+      setOfflinePlaybackError('');
+      void createYoruPlaybackHandle(yoruRec.id)
+        .then((handle) => {
+          if (cancelled) {
+            handle.revoke();
+            return;
+          }
+          activeCleanup = handle.revoke;
+          setOfflinePlaybackResource({
+            url: handle.url,
+            streamFormat: handle.streamFormat,
+            encrypted: true,
+            attachToVideo: handle.attachToVideo,
+            revoke: handle.revoke,
+          });
+        })
+        .catch((err: any) => {
+          if (!cancelled) {
+            setOfflinePlaybackResource(null);
+            setOfflinePlaybackError(
+              err?.message || 'Could not unlock YORU-ENC offline video. Please retry.'
+            );
+          }
+        });
+      return () => {
+        cancelled = true;
+        activeCleanup?.();
+      };
+    }
+
+    // Legacy vault fallback so existing saved user downloads continue playing
     if (!record || currentOfflineRecordStatus !== 'completed') {
       setOfflinePlaybackResource(null);
-      if (currentOfflineRecordStatus === 'failed') {
+      if (currentYoruStatus === 'failed') {
+        setOfflinePlaybackError(
+          yoruRec?.error || 'Offline download failed. Please retry or re-download.'
+        );
+      } else if (currentYoruStatus === 'paused') {
+        setOfflinePlaybackError('This offline download is paused. Resume it to watch offline.');
+      } else if (currentOfflineRecordStatus === 'failed') {
         setOfflinePlaybackError(
           record?.error || 'Offline download failed. Please retry or re-download.'
         );
@@ -2612,7 +2678,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           setOfflinePlaybackError('Offline video could not be loaded. Please re-download.');
           return;
         }
-        activeRes = res;
+        activeCleanup = res.revoke || null;
         setOfflinePlaybackResource(res);
       })
       .catch((err: any) => {
@@ -2625,11 +2691,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
       });
     return () => {
       cancelled = true;
-      activeRes?.revoke?.();
+      activeCleanup?.();
     };
   }, [
     currentTitle.preferOffline,
     offlineForceOnline,
+    currentYoruId,
+    currentYoruStatus,
+    currentYoruCompletedAt,
     currentOfflineRecordId,
     currentOfflineRecordStatus,
     currentOfflineRecordCompletedAt,
@@ -2944,7 +3013,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
         );
 
         try {
-          await startOfflineDownload({
+          const proxiedTarget = buildProxiedMediaUrl(opt.selectedVariantUrl || opt.streamUrl) || opt.streamUrl;
+          await yoruDownloadManager.enqueue({
             watchIdentity,
             title: currentTitle.title,
             kind: currentTitle.kind,
@@ -2955,16 +3025,30 @@ export const WatchView: React.FC<WatchViewProps> = ({
             poster: currentTitle.poster,
             year: currentTitle.year,
             genres: currentTitle.genres,
-            streamUrl: opt.streamUrl,
+            sourceUrl: proxiedTarget,
             preferredTrack: audioTrack,
             quality: opt.label,
             preferredHeight: opt.height || undefined,
-            selectedVariantUrl: opt.selectedVariantUrl,
+            selectedVariantUrl: opt.selectedVariantUrl
+              ? buildProxiedMediaUrl(opt.selectedVariantUrl) || opt.selectedVariantUrl
+              : undefined,
             sourceLabel: opt.sourceLabel,
             durationSeconds: currentTitle.durationSeconds,
-            subtitleCues: arCues.length ? arCues : undefined,
+            inlineSubtitleVtt: arCues.length
+              ? `WEBVTT\n\n${buildSrtFromCues(arCues).replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`
+              : undefined,
+            subtitleLanguage: 'ar',
+            subtitleLabel: 'Arabic',
+            resolveSourceUrl: async () => {
+              const refreshed = await resolveDownloadableTarget(false);
+              if (!refreshed?.url) return null;
+              return {
+                url: buildProxiedMediaUrl(refreshed.url) || refreshed.url,
+                sourceLabel: refreshed.label,
+              };
+            },
           });
-          onShowToast(`Saved ${currentTitle.title} (${opt.label}) for offline viewing`);
+          onShowToast(`Queued ${currentTitle.title} (${opt.label}) in YORU-ENC offline downloads`);
           return;
         } catch (err: any) {
           if (err?.name === 'AbortError') return;

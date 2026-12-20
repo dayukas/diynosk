@@ -93,6 +93,9 @@ export default defineConfig(() => {
       react(),
       tailwindcss({ optimize: false }),
       VitePWA({
+        strategies: 'injectManifest',
+        srcDir: 'src',
+        filename: 'sw.ts',
         registerType: 'autoUpdate',
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg', 'icon-maskable.svg'],
         manifest: {
@@ -126,70 +129,10 @@ export default defineConfig(() => {
             },
           ],
         },
-        workbox: {
-          navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/offline-media\//, /^\/robots\.txt$/, /^\/sitemap\.xml$/, /^\/google[a-z0-9]+\.html$/i],
+        injectManifest: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/assets/aistudio/**'],
-          runtimeCaching: [
-            {
-              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'google-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'gstatic-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net|images\.witanime\.site|artworks\.thetvdb\.com)\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'media-artwork-cache',
-                expiration: {
-                  maxEntries: 350,
-                  maxAgeSeconds: 60 * 60 * 24 * 14,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^https:\/\/api\.themoviedb\.org\/3\/.*/i,
-              handler: 'StaleWhileRevalidate',
-              options: {
-                cacheName: 'tmdb-api-cache',
-                expiration: {
-                  maxEntries: 60,
-                  maxAgeSeconds: 60 * 15,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-          ],
         },
         devOptions: {
           enabled: true,

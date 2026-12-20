@@ -108,6 +108,7 @@ import { useSpatialNavigation } from './hooks/useSpatialNavigation';
 import type { AdvancedSearchValues } from './components/AdvancedSearchModal';
 import type { LegalPageKind } from './components/LegalView';
 import { setOfflineKeyScope, type OfflineVideoRecord } from './services/offlineDownloads';
+import { setYoruKeyScope } from './services/yoruOffline';
 
 const AdvancedSearchModal = lazy(() =>
   import('./components/AdvancedSearchModal').then((m) => ({ default: m.AdvancedSearchModal }))
@@ -1425,6 +1426,7 @@ export default function App() {
 
           unsub = fb.observeAuth((nextUser) => {
             setOfflineKeyScope(nextUser?.uid || 'device-local');
+            setYoruKeyScope(nextUser?.uid || 'installation-local');
             setUser(nextUser);
             setAuthChecked(true);
             if (!nextUser) {

@@ -50,7 +50,7 @@ interface DirectVideoPlayerProps {
   streamKey: string;
   isTvMode?: boolean;
   isOfflinePlayback?: boolean;
-  offlineFormat?: 'mp4' | 'hls';
+  offlineFormat?: 'mp4' | 'webm' | 'hls' | 'dash';
   offlineDecryptEntry?: (virtualPath: string) => Promise<ArrayBuffer | null>;
   offlineAttachToVideo?: (video: HTMLVideoElement) => () => void;
   initialResumeSeconds: number;
@@ -356,6 +356,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
       hlsRef.current = null;
     }
 
+    const isYoruRoute = src.startsWith('/__yoru_offline__/media/');
     const useHls = offlineFormat === 'hls' || (!isOfflinePlayback && isHlsStreamUrl(src));
 
     if (useHls && Hls.isSupported()) {
@@ -364,7 +365,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         enableWorker: true,
         lowLatencyMode: false,
       };
-      if (isOfflinePlayback && offlineFormat === 'hls') {
+      if (isOfflinePlayback && offlineFormat === 'hls' && !isYoruRoute) {
         config.loader = createOfflineCacheHlsLoader(offlineDecryptEntry);
       } else if (useProxiedHlsFallback) {
         config.xhrSetup = (xhr, url) => {
@@ -419,7 +420,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
       };
     }
 
-    // Managed chunked MediaSource attach for large encrypted offline fMP4 videos
+    // Managed MSE attach for offline DASH or large encrypted legacy fMP4 videos
     if (isOfflinePlayback && offlineFormat !== 'hls' && offlineAttachToVideo) {
       const detach = offlineAttachToVideo(vid);
       return () => {

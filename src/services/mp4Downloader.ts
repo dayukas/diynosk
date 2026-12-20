@@ -157,6 +157,21 @@ export async function exportStreamAsMp4(
     }
   }
 
+  const isDash =
+    /\.mpd(\?|#|$)/i.test(opts.streamUrl) || /fmt=(?:dash|mpd)/i.test(opts.streamUrl);
+  if (isDash) {
+    throw new Error(
+      'This source is a DASH (.mpd) stream and cannot be exported as a plain .mp4 file. Use Download Offline (YORU-ENC) instead.'
+    );
+  }
+  const isWebm =
+    /\.webm(\?|#|$)/i.test(opts.streamUrl) || /fmt=webm/i.test(opts.streamUrl);
+  if (isWebm) {
+    throw new Error(
+      'This source is a WebM video and will not be renamed as .mp4. Use Download Offline (YORU-ENC) instead.'
+    );
+  }
+
   const isHls =
     Boolean(vaultPlayback) ||
     (!opts.downloadProxyUrl &&
