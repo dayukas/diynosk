@@ -198,6 +198,7 @@ export default function App() {
   const [legalPage, setLegalPage] = useState<LegalPageKind>('privacy');
   const [notFoundPath, setNotFoundPath] = useState('');
   const [activeLibraryTab, setActiveLibraryTab] = useState<LibraryTab>('watching');
+  const [openDownloadsNonce, setOpenDownloadsNonce] = useState(0);
 
   // Browse / filter state
   const [browseType, setBrowseType] = useState<'All' | MediaKind>('All');
@@ -4051,6 +4052,7 @@ export default function App() {
             onRemoveFromCustomList={handleRemoveFromCustomList}
             onExportBackup={handleExportBackup}
             onImportBackup={(file) => void handleImportBackup(file)}
+            openDownloadsNonce={openDownloadsNonce}
           />
         </Suspense>
       )}
@@ -4371,7 +4373,12 @@ export default function App() {
         )}
 
       {/* Offline Status Notice */}
-      <OfflineIndicator />
+      <OfflineIndicator
+        onOpenDownloads={() => {
+          setViewMode('library');
+          setOpenDownloadsNonce((n) => n + 1);
+        }}
+      />
 
       {/* Toast Notification */}
       {toastMsg && (

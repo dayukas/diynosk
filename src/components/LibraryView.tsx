@@ -3,17 +3,13 @@ import {
   CheckSquare,
   Cloud,
   Download,
-  FileDown,
   FolderPlus,
-  HardDrive,
   LogIn,
   LogOut,
   Pencil,
-  Play,
   Plus,
   Trash2,
   Upload,
-  WifiOff,
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
@@ -26,18 +22,13 @@ import type {
 } from '../types/media';
 import type { EpisodeAlert } from '../services/episodeAlerts';
 import {
-  cancelOfflineDownload,
-  clearAllOfflineDownloads,
-  deleteOfflineDownload,
-  formatBytesCompact,
   getOfflineStorageEstimate,
-  offlineCacheBasePath,
   useOfflineDownloads,
   type OfflineStorageEstimate,
   type OfflineVideoRecord,
 } from '../services/offlineDownloads';
-import { buildEpisodeDownloadFilename, exportStreamAsMp4 } from '../services/mp4Downloader';
 import type { EpisodeWatchMap } from '../services/storage';
+import { DownloadManagerView } from './DownloadManagerView';
 import { EpisodeAlertsSection } from './EpisodeAlertsSection';
 import { MediaCard } from './MediaCard';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -76,6 +67,7 @@ interface LibraryViewProps {
   onRemoveFromCustomList?: (listId: string, title: string) => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
+  openDownloadsNonce?: number;
 }
 
 const TAB_META: Record<
@@ -141,35 +133,44 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onRemoveFromCustomList,
   onExportBackup,
   onImportBackup,
+  openDownloadsNonce = 0,
 }) => {
   const [selectMode, setSelectMode] = useState(false);
   const [selectedTitles, setSelectedTitles] = useState<Set<string>>(new Set());
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [activeCustomListId, setActiveCustomListId] = useState<string | null>(null);
   const [showDownloadsTab, setShowDownloadsTab] = useState(false);
-  const [confirmClearDownloads, setConfirmClearDownloads] = useState(false);
   const [storageEstimate, setStorageEstimate] = useState<OfflineStorageEstimate>({
     usageBytes: 0,
     quotaBytes: 0,
     downloadsBytes: 0,
+    partialDownloadsBytes: 0,
+    otherAppBytes: 0,
   });
   const offlineDownloads = useOfflineDownloads();
-  const [exportingMp4Id, setExportingMp4Id] = useState<{ id: string; percent: number } | null>(null);
-  const mp4ExportAbortRef = useRef<AbortController | null>(null);
   const [newListName, setNewListName] = useState('');
   const [renamingListId, setRenamingListId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    void getOfflineStorageEstimate().then(setStorageEstimate);
-  }, [offlineDownloads]);
+  const activeDownloadsCount = offlineDownloads.filter((r) => r.status === 'downloading').length;
+  const pausedDownloadsCount = offlineDownloads.filter((r) => r.status === 'paused').length;
+
+  const storageRefreshKey = offlineDownloads
+    .filter((r) => r.status === 'completed' || r.status === 'paused')
+    .map((r) => `${r.id}:${r.status}:${r.bytesDownloaded}`)
+    .join('|');
 
   useEffect(() => {
-    if (!confirmClearDownloads) return;
-    const timer = window.setTimeout(() => setConfirmClearDownloads(false), 3500);
-    return () => window.clearTimeout(timer);
-  }, [confirmClearDownloads]);
+    if (openDownloadsNonce > 0) {
+      setShowDownloadsTab(true);
+      setActiveCustomListId(null);
+    }
+  }, [openDownloadsNonce]);
+
+  useEffect(() => {
+    void getOfflineStorageEstimate().then(setStorageEstimate);
+  }, [storageRefreshKey, showDownloadsTab]);
 
   const alertByTitle = new Map<string, EpisodeAlert>();
   for (const alert of episodeAlerts) {
@@ -414,10 +415,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           }`}
         >
           <Download className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-          <span>Offline downloads</span>
+          <span>Download Manager</span>
+          {activeDownloadsCount > 0 && (
+            <span
+              className="h-2 w-2 rounded-full bg-[#e11d48] animate-pulse"
+              aria-label={`${activeDownloadsCount} active`}
+            />
+          )}
           <span
             className={`tabular-nums text-[11px] xl:text-xs ${
-              showDownloadsTab ? 'text-[#fb7185]' : 'text-[#7f797c]'
+              showDownloadsTab
+                ? 'text-[#fb7185]'
+                : pausedDownloadsCount > 0
+                  ? 'text-amber-300'
+                  : 'text-[#7f797c]'
             }`}
           >
             {offlineDownloads.length}
@@ -492,229 +503,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       )}
 
       {showDownloadsTab ? (
-        <div className="mt-7">
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h2 className="font-display text-xl xl:text-2xl font-bold text-white">
-                Offline downloads
-              </h2>
-              <p className="mt-1 flex flex-wrap items-center gap-2 text-xs xl:text-sm text-[#9e989a] tabular-nums">
-                <HardDrive className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                <span>
-                  {formatBytesCompact(storageEstimate.downloadsBytes)} saved locally
-                  {storageEstimate.quotaBytes > 0
-                    ? ` · ${formatBytesCompact(storageEstimate.quotaBytes)} browser storage capacity`
-                    : ''}
-                </span>
-              </p>
-            </div>
-
-            {offlineDownloads.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (!confirmClearDownloads) {
-                    setConfirmClearDownloads(true);
-                    return;
-                  }
-                  setConfirmClearDownloads(false);
-                  void clearAllOfflineDownloads().then(() => {
-                    onShowToast?.('Cleared all offline downloads');
-                  });
-                }}
-                className={`inline-flex min-h-[44px] md:h-9 xl:h-10 items-center gap-1.5 rounded-lg border px-3.5 text-xs xl:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  confirmClearDownloads
-                    ? 'border-[#e11d48] bg-[#e11d48] font-semibold text-white'
-                    : 'border-white/15 bg-white/[0.04] text-[#d4ced0] hover:border-[#e11d48] hover:text-white'
-                }`}
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{confirmClearDownloads ? 'Confirm remove all?' : 'Remove all downloads'}</span>
-              </button>
-            )}
-          </div>
-
-          {offlineDownloads.length > 0 ? (
-            <div className="rounded-xl border border-white/[0.08] bg-[#101016] divide-y divide-white/[0.07]">
-              {offlineDownloads.map((rec) => {
-                const isDone = rec.status === 'completed';
-                const isActive = rec.status === 'downloading';
-                return (
-                  <div
-                    key={rec.id}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 sm:p-5"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      {rec.poster ? (
-                        <img
-                          src={rec.poster}
-                          onError={(e) => {
-                            const fallbackPoster = `${offlineCacheBasePath(rec.id)}/poster`;
-                            if (!e.currentTarget.src.endsWith('/poster')) {
-                              e.currentTarget.src = fallbackPoster;
-                            } else {
-                              e.currentTarget.style.display = 'none';
-                            }
-                          }}
-                          alt=""
-                          className="h-20 w-14 shrink-0 rounded-md object-cover bg-[#181820]"
-                        />
-                      ) : (
-                        <div className="grid h-20 w-14 shrink-0 place-items-center rounded-md bg-[#181820] text-[#7f797c]">
-                          <WifiOff className="h-5 w-5" aria-hidden="true" />
-                        </div>
-                      )}
-
-                      <div className="min-w-0 flex-1">
-                        <h3 className="truncate text-sm sm:text-base font-bold text-white">
-                          {rec.title}
-                        </h3>
-                        <p className="mt-0.5 text-xs text-[#b5afb2] tabular-nums">
-                          {rec.episodeLabel} · {rec.quality} · {rec.streamFormat.toUpperCase()}
-                          {rec.bytesDownloaded > 0 ? ` · ${formatBytesCompact(rec.bytesDownloaded)}` : ''}
-                        </p>
-                        {isActive ? (
-                          <div className="mt-2 flex items-center gap-2.5 max-w-xs">
-                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
-                              <div
-                                className="h-full bg-[#e11d48] transition-all"
-                                style={{ width: `${Math.max(3, rec.progressPercent)}%` }}
-                              />
-                            </div>
-                            <span className="text-[11px] font-semibold text-[#fb7185] tabular-nums">
-                              {rec.progressPercent}%
-                            </span>
-                          </div>
-                        ) : rec.status === 'failed' ? (
-                          <p className="mt-1 text-xs text-[#fda4af]">
-                            {rec.error || 'Download interrupted'}
-                          </p>
-                        ) : (
-                          <p className="mt-1 text-xs text-emerald-300">
-                            Ready offline
-                            {rec.subtitleCues?.length ? ` · ${rec.subtitleCues.length} Arabic sub lines cached` : ''}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
-                      {isDone && onPlayOffline && (
-                        <button
-                          type="button"
-                          onClick={() => onPlayOffline(rec)}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                          <span>Play offline</span>
-                        </button>
-                      )}
-                      {isDone && (
-                        exportingMp4Id?.id === rec.id ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              mp4ExportAbortRef.current?.abort();
-                              setExportingMp4Id(null);
-                              onShowToast?.('MP4 export cancelled');
-                            }}
-                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-500/15 px-3 text-xs font-semibold text-amber-200 tabular-nums cursor-pointer whitespace-nowrap"
-                          >
-                            <X className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{exportingMp4Id.percent}%</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={Boolean(exportingMp4Id)}
-                            onClick={() => {
-                              const ctrl = new AbortController();
-                              mp4ExportAbortRef.current = ctrl;
-                              setExportingMp4Id({ id: rec.id, percent: 1 });
-                              const filename = buildEpisodeDownloadFilename({
-                                title: rec.title,
-                                kind: rec.kind,
-                                season: rec.season,
-                                episode: rec.episode,
-                              });
-                              void exportStreamAsMp4({
-                                streamUrl: '',
-                                offlineId: rec.id,
-                                filename,
-                                signal: ctrl.signal,
-                                onProgress: (pct) => {
-                                  setExportingMp4Id({ id: rec.id, percent: pct });
-                                },
-                              })
-                                .then(() => {
-                                  setExportingMp4Id(null);
-                                  onShowToast?.(`Saved ${filename}`);
-                                })
-                                .catch((err: any) => {
-                                  setExportingMp4Id(null);
-                                  if (err?.name !== 'AbortError') {
-                                    onShowToast?.(err?.message || 'Could not export MP4.');
-                                  }
-                                });
-                            }}
-                            title="Export offline copy as .MP4 file"
-                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs font-semibold text-[#e4dfe0] hover:border-[#e11d48] hover:text-white disabled:opacity-45 transition-colors cursor-pointer whitespace-nowrap"
-                          >
-                            <FileDown className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                            <span>Save .MP4</span>
-                          </button>
-                        )
-                      )}
-                      {isActive ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void cancelOfflineDownload(rec.id);
-                            onShowToast?.('Download cancelled');
-                          }}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 text-xs font-medium text-[#e4dfe0] hover:border-[#e11d48] hover:text-white cursor-pointer"
-                        >
-                          <X className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Cancel</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void deleteOfflineDownload(rec.id);
-                            onShowToast?.(`Removed offline copy of ${rec.title}`);
-                          }}
-                          aria-label={`Delete offline copy of ${rec.title}`}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs font-medium text-[#d4ced0] hover:border-[#e11d48] hover:text-white cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Delete</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="py-20 text-center">
-              <h3 className="font-display text-xl xl:text-2xl font-bold text-white">
-                No offline downloads yet
-              </h3>
-              <p className="mt-2 max-w-md mx-auto text-xs xl:text-sm text-[#9e989a]">
-                Open any movie, series, or anime and click &ldquo;Save offline&rdquo; to watch without
-                internet, or use &ldquo;Download .MP4&rdquo; to save files directly to your device.
-              </p>
-              <button
-                type="button"
-                onClick={onBrowseTitles}
-                className="mt-5 inline-flex min-h-[44px] items-center rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer"
-              >
-                Explore titles
-              </button>
-            </div>
-          )}
-        </div>
+        <DownloadManagerView
+          downloads={offlineDownloads}
+          storageEstimate={storageEstimate}
+          onPlayOffline={onPlayOffline}
+          onBrowseTitles={onBrowseTitles}
+          onShowToast={onShowToast}
+        />
       ) : (
         <>
           {/* Section Header + Delete All / Select to Delete Controls */}

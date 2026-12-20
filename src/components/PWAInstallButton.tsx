@@ -111,17 +111,30 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'b
   );
 };
 
-export const OfflineIndicator: React.FC = () => {
+interface OfflineIndicatorProps {
+  onOpenDownloads?: () => void;
+}
+
+export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({ onOpenDownloads }) => {
   const isOnline = useOnlineStatus();
   if (isOnline) return null;
 
   return (
     <div
       role="status"
-      className="fixed bottom-20 md:bottom-4 right-4 z-50 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-[#1a1510]/95 px-3.5 py-2 text-xs font-medium text-amber-200 shadow-2xl backdrop-blur-md"
+      className="fixed bottom-20 md:bottom-4 right-4 z-50 flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-[#1a1510]/96 px-3.5 py-2 text-xs font-medium text-amber-200 shadow-2xl"
     >
-      <WifiOff className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-      <span>Offline mode · Library saved locally</span>
+      <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+      <span>Offline mode</span>
+      {onOpenDownloads && (
+        <button
+          type="button"
+          onClick={onOpenDownloads}
+          className="min-h-[30px] rounded-lg bg-[#e11d48] px-2.5 text-[11px] font-semibold text-white hover:bg-[#be123c] transition-colors whitespace-nowrap cursor-pointer"
+        >
+          Open Downloads
+        </button>
+      )}
     </div>
   );
 };

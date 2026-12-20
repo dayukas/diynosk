@@ -162,13 +162,13 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net|images\.witanime\.site)\/.*/i,
+              urlPattern: /^https:\/\/(?:image\.tmdb\.org|s4\.anilist\.co|cdn\.myanimelist\.net|images\.witanime\.site|artworks\.thetvdb\.com)\/.*/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'media-artwork-cache',
                 expiration: {
-                  maxEntries: 250,
-                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                  maxEntries: 350,
+                  maxAgeSeconds: 60 * 60 * 24 * 14,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

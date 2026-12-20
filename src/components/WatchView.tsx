@@ -107,11 +107,15 @@ import {
   buildOfflineDownloadId,
   cancelOfflineDownload,
   loadOfflinePlaybackResource,
+  probeStreamOfflineQualities,
+  resumeOfflineDownload,
   startOfflineDownload,
   useOfflineDownloads,
   type OfflinePlaybackResource,
+  type OfflineQualityOption,
 } from '../services/offlineDownloads';
 import { DirectVideoPlayer, type DirectQualityMirrorOption } from './DirectVideoPlayer';
+import { OfflineDownloadModal } from './OfflineDownloadModal';
 
 function formatSrtTimestamp(rawSec: number): string {
   const totalMs = Math.max(0, Math.round(rawSec * 1000));
@@ -345,6 +349,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const arabicTokenRetryKeyRef = useRef('');
   const [downloadPanelOpen, setDownloadPanelOpen] = useState(false);
   const [resolvingDownload, setResolvingDownload] = useState(false);
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [downloadQualityLoading, setDownloadQualityLoading] = useState(false);
+  const [downloadQualityError, setDownloadQualityError] = useState('');
+  const [downloadQualityOptions, setDownloadQualityOptions] = useState<OfflineQualityOption[]>([]);
+  const downloadProbeAbortRef = useRef<AbortController | null>(null);
   const [mp4Downloading, setMp4Downloading] = useState(false);
   const [mp4ProgressPercent, setMp4ProgressPercent] = useState(0);
   const mp4AbortRef = useRef<AbortController | null>(null);
@@ -1748,14 +1757,15 @@ export const WatchView: React.FC<WatchViewProps> = ({
     };
   }, [arSelectedTrackId, allArTracks, effectiveSubDurationSec]);
 
-  // High-frequency local ticker while subtitles are active
+  // Lightweight local ticker only while subtitles are actively playing or sync panel is open
   useEffect(() => {
     if (!arSubEnabled || arCues.length === 0) return;
+    if (!subPlaying && !arSubPanelOpen) return;
     const id = window.setInterval(() => {
       setSubClockTick((n) => (n + 1) % 100000);
-    }, 150);
+    }, 250);
     return () => window.clearInterval(id);
-  }, [arSubEnabled, arCues.length]);
+  }, [arSubEnabled, arCues.length, subPlaying, arSubPanelOpen]);
 
   const currentVideoTimeForSub = useMemo(() => {
     void subClockTick;
@@ -2728,56 +2738,166 @@ export const WatchView: React.FC<WatchViewProps> = ({
     onShowToast,
   ]);
 
-  const handleStartOfflineDownload = useCallback(async () => {
+  const handleConfirmOfflineDownload = useCallback(
+    async (option: OfflineQualityOption) => {
+      setDownloadModalOpen(false);
+      setDownloadPanelOpen(false);
+      onShowToast(`Saving ${option.label} inside DIYNOSK…`);
+      try {
+        await startOfflineDownload({
+          watchIdentity,
+          title: currentTitle.title,
+          kind: currentTitle.kind,
+          format: currentTitle.format,
+          season: currentTitle.season,
+          episode: currentTitle.episode,
+          episodeLabel,
+          poster: currentTitle.poster,
+          year: currentTitle.year,
+          genres: currentTitle.genres,
+          streamUrl: option.streamUrl,
+          preferredTrack: audioTrack,
+          quality: option.label,
+          preferredHeight: option.height || undefined,
+          selectedVariantUrl: option.selectedVariantUrl,
+          sourceLabel: option.sourceLabel,
+          durationSeconds: currentTitle.durationSeconds,
+          subtitleCues: arCues.length ? arCues : undefined,
+        });
+        onShowToast(`Saved ${currentTitle.title} (${option.label}) for offline viewing`);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          onShowToast(err?.message || 'Offline download failed.');
+        }
+      }
+    },
+    [watchIdentity, currentTitle, episodeLabel, audioTrack, arCues, onShowToast]
+  );
+
+  const handleOpenOfflineQualityPicker = useCallback(async () => {
     if (currentOfflineRecord?.status === 'downloading') {
       void cancelOfflineDownload(currentOfflineId);
       onShowToast('Offline download cancelled');
       return;
     }
-
-    const target = await resolveDownloadableTarget(false);
-    if (!target) {
-      onShowToast('No direct stream available for offline caching on this title.');
+    if (currentOfflineRecord?.status === 'paused' && currentOfflineRecord.streamUrl) {
+      void resumeOfflineDownload(currentOfflineId).catch((err: any) => {
+        if (err?.name !== 'AbortError') {
+          onShowToast(err?.message || 'Could not resume offline download.');
+        }
+      });
+      onShowToast(`Resuming ${currentTitle.title}`);
       return;
     }
 
-    onShowToast(`Saving offline (${target.quality || 'HD'})…`);
+    downloadProbeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    downloadProbeAbortRef.current = ctrl;
+
+    setDownloadModalOpen(true);
+    setDownloadQualityLoading(true);
+    setDownloadQualityError('');
+    setDownloadQualityOptions([]);
+
     try {
-      await startOfflineDownload({
-        watchIdentity,
-        title: currentTitle.title,
-        kind: currentTitle.kind,
-        format: currentTitle.format,
-        season: currentTitle.season,
-        episode: currentTitle.episode,
-        episodeLabel,
-        poster: currentTitle.poster,
-        year: currentTitle.year,
-        genres: currentTitle.genres,
-        streamUrl: target.url,
-        preferredTrack: audioTrack,
-        quality: target.quality || 'HD',
-        sourceLabel: target.label || 'Direct Stream',
-        durationSeconds: currentTitle.durationSeconds,
-        subtitleCues: arCues.length ? arCues : undefined,
-      });
-      onShowToast(`Saved ${currentTitle.title} for offline viewing`);
-    } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        onShowToast(err?.message || 'Offline download failed.');
+      const candidateUrls = new Map<string, { url: string; label: string; quality?: string }>();
+      if (effectiveInfo.mediaType === 'video' && effectiveInfo.url) {
+        candidateUrls.set(effectiveInfo.url, {
+          url: effectiveInfo.url,
+          label: effectiveInfo.label || 'Active Stream',
+          quality: effectiveInfo.label,
+        });
       }
+      for (const m of [...arabicMirrors, ...witanimeMirrors]) {
+        if (m.mediaType === 'video' && m.url && !candidateUrls.has(m.url)) {
+          candidateUrls.set(m.url, {
+            url: m.url,
+            label: m.label || 'Mirror',
+            quality: m.quality,
+          });
+        }
+      }
+
+      if (candidateUrls.size === 0) {
+        const target = await resolveDownloadableTarget(false);
+        if (target?.url) {
+          candidateUrls.set(target.url, {
+            url: target.url,
+            label: target.label || 'Direct Stream',
+            quality: target.quality,
+          });
+        }
+      }
+
+      if (ctrl.signal.aborted) return;
+
+      if (candidateUrls.size === 0) {
+        setDownloadQualityError('No downloadable stream found for this title yet. Try another server.');
+        setDownloadQualityLoading(false);
+        return;
+      }
+
+      const probes = await Promise.all(
+        [...candidateUrls.values()].slice(0, 4).map((cand) =>
+          probeStreamOfflineQualities({
+            streamUrl: cand.url,
+            sourceLabel: cand.label,
+            qualityHint: cand.quality,
+            durationSeconds: currentTitle.durationSeconds,
+            signal: ctrl.signal,
+          }).catch(() => [])
+        )
+      );
+
+      if (ctrl.signal.aborted) return;
+
+      const merged: OfflineQualityOption[] = [];
+      const seenKeys = new Set<string>();
+      for (const list of probes) {
+        for (const opt of list) {
+          const dedupeKey = `${opt.height || opt.label}:${opt.isHls ? 'hls' : 'mp4'}`;
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+          merged.push(opt);
+        }
+      }
+
+      merged.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
+
+      if (!merged.length) {
+        const first = [...candidateUrls.values()][0];
+        merged.push({
+          id: `fallback:${encodeURIComponent(first.label)}`,
+          label: first.quality || 'HD',
+          sublabel: 'Best available quality',
+          height: Number((String(first.quality || '').match(/(\d{3,4})p/i) || [])[1] || 0),
+          bandwidth: 0,
+          streamUrl: first.url,
+          sourceLabel: first.label,
+          isHls: /\.m3u8|fmt=hls/i.test(first.url),
+        });
+      }
+
+      setDownloadQualityOptions(merged);
+    } catch (err: any) {
+      if (!ctrl.signal.aborted) {
+        setDownloadQualityError(err?.message || 'Could not inspect stream qualities.');
+      }
+    } finally {
+      if (!ctrl.signal.aborted) setDownloadQualityLoading(false);
     }
   }, [
     currentOfflineRecord,
     currentOfflineId,
+    effectiveInfo,
+    arabicMirrors,
+    witanimeMirrors,
     resolveDownloadableTarget,
-    watchIdentity,
-    currentTitle,
-    episodeLabel,
-    audioTrack,
-    arCues,
+    currentTitle.durationSeconds,
     onShowToast,
   ]);
+
+  const handleStartOfflineDownload = handleOpenOfflineQualityPicker;
 
   const handleDownloadArabicSrt = useCallback(() => {
     if (!arCues.length) {
@@ -4146,14 +4266,6 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     void cancelOfflineDownload(currentOfflineId);
                     onShowToast('Offline download cancelled');
                   }}
-                  onDownloadMp4={() => void handleStartMp4Download()}
-                  mp4Downloading={mp4Downloading}
-                  mp4ProgressPercent={mp4ProgressPercent}
-                  onCancelMp4={() => {
-                    mp4AbortRef.current?.abort();
-                    setMp4Downloading(false);
-                    onShowToast('MP4 download cancelled');
-                  }}
                   arSubEnabled={arSubEnabled}
                   activeServerLabel={effectiveInfo.label}
                   playerPrefs={playerPrefs}
@@ -4696,7 +4808,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     className={`inline-flex min-h-[44px] lg:h-[40px] xl:h-[44px] items-center gap-1.5 rounded-xl border px-3 text-xs xl:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
                       downloadPanelOpen
                         ? 'border-[#e11d48] bg-[#e11d48] text-white'
-                        : mp4Downloading || currentOfflineRecord?.status === 'downloading'
+                        : mp4Downloading ||
+                            currentOfflineRecord?.status === 'downloading' ||
+                            currentOfflineRecord?.status === 'paused'
                           ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
                           : currentOfflineRecord?.status === 'completed'
                             ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
@@ -4715,7 +4829,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         ? `MP4 ${mp4ProgressPercent}%`
                         : currentOfflineRecord?.status === 'downloading'
                           ? `Offline ${currentOfflineRecord.progressPercent}%`
-                          : 'Download'}
+                          : currentOfflineRecord?.status === 'paused'
+                            ? `Paused ${currentOfflineRecord.progressPercent}%`
+                            : 'Download'}
                     </span>
                     <ChevronDown className={`h-3 w-3 transition-transform ${downloadPanelOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
                   </button>
@@ -4748,11 +4864,46 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   <button
                     type="button"
                     disabled={resolvingDownload}
-                    onClick={() => void handleStartMp4Download()}
+                    onClick={() => void handleOpenOfflineQualityPicker()}
                     className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 tabular-nums ${
-                      mp4Downloading
+                      currentOfflineRecord?.status === 'downloading'
                         ? 'border border-amber-400/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                        : 'bg-[#e11d48] text-white hover:bg-[#be123c]'
+                        : currentOfflineRecord?.status === 'completed'
+                          ? 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                          : 'bg-[#e11d48] text-white hover:bg-[#be123c]'
+                    }`}
+                  >
+                    {currentOfflineRecord?.status === 'downloading' ? (
+                      <>
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Cancel Offline ({currentOfflineRecord.progressPercent}%)</span>
+                      </>
+                    ) : currentOfflineRecord?.status === 'paused' ? (
+                      <>
+                        <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        <span>Resume Offline ({currentOfflineRecord.progressPercent}%)</span>
+                      </>
+                    ) : currentOfflineRecord?.status === 'completed' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Saved in DIYNOSK ({currentOfflineRecord.quality})</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{resolvingDownload ? 'Finding qualities…' : 'Download inside DIYNOSK'}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={resolvingDownload}
+                    onClick={() => void handleStartMp4Download()}
+                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 tabular-nums ${
+                      mp4Downloading
+                        ? 'border-amber-400/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                        : 'border-white/15 bg-white/[0.06] text-[#d4ced0] hover:border-white/30 hover:text-white'
                     }`}
                   >
                     {mp4Downloading ? (
@@ -4763,37 +4914,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     ) : (
                       <>
                         <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{resolvingDownload ? 'Finding MP4 stream…' : 'Save .MP4 to Device'}</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={resolvingDownload}
-                    onClick={() => void handleStartOfflineDownload()}
-                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 tabular-nums ${
-                      currentOfflineRecord?.status === 'downloading'
-                        ? 'border-amber-400/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                        : currentOfflineRecord?.status === 'completed'
-                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                          : 'border-white/15 bg-white/[0.06] text-white hover:border-[#e11d48]'
-                    }`}
-                  >
-                    {currentOfflineRecord?.status === 'downloading' ? (
-                      <>
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Cancel Offline ({currentOfflineRecord.progressPercent}%)</span>
-                      </>
-                    ) : currentOfflineRecord?.status === 'completed' ? (
-                      <>
-                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Saved Offline ({currentOfflineRecord.quality})</span>
-                      </>
-                    ) : (
-                      <>
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Save Offline (In-App)</span>
+                        <span>Export .MP4</span>
                       </>
                     )}
                   </button>
@@ -5792,6 +5913,26 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </div>
         </aside>
       </div>
+
+      <OfflineDownloadModal
+        open={downloadModalOpen}
+        title={currentTitle.title}
+        episodeLabel={episodeLabel}
+        audioTrack={audioTrack}
+        isAnime={currentTitle.kind === 'Anime'}
+        loading={downloadQualityLoading}
+        error={downloadQualityError}
+        options={downloadQualityOptions}
+        alreadySavedQuality={
+          currentOfflineRecord?.status === 'completed' ? currentOfflineRecord.quality : undefined
+        }
+        onSelect={(opt) => void handleConfirmOfflineDownload(opt)}
+        onExportMp4={() => void handleStartMp4Download()}
+        onClose={() => {
+          downloadProbeAbortRef.current?.abort();
+          setDownloadModalOpen(false);
+        }}
+      />
     </section>
   );
 };
