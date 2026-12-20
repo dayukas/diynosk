@@ -84,8 +84,14 @@ app.use((req, res, next) => {
     if (req.method === 'OPTIONS') {
       res.setHeader(
         'Access-Control-Allow-Headers',
-        raw.startsWith('/api/media/proxy') ? 'Range, Content-Type' : 'Content-Type'
+        raw.startsWith('/api/media/proxy') ? 'Range, If-Range, Content-Type' : 'Content-Type'
       );
+      if (raw.startsWith('/api/media/proxy')) {
+        res.setHeader(
+          'Access-Control-Expose-Headers',
+          'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified'
+        );
+      }
       res.status(204).end();
       return;
     }
@@ -213,7 +219,11 @@ app.all('/api/media/proxy', async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Range');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, If-Range');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified'
+    );
     res.status(204).end();
     return;
   }

@@ -51,6 +51,8 @@ interface DirectVideoPlayerProps {
   isTvMode?: boolean;
   isOfflinePlayback?: boolean;
   offlineFormat?: 'mp4' | 'hls';
+  offlineDecryptEntry?: (virtualPath: string) => Promise<ArrayBuffer | null>;
+  offlineAttachToVideo?: (video: HTMLVideoElement) => () => void;
   initialResumeSeconds: number;
   skipSegments: SkipSegment[];
   isFilmMode: boolean;
@@ -98,7 +100,9 @@ function loadSavedPlaybackRate(): number {
   return 1;
 }
 
-function createOfflineCacheHlsLoader() {
+function createOfflineCacheHlsLoader(
+  decryptEntry?: (virtualPath: string) => Promise<ArrayBuffer | null>
+) {
   const BaseLoader = Hls.DefaultConfig.loader;
   return class OfflineCacheLoader extends BaseLoader {
     load(
@@ -112,13 +116,58 @@ function createOfflineCacheHlsLoader() {
       } catch {
         // use raw context.url
       }
-      if (!targetPath.startsWith('/offline-media/') || typeof caches === 'undefined') {
+      if (!targetPath.startsWith('/offline-media/')) {
         super.load(context, config, callbacks);
         return;
       }
 
       this.context = context;
       this.stats.loading.start = performance.now();
+      const isBinary = context.responseType === 'arraybuffer';
+
+      const finishSuccess = (data: ArrayBuffer | string) => {
+        if (this.stats.aborted) return;
+        const size = isBinary ? (data as ArrayBuffer).byteLength : (data as string).length;
+        this.stats.loaded = size;
+        this.stats.total = size;
+        this.stats.loading.first = performance.now();
+        this.stats.loading.end = performance.now();
+        callbacks.onSuccess({ url: context.url, data }, this.stats, context, null);
+      };
+
+      if (decryptEntry) {
+        decryptEntry(targetPath)
+          .then((buf) => {
+            if (this.stats.aborted) return;
+            if (!buf || buf.byteLength === 0) {
+              callbacks.onError(
+                { code: 404, text: 'Encrypted offline segment missing' },
+                context,
+                null,
+                this.stats
+              );
+              return;
+            }
+            const data = isBinary ? buf : new TextDecoder('utf-8').decode(buf);
+            finishSuccess(data);
+          })
+          .catch(() => {
+            if (!this.stats.aborted) {
+              callbacks.onError(
+                { code: 500, text: 'Failed to decrypt offline segment' },
+                context,
+                null,
+                this.stats
+              );
+            }
+          });
+        return;
+      }
+
+      if (typeof caches === 'undefined') {
+        callbacks.onError({ code: 404, text: 'Offline cache unavailable' }, context, null, this.stats);
+        return;
+      }
 
       caches
         .open(OFFLINE_CACHE_NAME)
@@ -129,17 +178,8 @@ function createOfflineCacheHlsLoader() {
             callbacks.onError({ code: 404, text: 'Offline segment missing' }, context, null, this.stats);
             return;
           }
-          const isBinary = context.responseType === 'arraybuffer';
           const data = isBinary ? await res.arrayBuffer() : await res.text();
-          if (this.stats.aborted) return;
-          const size = isBinary
-            ? (data as ArrayBuffer).byteLength
-            : (data as string).length;
-          this.stats.loaded = size;
-          this.stats.total = size;
-          this.stats.loading.first = performance.now();
-          this.stats.loading.end = performance.now();
-          callbacks.onSuccess({ url: context.url, data }, this.stats, context, null);
+          finishSuccess(data);
         })
         .catch(() => {
           if (!this.stats.aborted) {
@@ -156,6 +196,8 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
   isTvMode = false,
   isOfflinePlayback = false,
   offlineFormat,
+  offlineDecryptEntry,
+  offlineAttachToVideo,
   initialResumeSeconds,
   skipSegments,
   isFilmMode,
@@ -323,7 +365,7 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         lowLatencyMode: false,
       };
       if (isOfflinePlayback && offlineFormat === 'hls') {
-        config.loader = createOfflineCacheHlsLoader();
+        config.loader = createOfflineCacheHlsLoader(offlineDecryptEntry);
       } else if (useProxiedHlsFallback) {
         config.xhrSetup = (xhr, url) => {
           const proxied = buildProxiedMediaUrl(url);
@@ -377,6 +419,21 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
       };
     }
 
+    // Managed chunked MediaSource attach for large encrypted offline fMP4 videos
+    if (isOfflinePlayback && offlineFormat !== 'hls' && offlineAttachToVideo) {
+      const detach = offlineAttachToVideo(vid);
+      return () => {
+        detach();
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {
+          // ignore media element cleanup errors
+        }
+      };
+    }
+
     vid.src = !isOfflinePlayback && useProxiedMp4Fallback ? buildProxiedMediaUrl(src) : src;
     vid.load();
     return () => {
@@ -384,8 +441,26 @@ export const DirectVideoPlayer: React.FC<DirectVideoPlayerProps> = ({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      if (isOfflinePlayback) {
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {
+          // ignore cleanup error
+        }
+      }
     };
-  }, [src, streamKey, isOfflinePlayback, offlineFormat, useProxiedHlsFallback, useProxiedMp4Fallback]);
+  }, [
+    src,
+    streamKey,
+    isOfflinePlayback,
+    offlineFormat,
+    offlineDecryptEntry,
+    offlineAttachToVideo,
+    useProxiedHlsFallback,
+    useProxiedMp4Fallback,
+  ]);
 
   // Apply playbackRate & mute/volume consistently
   useEffect(() => {

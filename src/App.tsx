@@ -107,7 +107,7 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { useSpatialNavigation } from './hooks/useSpatialNavigation';
 import type { AdvancedSearchValues } from './components/AdvancedSearchModal';
 import type { LegalPageKind } from './components/LegalView';
-import type { OfflineVideoRecord } from './services/offlineDownloads';
+import { setOfflineKeyScope, type OfflineVideoRecord } from './services/offlineDownloads';
 
 const AdvancedSearchModal = lazy(() =>
   import('./components/AdvancedSearchModal').then((m) => ({ default: m.AdvancedSearchModal }))
@@ -1424,6 +1424,7 @@ export default function App() {
             });
 
           unsub = fb.observeAuth((nextUser) => {
+            setOfflineKeyScope(nextUser?.uid || 'device-local');
             setUser(nextUser);
             setAuthChecked(true);
             if (!nextUser) {
@@ -1826,10 +1827,12 @@ export default function App() {
           : rec.kind === 'Anime'
             ? 'AniList'
             : 'TMDB';
+      const rawId = idParts.slice(2).join(':') || rec.title;
       const fallbackItem: MediaItem = {
-        id: idParts.slice(2).join(':') || rec.title,
-        apiId: source === 'TMDB' ? idParts.slice(2).join(':') : '',
-        anilistId: source === 'AniList' ? idParts.slice(2).join(':') : '',
+        id: rawId,
+        apiId: source === 'TMDB' ? rawId : '',
+        anilistId: source === 'AniList' ? rawId : '',
+        ...(source === 'WitAnime' ? { witanimeSlug: rawId } : {}),
         title: rec.title,
         kind: rec.kind,
         source,

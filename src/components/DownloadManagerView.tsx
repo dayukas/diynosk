@@ -5,10 +5,12 @@ import {
   Download,
   FileDown,
   HardDrive,
+  Lock,
   Pause,
   Play,
   RotateCcw,
   Trash2,
+  Upload,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -16,10 +18,14 @@ import {
   cancelOfflineDownload,
   clearAllOfflineDownloads,
   computeStorageBreakdown,
+  CONTAINER_EXTENSION,
   deleteOfflineDownload,
+  exportVaultAsContainerFile,
   formatBytesCompact,
   formatEtaCompact,
   formatSpeedCompact,
+  importContainerFileIntoVault,
+  listOfflineDownloads,
   offlineCacheBasePath,
   pauseAllOfflineDownloads,
   pauseOfflineDownload,
@@ -74,7 +80,10 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
   const [filter, setFilter] = useState<ManagerFilter>('all');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [exportingMp4Id, setExportingMp4Id] = useState<{ id: string; percent: number } | null>(null);
+  const [exportingContainerId, setExportingContainerId] = useState<{ id: string; percent: number } | null>(null);
+  const [importingContainer, setImportingContainer] = useState(false);
   const mp4ExportAbortRef = useRef<AbortController | null>(null);
+  const containerImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!confirmClearAll) return;
@@ -174,6 +183,42 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
       });
   };
 
+  const handleExportContainer = (rec: OfflineVideoRecord) => {
+    setExportingContainerId({ id: rec.id, percent: 5 });
+    void exportVaultAsContainerFile(rec, {
+      onProgress: (pct) => setExportingContainerId({ id: rec.id, percent: pct }),
+    })
+      .then(({ filename }) => {
+        setExportingContainerId(null);
+        onShowToast?.(`Saved encrypted ${filename}`);
+      })
+      .catch((err: any) => {
+        setExportingContainerId(null);
+        if (err?.name !== 'AbortError') {
+          onShowToast?.(err?.message || `Could not export ${CONTAINER_EXTENSION} file.`);
+        }
+      });
+  };
+
+  const handleImportContainerFile = (file: File | undefined) => {
+    if (!file) return;
+    setImportingContainer(true);
+    void importContainerFileIntoVault(file)
+      .then(async (rec) => {
+        await listOfflineDownloads();
+        onShowToast?.(`Imported "${rec.title}" (${CONTAINER_EXTENSION})`);
+      })
+      .catch((err: any) => {
+        onShowToast?.(err?.message || `Could not import ${CONTAINER_EXTENSION} file.`);
+      })
+      .finally(() => {
+        setImportingContainer(false);
+        if (containerImportInputRef.current) {
+          containerImportInputRef.current.value = '';
+        }
+      });
+  };
+
   return (
     <div className="mt-7 space-y-5">
       {/* Header & Global Queue Controls */}
@@ -188,6 +233,23 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={containerImportInputRef}
+            type="file"
+            accept={`${CONTAINER_EXTENSION},application/octet-stream`}
+            className="hidden"
+            onChange={(e) => handleImportContainerFile(e.target.files?.[0])}
+          />
+          <button
+            type="button"
+            disabled={importingContainer}
+            onClick={() => containerImportInputRef.current?.click()}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 text-xs font-semibold text-[#e4dfe0] hover:border-white/30 hover:text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+            <span>{importingContainer ? 'Importing…' : `Import ${CONTAINER_EXTENSION}`}</span>
+          </button>
+
           {summary.activeCount > 0 && (
             <button
               type="button"
@@ -479,14 +541,24 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
                     )}
 
                     {isDone && (
-                      <p className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-300">
+                      <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-emerald-300">
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span>
-                          Ready offline
-                          {rec.subtitleCues?.length
-                            ? ` · ${rec.subtitleCues.length} Arabic sub lines cached`
-                            : ''}
-                        </span>
+                        <span>Ready offline</span>
+                        {rec.encrypted ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-200/90 tabular-nums">
+                            <Lock className="h-3 w-3" aria-hidden="true" />
+                            <span>
+                              DIYNV1{rec.chunkCount ? ` · ${rec.chunkCount} chunks` : ''}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-amber-300/90">Legacy cache</span>
+                        )}
+                        {rec.subtitleCues?.length ? (
+                          <span className="text-[11px] text-emerald-200/80">
+                            · {rec.subtitleCues.length} sub lines
+                          </span>
+                        ) : null}
                       </p>
                     )}
                   </div>
@@ -592,6 +664,22 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
                           <span>Play offline</span>
                         </button>
                       )}
+                      {rec.encrypted && (
+                        <button
+                          type="button"
+                          disabled={Boolean(exportingContainerId)}
+                          onClick={() => handleExportContainer(rec)}
+                          title={`Save encrypted ${CONTAINER_EXTENSION} backup container`}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-200 hover:border-emerald-400/60 hover:text-white disabled:opacity-45 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                        >
+                          <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {exportingContainerId?.id === rec.id
+                              ? `${exportingContainerId.percent}%`
+                              : `Save ${CONTAINER_EXTENSION}`}
+                          </span>
+                        </button>
+                      )}
                       {exportingMp4Id?.id === rec.id ? (
                         <button
                           type="button"
@@ -610,7 +698,7 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
                           type="button"
                           disabled={Boolean(exportingMp4Id)}
                           onClick={() => handleExportMp4(rec)}
-                          title="Export offline copy as .MP4 file"
+                          title="Export offline copy as standard playable .MP4 file"
                           className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs font-semibold text-[#e4dfe0] hover:border-[#e11d48] hover:text-white disabled:opacity-45 transition-colors cursor-pointer whitespace-nowrap"
                         >
                           <FileDown className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />

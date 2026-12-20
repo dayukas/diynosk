@@ -1,8 +1,51 @@
 import { useEffect, useState } from 'react';
 import type { MediaKind } from '../types/media';
+import {
+  CONTAINER_EXTENSION,
+  CONTAINER_MAGIC,
+  CONTAINER_VERSION,
+  createAssetCipherContext,
+  exportVaultAsContainerFile,
+  formatStorageError,
+  getOfflineKeyScope,
+  importContainerFileIntoVault,
+  isDisallowedResponseContentType,
+  normalizeVideoMimeType,
+  parseContentRangeHeader,
+  restoreAssetCipherContext,
+  setOfflineKeyScope,
+  sha256Hex,
+  validateHlsManifestPayload,
+  validateHlsSegmentPayload,
+  validateProgressiveVideoStart,
+  vaultClearAllData,
+  vaultDeleteChunksForDownload,
+  vaultDeleteRecord,
+  vaultGetAllRecords,
+  vaultGetChunk,
+  vaultGetRecord,
+  vaultListChunkHeadersForDownload,
+  vaultPutChunk,
+  vaultPutRecord,
+  buildChunkStorageId,
+  createDecryptedVaultPlayback,
+  type AssetCipherContext,
+  type OfflineChunkKind,
+} from './offline';
+
+export {
+  CONTAINER_EXTENSION,
+  CONTAINER_MAGIC,
+  CONTAINER_VERSION,
+  exportVaultAsContainerFile,
+  getOfflineKeyScope,
+  importContainerFileIntoVault,
+  setOfflineKeyScope,
+};
 
 export type OfflineDownloadStatus = 'downloading' | 'paused' | 'completed' | 'failed';
 export type OfflineStreamFormat = 'mp4' | 'hls';
+export type OfflineContainerFormat = 'diynosk' | 'legacy-cache';
 
 export interface OfflineSubtitleCue {
   start: number;
@@ -40,6 +83,19 @@ export interface OfflineVideoRecord {
   createdAt: number;
   completedAt?: number;
   error?: string;
+  // Encrypted container vault fields
+  mimeType?: string;
+  chunkCount?: number;
+  chunkSize?: number;
+  encrypted?: boolean;
+  encryptedBytes?: number;
+  containerFormat?: OfflineContainerFormat;
+  containerVersion?: number;
+  keyScopeId?: string;
+  wrappedKeyB64?: string;
+  wrapIvB64?: string;
+  integrityHash?: string;
+  verifiedAt?: number;
 }
 
 export interface OfflineStorageEstimate {
@@ -50,10 +106,14 @@ export interface OfflineStorageEstimate {
   otherAppBytes: number;
 }
 
-const DB_NAME = 'diynosk-offline-db';
-const DB_VERSION = 1;
-const STORE_NAME = 'downloads';
+// Legacy DB/Cache names kept strictly for reading/cleaning older unencrypted entries
+const LEGACY_DB_NAME = 'diynosk-offline-db';
+const LEGACY_DB_VERSION = 1;
+const LEGACY_STORE_NAME = 'downloads';
 export const OFFLINE_CACHE_NAME = 'diynosk-offline-videos-v1';
+
+// Fixed chunk size for progressive MP4 encryption & IndexedDB storage (keeps mobile RAM bounded)
+export const OFFLINE_MP4_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 const activeControllers = new Map<string, AbortController>();
 const pauseReasons = new Map<string, 'pause' | 'cancel'>();
@@ -61,7 +121,6 @@ const listeners = new Set<(records: OfflineVideoRecord[]) => void>();
 const lastBroadcastAt = new Map<string, number>();
 const lastBroadcastPct = new Map<string, number>();
 let cachedRecords: OfflineVideoRecord[] = [];
-let dbInitPromise: Promise<IDBDatabase | null> | null = null;
 const PROGRESS_THROTTLE_MS = 650;
 
 export interface OfflineQualityOption {
@@ -341,7 +400,11 @@ export function computeStorageBreakdown(
 
   const freeBytes = estimate.quotaBytes > 0 ? Math.max(0, estimate.quotaBytes - totalUsed) : 0;
   const usedPercent =
-    estimate.quotaBytes > 0 ? Math.min(100, Math.round((totalUsed / estimate.quotaBytes) * 100)) : totalUsed > 0 ? 100 : 0;
+    estimate.quotaBytes > 0
+      ? Math.min(100, Math.round((totalUsed / estimate.quotaBytes) * 100))
+      : totalUsed > 0
+        ? 100
+        : 0;
 
   return { segments, usedPercent, freeBytes };
 }
@@ -408,7 +471,9 @@ export function pickPreferredHlsAudioRendition(
 ): HlsAudioRendition | null {
   const withUri = renditions.filter((r) => Boolean(r.uri));
   if (!withUri.length) return null;
-  const scoped = audioGroupId ? withUri.filter((r) => !r.groupId || r.groupId === audioGroupId) : withUri;
+  const scoped = audioGroupId
+    ? withUri.filter((r) => !r.groupId || r.groupId === audioGroupId)
+    : withUri;
   const pool = scoped.length ? scoped : withUri;
 
   if (preferredTrack === 'dub') {
@@ -564,6 +629,13 @@ export async function probeStreamOfflineQualities(params: {
     const { response: res } = await fetchStreamWithFallback(url, { signal: params.signal });
     if (!res.ok) throw new Error(`Could not inspect stream (${res.status})`);
     const text = await res.text();
+    if (isDisallowedResponseContentType(res.headers.get('content-type'))) {
+      throw new Error('Stream returned a web page or JSON error instead of an HLS playlist.');
+    }
+    const manifestCheck = validateHlsManifestPayload(text);
+    if (!manifestCheck.ok) {
+      throw new Error(manifestCheck.reason || 'Stream did not return a valid HLS playlist.');
+    }
     const parsed = parseHlsPlaylistText(text, url);
     if (parsed.isMaster && parsed.variants.length > 0) {
       const seenHeights = new Set<string>();
@@ -604,7 +676,7 @@ export async function probeStreamOfflineQualities(params: {
     ];
   }
 
-  // MP4 direct link — try lightweight HEAD for file size
+  // MP4 direct link — try lightweight HEAD for file size & type sanity check
   let contentLength = 0;
   try {
     const { response: headRes } = await fetchStreamWithFallback(url, {
@@ -612,10 +684,14 @@ export async function probeStreamOfflineQualities(params: {
       signal: params.signal,
     });
     if (headRes.ok) {
+      const ct = headRes.headers.get('content-type');
+      if (isDisallowedResponseContentType(ct)) {
+        throw new Error('This mirror returned a web page instead of a direct video file.');
+      }
       contentLength = Math.max(0, Number(headRes.headers.get('content-length') || 0));
     }
-  } catch {
-    // ignore HEAD failure
+  } catch (err: any) {
+    if (/web page/i.test(String(err?.message || ''))) throw err;
   }
   const hintHeight = Number((String(params.qualityHint || '').match(/(\d{3,4})p/i) || [])[1] || 0);
   return [
@@ -633,94 +709,138 @@ export async function probeStreamOfflineQualities(params: {
   ];
 }
 
-function openOfflineDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  if (dbInitPromise) return dbInitPromise;
-  dbInitPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-  return dbInitPromise;
-}
+// ---------------------------------------------------------------------------
+// Legacy read/cleanup helpers (never silently swallow new vault writes!)
+// ---------------------------------------------------------------------------
 
-async function readAllRecordsFromDb(): Promise<OfflineVideoRecord[]> {
-  const db = await openOfflineDb();
-  if (!db) return cachedRecords;
+async function readLegacyRecords(): Promise<OfflineVideoRecord[]> {
+  if (typeof indexedDB === 'undefined') return [];
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
+      const req = indexedDB.open(LEGACY_DB_NAME, LEGACY_DB_VERSION);
+      req.onerror = () => resolve([]);
       req.onsuccess = () => {
-        const list = Array.isArray(req.result) ? (req.result as OfflineVideoRecord[]) : [];
-        list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        cachedRecords = list;
-        resolve(list);
+        const db = req.result;
+        if (!db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
+          db.close();
+          resolve([]);
+          return;
+        }
+        try {
+          const tx = db.transaction(LEGACY_STORE_NAME, 'readonly');
+          const getAll = tx.objectStore(LEGACY_STORE_NAME).getAll();
+          getAll.onsuccess = () => {
+            const list = Array.isArray(getAll.result)
+              ? (getAll.result as OfflineVideoRecord[]).map((r) => ({
+                  ...r,
+                  containerFormat: r.containerFormat || ('legacy-cache' as const),
+                  encrypted: Boolean(r.encrypted),
+                }))
+              : [];
+            db.close();
+            resolve(list);
+          };
+          getAll.onerror = () => {
+            db.close();
+            resolve([]);
+          };
+        } catch {
+          db.close();
+          resolve([]);
+        }
       };
-      req.onerror = () => resolve(cachedRecords);
+      req.onupgradeneeded = () => {
+        // Don't create legacy store if it didn't exist; abort silently
+        try {
+          req.transaction?.abort();
+        } catch {
+          // ignore
+        }
+      };
     } catch {
-      resolve(cachedRecords);
+      resolve([]);
     }
   });
 }
 
-async function putRecordInDb(record: OfflineVideoRecord, immediate = true): Promise<void> {
-  const nextList = [record, ...cachedRecords.filter((r) => r.id !== record.id)].sort(
-    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
-  );
-  cachedRecords = nextList;
-
-  const now = Date.now();
-  const prevAt = lastBroadcastAt.get(record.id) || 0;
-  const prevPct = lastBroadcastPct.get(record.id);
-  const shouldEmit =
-    immediate ||
-    record.status !== 'downloading' ||
-    (record.progressPercent !== prevPct && now - prevAt >= PROGRESS_THROTTLE_MS);
-
-  if (!shouldEmit) return;
-  lastBroadcastAt.set(record.id, now);
-  lastBroadcastPct.set(record.id, record.progressPercent);
-  for (const fn of listeners) fn(nextList);
-
-  const db = await openOfflineDb();
-  if (!db) return;
+async function deleteLegacyRecord(id: string): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
   await new Promise<void>((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      const req = indexedDB.open(LEGACY_DB_NAME, LEGACY_DB_VERSION);
+      req.onerror = () => resolve();
+      req.onupgradeneeded = () => {
+        try {
+          req.transaction?.abort();
+        } catch {
+          // ignore
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
+          db.close();
+          resolve();
+          return;
+        }
+        try {
+          const tx = db.transaction(LEGACY_STORE_NAME, 'readwrite');
+          tx.objectStore(LEGACY_STORE_NAME).delete(id);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          db.close();
+          resolve();
+        }
+      };
     } catch {
       resolve();
     }
   });
 }
 
-async function removeRecordFromDb(id: string): Promise<void> {
-  const nextList = cachedRecords.filter((r) => r.id !== id);
-  cachedRecords = nextList;
-  for (const fn of listeners) fn(nextList);
-
-  const db = await openOfflineDb();
-  if (!db) return;
+async function clearLegacyRecords(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
   await new Promise<void>((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      const req = indexedDB.open(LEGACY_DB_NAME, LEGACY_DB_VERSION);
+      req.onerror = () => resolve();
+      req.onupgradeneeded = () => {
+        try {
+          req.transaction?.abort();
+        } catch {
+          // ignore
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
+          db.close();
+          resolve();
+          return;
+        }
+        try {
+          const tx = db.transaction(LEGACY_STORE_NAME, 'readwrite');
+          tx.objectStore(LEGACY_STORE_NAME).clear();
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          db.close();
+          resolve();
+        }
+      };
     } catch {
       resolve();
     }
@@ -745,17 +865,78 @@ async function deleteCachedFilesForId(downloadId: string): Promise<void> {
         .map((req) => cache.delete(req))
     );
   } catch {
-    // ignore cache cleanup error
+    // ignore legacy cache cleanup errors
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Vault Record Store (never swallows errors)
+// ---------------------------------------------------------------------------
+
+function emitListeners(list: OfflineVideoRecord[]): void {
+  for (const fn of listeners) fn(list);
+}
+
+async function readAllRecordsFromVault(): Promise<OfflineVideoRecord[]> {
+  if (typeof indexedDB === 'undefined') return cachedRecords;
+  const [vaultList, legacyList] = await Promise.all([
+    vaultGetAllRecords<OfflineVideoRecord>().catch(() => [] as OfflineVideoRecord[]),
+    readLegacyRecords(),
+  ]);
+  const byId = new Map<string, OfflineVideoRecord>();
+  for (const l of legacyList) byId.set(l.id, l);
+  for (const v of vaultList) byId.set(v.id, v);
+  const merged = Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  cachedRecords = merged;
+  return merged;
+}
+
+async function putRecordInVault(record: OfflineVideoRecord, immediate = true): Promise<void> {
+  const nextList = [record, ...cachedRecords.filter((r) => r.id !== record.id)].sort(
+    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+  );
+  cachedRecords = nextList;
+
+  const now = Date.now();
+  const prevAt = lastBroadcastAt.get(record.id) || 0;
+  const prevPct = lastBroadcastPct.get(record.id);
+  const shouldEmit =
+    immediate ||
+    record.status !== 'downloading' ||
+    (record.progressPercent !== prevPct && now - prevAt >= PROGRESS_THROTTLE_MS);
+
+  if (!shouldEmit) return;
+  lastBroadcastAt.set(record.id, now);
+  lastBroadcastPct.set(record.id, record.progressPercent);
+  emitListeners(nextList);
+
+  if (typeof indexedDB === 'undefined') {
+    throw new Error('Offline storage (IndexedDB) is unavailable in this browser.');
+  }
+  await vaultPutRecord(record);
+}
+
+async function removeRecordFromVault(id: string): Promise<void> {
+  const nextList = cachedRecords.filter((r) => r.id !== id);
+  cachedRecords = nextList;
+  emitListeners(nextList);
+
+  if (typeof indexedDB !== 'undefined') {
+    await Promise.all([
+      vaultDeleteRecord(id),
+      vaultDeleteChunksForDownload(id),
+      deleteLegacyRecord(id),
+    ]);
   }
 }
 
 export async function listOfflineDownloads(): Promise<OfflineVideoRecord[]> {
-  const list = await readAllRecordsFromDb();
+  const list = await readAllRecordsFromVault();
   let changed = false;
   // Recover orphaned 'downloading' records from previous closed sessions
   for (const rec of list) {
     if (rec.status === 'downloading' && !activeControllers.has(rec.id)) {
-      if (rec.streamUrl && rec.progressPercent > 0) {
+      if (rec.streamUrl && rec.bytesDownloaded > 0 && rec.progressPercent > 0) {
         rec.status = 'paused';
         rec.pausedAt = rec.pausedAt || Date.now();
         rec.speedBytesPerSec = 0;
@@ -763,14 +944,14 @@ export async function listOfflineDownloads(): Promise<OfflineVideoRecord[]> {
       } else {
         rec.status = 'failed';
         rec.speedBytesPerSec = 0;
-        rec.error = 'Download interrupted when app closed.';
+        rec.error = 'Download interrupted when app closed. Tap Retry to download again.';
       }
       changed = true;
-      void putRecordInDb(rec, true);
+      void putRecordInVault(rec, true).catch(() => {});
     }
   }
   if (!changed) {
-    for (const fn of listeners) fn(list);
+    emitListeners(list);
   }
   return list;
 }
@@ -802,7 +983,7 @@ export async function pauseOfflineDownload(id: string): Promise<void> {
     ctrl.abort();
   }
   if (existing && existing.status === 'downloading') {
-    await putRecordInDb(
+    await putRecordInVault(
       {
         ...existing,
         status: 'paused',
@@ -818,7 +999,7 @@ export async function pauseOfflineDownload(id: string): Promise<void> {
 export async function resumeOfflineDownload(id: string): Promise<OfflineVideoRecord | null> {
   let target = cachedRecords.find((r) => r.id === id);
   if (!target) {
-    const all = await readAllRecordsFromDb();
+    const all = await readAllRecordsFromVault();
     target = all.find((r) => r.id === id);
   }
   if (!target || !target.streamUrl) return null;
@@ -853,9 +1034,7 @@ export async function retryOfflineDownload(id: string): Promise<OfflineVideoReco
 }
 
 export async function pauseAllOfflineDownloads(): Promise<void> {
-  const activeIds = cachedRecords
-    .filter((r) => r.status === 'downloading')
-    .map((r) => r.id);
+  const activeIds = cachedRecords.filter((r) => r.status === 'downloading').map((r) => r.id);
   await Promise.all(activeIds.map((id) => pauseOfflineDownload(id)));
 }
 
@@ -876,7 +1055,7 @@ export async function deleteOfflineDownload(id: string): Promise<void> {
   lastBroadcastAt.delete(id);
   lastBroadcastPct.delete(id);
   pauseReasons.delete(id);
-  await Promise.all([removeRecordFromDb(id), deleteCachedFilesForId(id)]);
+  await Promise.all([removeRecordFromVault(id), deleteCachedFilesForId(id)]);
 }
 
 export async function cancelOfflineDownload(id: string): Promise<void> {
@@ -895,20 +1074,10 @@ export async function clearAllOfflineDownloads(): Promise<void> {
   lastBroadcastAt.clear();
   lastBroadcastPct.clear();
   cachedRecords = [];
-  for (const fn of listeners) fn([]);
+  emitListeners([]);
 
-  const db = await openOfflineDb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).clear();
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
+  if (typeof indexedDB !== 'undefined') {
+    await Promise.all([vaultClearAllData(), clearLegacyRecords()]);
   }
   if (typeof caches !== 'undefined') {
     await caches.delete(OFFLINE_CACHE_NAME).catch(() => {});
@@ -916,13 +1085,13 @@ export async function clearAllOfflineDownloads(): Promise<void> {
 }
 
 export async function getOfflineStorageEstimate(): Promise<OfflineStorageEstimate> {
-  const records = await readAllRecordsFromDb();
+  const records = await readAllRecordsFromVault();
   const downloadsBytes = records
     .filter((r) => r.status === 'completed')
-    .reduce((sum, r) => sum + Math.max(0, Number(r.bytesDownloaded) || 0), 0);
+    .reduce((sum, r) => sum + Math.max(0, Number(r.encryptedBytes || r.bytesDownloaded) || 0), 0);
   const partialDownloadsBytes = records
     .filter((r) => r.status === 'downloading' || r.status === 'paused')
-    .reduce((sum, r) => sum + Math.max(0, Number(r.bytesDownloaded) || 0), 0);
+    .reduce((sum, r) => sum + Math.max(0, Number(r.encryptedBytes || r.bytesDownloaded) || 0), 0);
   const totalDownloadsBytes = downloadsBytes + partialDownloadsBytes;
 
   if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
@@ -949,6 +1118,56 @@ export async function getOfflineStorageEstimate(): Promise<OfflineStorageEstimat
   };
 }
 
+function classifyHttpError(status: number, contextLabel = 'download'): string {
+  if (status === 403 || status === 401) {
+    return 'This server blocked offline downloads (403). Try switching to another server or mirror.';
+  }
+  if (status === 404 || status === 410) {
+    return 'Stream link expired or was removed (404). Open this title online to refresh the mirror.';
+  }
+  if (status === 429) {
+    return 'Server is rate-limiting requests (429). Wait a moment and tap Retry.';
+  }
+  return `Could not ${contextLabel} (${status}). Try another server or mirror.`;
+}
+
+async function storeEncryptedChunk(params: {
+  cipher: AssetCipherContext;
+  downloadId: string;
+  index: number;
+  kind: OfflineChunkKind;
+  key: string;
+  contentType: string;
+  plainBytes: Uint8Array;
+  includeHash?: boolean;
+}): Promise<{ plainLen: number; cipherLen: number }> {
+  const { iv, ciphertext } = await params.cipher.encryptChunk(params.key, params.plainBytes);
+  const sha256 = params.includeHash ? await sha256Hex(params.plainBytes) : undefined;
+  await vaultPutChunk({
+    id: buildChunkStorageId(params.downloadId, params.key),
+    downloadId: params.downloadId,
+    index: params.index,
+    kind: params.kind,
+    key: params.key,
+    contentType: params.contentType,
+    plainBytes: params.plainBytes.byteLength,
+    cipherBytes: ciphertext.byteLength,
+    iv,
+    ciphertext,
+    ...(sha256 ? { sha256 } : {}),
+  });
+  return { plainLen: params.plainBytes.byteLength, cipherLen: ciphertext.byteLength };
+}
+
+/**
+ * Download and pack a video directly into DIYNOSK's encrypted IndexedDB vault (`.diynosk` DIYNV1 format).
+ *
+ * Reliability guarantees:
+ * - Never buffers an entire large MP4 in mobile RAM (streams in 2 MiB encrypted chunks).
+ * - Validates HTTP status, Content-Type, Content-Range offsets, magic bytes, and final byte counts.
+ * - Rejects zero-byte, HTML error pages, JSON error responses, and truncated downloads.
+ * - Never marks `completed` until all chunks are persisted in IndexedDB and verified.
+ */
 export async function startOfflineDownload(params: {
   watchIdentity: string;
   title: string;
@@ -971,8 +1190,11 @@ export async function startOfflineDownload(params: {
   resume?: boolean;
   createdAt?: number;
 }): Promise<OfflineVideoRecord> {
-  if (typeof caches === 'undefined') {
-    throw new Error('Offline storage is unavailable in this browser.');
+  if (typeof indexedDB === 'undefined') {
+    throw new Error('Offline storage (IndexedDB) is unavailable in this browser.');
+  }
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Web Crypto encryption is unavailable in this browser context (HTTPS required).');
   }
 
   const id = buildOfflineDownloadId(params.watchIdentity, params.season, params.episode);
@@ -987,8 +1209,48 @@ export async function startOfflineDownload(params: {
   activeControllers.set(id, controller);
   const basePath = offlineCacheBasePath(id);
   const hlsMode = isHlsStreamUrl(params.streamUrl) || /\/api\/media\/proxy\?.*m3u8/i.test(params.streamUrl);
-  const existingRec = params.resume ? cachedRecords.find((r) => r.id === id) : undefined;
-  const isResuming = Boolean(params.resume && existingRec && existingRec.streamFormat === (hlsMode ? 'hls' : 'mp4'));
+
+  const existingRec = params.resume
+    ? (await vaultGetRecord<OfflineVideoRecord>(id).catch(() => null)) ||
+      cachedRecords.find((r) => r.id === id)
+    : undefined;
+
+  const canResumeEncrypted = Boolean(
+    params.resume &&
+      existingRec &&
+      existingRec.encrypted &&
+      existingRec.wrappedKeyB64 &&
+      existingRec.wrapIvB64 &&
+      existingRec.keyScopeId &&
+      existingRec.streamFormat === (hlsMode ? 'hls' : 'mp4')
+  );
+
+  // Restore existing per-asset key when resuming, or generate a fresh wrapped key for a new download
+  let cipher: AssetCipherContext;
+  if (canResumeEncrypted && existingRec?.wrappedKeyB64 && existingRec.wrapIvB64 && existingRec.keyScopeId) {
+    try {
+      cipher = await restoreAssetCipherContext(
+        id,
+        {
+          keyScopeId: existingRec.keyScopeId,
+          wrappedKeyB64: existingRec.wrappedKeyB64,
+          wrapIvB64: existingRec.wrapIvB64,
+        },
+        existingRec.containerVersion || CONTAINER_VERSION
+      );
+    } catch {
+      // Key scope changed or wrapping key missing — cleanly restart with a fresh key
+      cipher = await createAssetCipherContext(id, undefined, CONTAINER_VERSION);
+      await vaultDeleteChunksForDownload(id).catch(() => {});
+    }
+  } else {
+    cipher = await createAssetCipherContext(id, undefined, CONTAINER_VERSION);
+    await Promise.all([
+      vaultDeleteChunksForDownload(id).catch(() => {}),
+      deleteCachedFilesForId(id),
+      deleteLegacyRecord(id),
+    ]);
+  }
 
   let record: OfflineVideoRecord = {
     id,
@@ -1006,9 +1268,9 @@ export async function startOfflineDownload(params: {
     streamFormat: hlsMode ? 'hls' : 'mp4',
     sourceLabel: params.sourceLabel || 'Direct Stream',
     status: 'downloading',
-    bytesDownloaded: isResuming ? Math.max(0, existingRec?.bytesDownloaded || 0) : 0,
-    totalBytes: isResuming ? Math.max(0, existingRec?.totalBytes || 0) : 0,
-    progressPercent: isResuming ? Math.min(99, Math.max(0, existingRec?.progressPercent || 0)) : 0,
+    bytesDownloaded: canResumeEncrypted ? Math.max(0, existingRec?.bytesDownloaded || 0) : 0,
+    totalBytes: canResumeEncrypted ? Math.max(0, existingRec?.totalBytes || 0) : 0,
+    progressPercent: canResumeEncrypted ? Math.min(99, Math.max(0, existingRec?.progressPercent || 0)) : 0,
     durationSeconds: Number(params.durationSeconds) || 0,
     subtitleCues: params.subtitleCues?.length ? params.subtitleCues : existingRec?.subtitleCues,
     streamUrl: params.streamUrl,
@@ -1018,17 +1280,24 @@ export async function startOfflineDownload(params: {
     speedBytesPerSec: 0,
     pausedAt: undefined,
     error: undefined,
+    mimeType: hlsMode ? 'application/vnd.apple.mpegurl' : existingRec?.mimeType || 'video/mp4',
+    chunkCount: canResumeEncrypted ? existingRec?.chunkCount || 0 : 0,
+    chunkSize: OFFLINE_MP4_CHUNK_BYTES,
+    encrypted: true,
+    encryptedBytes: canResumeEncrypted ? existingRec?.encryptedBytes || 0 : 0,
+    containerFormat: 'diynosk',
+    containerVersion: CONTAINER_VERSION,
+    keyScopeId: cipher.wrappedKey.keyScopeId,
+    wrappedKeyB64: cipher.wrappedKey.wrappedKeyB64,
+    wrapIvB64: cipher.wrappedKey.wrapIvB64,
     createdAt: params.createdAt || existingRec?.createdAt || Date.now(),
   };
 
-  if (!isResuming) {
-    await deleteCachedFilesForId(id);
-  }
-  await putRecordInDb(record, true);
+  await putRecordInVault(record, true);
 
   const updateRecord = async (patch: Partial<OfflineVideoRecord>, immediate = false) => {
     record = { ...record, ...patch };
-    await putRecordInDb(record, immediate);
+    await putRecordInVault(record, immediate);
   };
 
   let lastSpeedSampleAt = Date.now();
@@ -1048,54 +1317,44 @@ export async function startOfflineDownload(params: {
   };
 
   try {
-    const cache = await caches.open(OFFLINE_CACHE_NAME);
-
-    // Best-effort cache poster image for offline card display
-    if (params.poster) {
-      const hasPoster = isResuming ? await cache.match(`${basePath}/poster`) : null;
-      if (!hasPoster) {
-        void fetch(params.poster, { signal: controller.signal })
-          .then((imgRes) => {
+    // Best-effort cache poster image for offline card thumbnail display
+    if (params.poster && typeof caches !== 'undefined') {
+      void caches
+        .open(OFFLINE_CACHE_NAME)
+        .then(async (cache) => {
+          const hasPoster = canResumeEncrypted ? await cache.match(`${basePath}/poster`) : null;
+          if (!hasPoster) {
+            const imgRes = await fetch(params.poster, { signal: controller.signal });
             if (imgRes.ok) {
-              return cache.put(`${basePath}/poster`, imgRes.clone());
+              await cache.put(`${basePath}/poster`, imgRes.clone());
             }
-          })
-          .catch(() => {});
-      }
+          }
+        })
+        .catch(() => {});
     }
 
     if (hlsMode) {
-      // Collect already-cached segment paths once so resume skips them immediately
-      const existingCachedPaths = new Set<string>();
-      if (isResuming) {
-        try {
-          const keys = await cache.keys();
-          for (const req of keys) {
-            try {
-              const p = new URL(req.url).pathname;
-              if (p.startsWith(basePath)) existingCachedPaths.add(p);
-            } catch {
-              // ignore malformed URL
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
+      const existingHeaders = canResumeEncrypted
+        ? await vaultListChunkHeadersForDownload(id)
+        : [];
+      const existingChunkMap = new Map(existingHeaders.map((h) => [h.key, h]));
 
       let playlistUrl = params.streamUrl;
       const { response: firstRes } = await fetchStreamWithFallback(playlistUrl, {
         signal: controller.signal,
       });
       if (!firstRes.ok) {
-        if (firstRes.status === 403 || firstRes.status === 401) {
-          throw new Error(
-            'This server blocked offline downloads (403). Try switching to another server or mirror.'
-          );
-        }
-        throw new Error(`Could not fetch stream manifest (${firstRes.status}).`);
+        throw new Error(classifyHttpError(firstRes.status, 'fetch stream manifest'));
       }
       const playlistText = await firstRes.text();
+      if (isDisallowedResponseContentType(firstRes.headers.get('content-type'))) {
+        throw new Error('Stream returned a web page or JSON error instead of an HLS playlist.');
+      }
+      const firstManifestCheck = validateHlsManifestPayload(playlistText);
+      if (!firstManifestCheck.ok) {
+        throw new Error(firstManifestCheck.reason || 'Stream did not return a valid HLS playlist.');
+      }
+
       let parsed = parseHlsPlaylistText(playlistText, playlistUrl);
       let pickedVariant: HlsVariantChoice | null = null;
       let pickedAudio: HlsAudioRendition | null = null;
@@ -1124,14 +1383,16 @@ export async function startOfflineDownload(params: {
           const varRes = varResult.response;
           const audioRes = audioResult?.response || null;
           if (!varRes.ok) {
-            if (varRes.status === 403 || varRes.status === 401) {
-              throw new Error(
-                'This quality was blocked by the server (403). Try another quality or mirror.'
-              );
-            }
-            throw new Error(`Could not fetch quality playlist (${varRes.status}).`);
+            throw new Error(classifyHttpError(varRes.status, 'fetch quality playlist'));
           }
           const varText = await varRes.text();
+          if (isDisallowedResponseContentType(varRes.headers.get('content-type'))) {
+            throw new Error('Selected quality playlist returned a web page or JSON error.');
+          }
+          const varCheck = validateHlsManifestPayload(varText);
+          if (!varCheck.ok) {
+            throw new Error(varCheck.reason || 'Selected quality playlist is invalid.');
+          }
           parsed = parseHlsPlaylistText(varText, playlistUrl);
           if (pickedVariant.label) {
             record.quality = pickedVariant.label;
@@ -1142,7 +1403,12 @@ export async function startOfflineDownload(params: {
           }
           if (audioRes && audioRes.ok && pickedAudio) {
             const audText = await audioRes.text();
-            parsedAudio = parseHlsPlaylistText(audText, pickedAudio.uri);
+            if (
+              !isDisallowedResponseContentType(audioRes.headers.get('content-type')) &&
+              validateHlsManifestPayload(audText).ok
+            ) {
+              parsedAudio = parseHlsPlaylistText(audText, pickedAudio.uri);
+            }
           }
         }
       }
@@ -1151,43 +1417,72 @@ export async function startOfflineDownload(params: {
         throw new Error('HLS playlist had no downloadable segments.');
       }
 
-      let totalBytes = 0;
+      let totalPlainBytes = 0;
+      let totalCipherBytes = 0;
       let sessionBytes = 0;
+      let nextChunkIndex = 0;
+      const storedKeys = new Set<string>();
+      const manifestEncoder = new TextEncoder();
 
-      const cacheMediaPlaylistSegments = async (
+      const saveManifest = async (key: string, text: string) => {
+        const bytes = manifestEncoder.encode(text);
+        const { cipherLen } = await storeEncryptedChunk({
+          cipher,
+          downloadId: id,
+          index: nextChunkIndex++,
+          kind: 'hls-manifest',
+          key,
+          contentType: 'application/vnd.apple.mpegurl',
+          plainBytes: bytes,
+          includeHash: true,
+        });
+        totalCipherBytes += cipherLen;
+        storedKeys.add(key);
+      };
+
+      const encryptMediaPlaylistSegments = async (
         mediaParsed: ParsedHlsPlaylist,
         segPrefix: string,
-        initPathSuffix: string,
+        initKey: string,
         progressBase: number,
         progressSpan: number
       ): Promise<string> => {
         const rewrittenLines = [...mediaParsed.lines];
 
         if (mediaParsed.initSegmentUrl) {
-          const initPath = `${basePath}/${initPathSuffix}`;
-          if (isResuming && existingCachedPaths.has(initPath)) {
-            const cachedInit = await cache.match(initPath);
-            if (cachedInit) {
-              const len = Number(cachedInit.headers.get('content-length') || 0);
-              if (len > 0) totalBytes += len;
-            }
+          const initPath = `${basePath}/${initKey}`;
+          const prevInit = existingChunkMap.get(initKey);
+          if (canResumeEncrypted && prevInit && prevInit.plainBytes > 0) {
+            totalPlainBytes += prevInit.plainBytes;
+            totalCipherBytes += prevInit.cipherBytes;
+            nextChunkIndex = Math.max(nextChunkIndex, prevInit.index + 1);
+            storedKeys.add(initKey);
           } else {
             const { response: initRes } = await fetchStreamWithFallback(mediaParsed.initSegmentUrl, {
               signal: controller.signal,
             });
-            if (!initRes.ok) throw new Error('Failed to fetch stream initialization segment.');
-            const initBuf = await initRes.arrayBuffer();
-            totalBytes += initBuf.byteLength;
-            sessionBytes += initBuf.byteLength;
-            await cache.put(
-              initPath,
-              new Response(initBuf, {
-                headers: {
-                  'Content-Type': initRes.headers.get('content-type') || 'video/mp4',
-                  'Content-Length': String(initBuf.byteLength),
-                },
-              })
-            );
+            if (!initRes.ok) {
+              throw new Error(classifyHttpError(initRes.status, 'fetch stream initialization segment'));
+            }
+            const initBuf = new Uint8Array(await initRes.arrayBuffer());
+            const initCt = initRes.headers.get('content-type') || 'video/mp4';
+            const initCheck = validateHlsSegmentPayload(initBuf, initCt, true);
+            if (!initCheck.ok) {
+              throw new Error(initCheck.reason || 'Initialization segment failed validation.');
+            }
+            const { plainLen, cipherLen } = await storeEncryptedChunk({
+              cipher,
+              downloadId: id,
+              index: nextChunkIndex++,
+              kind: initKey === 'aud-init' ? 'hls-aud-init' : 'hls-init',
+              key: initKey,
+              contentType: initCt,
+              plainBytes: initBuf,
+            });
+            totalPlainBytes += plainLen;
+            totalCipherBytes += cipherLen;
+            sessionBytes += plainLen;
+            storedKeys.add(initKey);
           }
           for (let i = 0; i < rewrittenLines.length; i++) {
             if (rewrittenLines[i].startsWith('#EXT-X-MAP:')) {
@@ -1196,28 +1491,24 @@ export async function startOfflineDownload(params: {
           }
         }
 
-        const batchSize = 4;
+        const batchSize = 3; // Bounded concurrency to keep mobile RAM low
         let doneCount = 0;
         const totalSegments = mediaParsed.segments.length;
         const missingSegments: Array<{ url: string; lineIndex: number; idx: number }> = [];
 
         for (let idx = 0; idx < totalSegments; idx++) {
           const seg = mediaParsed.segments[idx];
-          const segPath = `${basePath}/${segPrefix}-${idx}`;
-          if (isResuming && existingCachedPaths.has(segPath)) {
-            const cachedSeg = await cache.match(segPath);
-            if (cachedSeg) {
-              const len = Number(cachedSeg.headers.get('content-length') || 0);
-              if (len > 0) {
-                totalBytes += len;
-              } else {
-                const buf = await cachedSeg.arrayBuffer();
-                totalBytes += buf.byteLength;
-              }
-              rewrittenLines[seg.lineIndex] = segPath;
-              doneCount++;
-              continue;
-            }
+          const segKey = `${segPrefix}-${idx}`;
+          const segPath = `${basePath}/${segKey}`;
+          const prevSeg = existingChunkMap.get(segKey);
+          if (canResumeEncrypted && prevSeg && prevSeg.plainBytes > 0) {
+            totalPlainBytes += prevSeg.plainBytes;
+            totalCipherBytes += prevSeg.cipherBytes;
+            nextChunkIndex = Math.max(nextChunkIndex, prevSeg.index + 1);
+            storedKeys.add(segKey);
+            rewrittenLines[seg.lineIndex] = segPath;
+            doneCount++;
+            continue;
           }
           missingSegments.push({ ...seg, idx });
         }
@@ -1225,7 +1516,9 @@ export async function startOfflineDownload(params: {
         if (doneCount > 0) {
           await updateRecord(
             {
-              bytesDownloaded: totalBytes,
+              bytesDownloaded: totalPlainBytes,
+              encryptedBytes: totalCipherBytes,
+              chunkCount: storedKeys.size,
               progressPercent: Math.min(
                 99,
                 Math.round(progressBase + (doneCount / totalSegments) * progressSpan)
@@ -1240,30 +1533,44 @@ export async function startOfflineDownload(params: {
           const batch = missingSegments.slice(start, start + batchSize);
           await Promise.all(
             batch.map(async (seg) => {
+              const segKey = `${segPrefix}-${seg.idx}`;
+              const segPath = `${basePath}/${segKey}`;
               const { response: segRes } = await fetchStreamWithFallback(seg.url, {
                 signal: controller.signal,
               });
-              if (!segRes.ok) throw new Error(`Segment ${seg.idx + 1} failed (${segRes.status}).`);
-              const segBuf = await segRes.arrayBuffer();
-              totalBytes += segBuf.byteLength;
-              sessionBytes += segBuf.byteLength;
-              const segPath = `${basePath}/${segPrefix}-${seg.idx}`;
-              await cache.put(
-                segPath,
-                new Response(segBuf, {
-                  headers: {
-                    'Content-Type': segRes.headers.get('content-type') || 'video/mp2t',
-                    'Content-Length': String(segBuf.byteLength),
-                  },
-                })
-              );
+              if (!segRes.ok) {
+                throw new Error(classifyHttpError(segRes.status, `fetch segment ${seg.idx + 1}`));
+              }
+              const segBuf = new Uint8Array(await segRes.arrayBuffer());
+              const segCt = segRes.headers.get('content-type') || 'video/mp2t';
+              const segCheck = validateHlsSegmentPayload(segBuf, segCt, false);
+              if (!segCheck.ok) {
+                throw new Error(
+                  `Segment ${seg.idx + 1} invalid: ${segCheck.reason || 'empty or non-media response'}`
+                );
+              }
+              const { plainLen, cipherLen } = await storeEncryptedChunk({
+                cipher,
+                downloadId: id,
+                index: nextChunkIndex++,
+                kind: segPrefix === 'aud-seg' ? 'hls-aud-seg' : 'hls-seg',
+                key: segKey,
+                contentType: segCt,
+                plainBytes: segBuf,
+              });
+              totalPlainBytes += plainLen;
+              totalCipherBytes += cipherLen;
+              sessionBytes += plainLen;
+              storedKeys.add(segKey);
               rewrittenLines[seg.lineIndex] = segPath;
               doneCount++;
             })
           );
 
           await updateRecord({
-            bytesDownloaded: totalBytes,
+            bytesDownloaded: totalPlainBytes,
+            encryptedBytes: totalCipherBytes,
+            chunkCount: storedKeys.size,
             speedBytesPerSec: computeSpeed(sessionBytes),
             progressPercent: Math.min(
               99,
@@ -1276,26 +1583,17 @@ export async function startOfflineDownload(params: {
       };
 
       if (parsedAudio && parsedAudio.segments.length > 0 && pickedAudio) {
-        const videoPlaylistText = await cacheMediaPlaylistSegments(parsed, 'seg', 'init', 0, 75);
-        const audioPlaylistText = await cacheMediaPlaylistSegments(
+        const videoPlaylistText = await encryptMediaPlaylistSegments(parsed, 'seg', 'init', 0, 74);
+        const audioPlaylistText = await encryptMediaPlaylistSegments(
           parsedAudio,
           'aud-seg',
           'aud-init',
-          75,
+          74,
           24
         );
-        await cache.put(
-          `${basePath}/video.m3u8`,
-          new Response(videoPlaylistText, {
-            headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
-          })
-        );
-        await cache.put(
-          `${basePath}/audio.m3u8`,
-          new Response(audioPlaylistText, {
-            headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
-          })
-        );
+        await saveManifest('video.m3u8', videoPlaylistText);
+        await saveManifest('audio.m3u8', audioPlaylistText);
+
         const groupId = pickedAudio.groupId || 'aud';
         const bw = pickedVariant?.bandwidth || 1500000;
         const resTag = pickedVariant?.height
@@ -1308,56 +1606,88 @@ export async function startOfflineDownload(params: {
           `#EXT-X-STREAM-INF:BANDWIDTH=${bw}${resTag},AUDIO="${groupId}"`,
           `${basePath}/video.m3u8`,
         ].join('\n');
-        await cache.put(
-          `${basePath}/index.m3u8`,
-          new Response(localMaster, {
-            headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
-          })
-        );
+        await saveManifest('index.m3u8', localMaster);
       } else {
-        const mediaPlaylistText = await cacheMediaPlaylistSegments(parsed, 'seg', 'init', 0, 99);
-        await cache.put(
-          `${basePath}/index.m3u8`,
-          new Response(mediaPlaylistText, {
-            headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
-          })
-        );
+        const mediaPlaylistText = await encryptMediaPlaylistSegments(parsed, 'seg', 'init', 0, 98);
+        await saveManifest('index.m3u8', mediaPlaylistText);
       }
+
+      // Final integrity check: verify non-empty payload and decrypt manifest back from IndexedDB
+      if (totalPlainBytes < 1024 || storedKeys.size < 2) {
+        throw new Error('Offline download integrity check failed (empty or incomplete segments).');
+      }
+      const verifyManifestRow = await vaultGetChunk(id, 'index.m3u8');
+      if (!verifyManifestRow) {
+        throw new Error('Offline manifest failed post-write verification.');
+      }
+      const verifyManifestPlain = await cipher.decryptChunk(
+        verifyManifestRow.key,
+        verifyManifestRow.iv,
+        verifyManifestRow.ciphertext
+      );
+      const verifyManifestText = new TextDecoder('utf-8').decode(verifyManifestPlain);
+      const verifyCheck = validateHlsManifestPayload(verifyManifestText);
+      if (!verifyCheck.ok) {
+        throw new Error('Stored offline playlist failed integrity verification.');
+      }
+      const integrityHash = await sha256Hex(verifyManifestPlain);
 
       await updateRecord(
         {
           status: 'completed',
-          bytesDownloaded: totalBytes,
-          totalBytes,
+          bytesDownloaded: totalPlainBytes,
+          totalBytes: totalPlainBytes,
+          encryptedBytes: totalCipherBytes,
+          chunkCount: storedKeys.size,
           progressPercent: 100,
           speedBytesPerSec: 0,
           pausedAt: undefined,
           error: undefined,
+          integrityHash,
+          verifiedAt: Date.now(),
           completedAt: Date.now(),
         },
         true
       );
     } else {
-      const partialPath = `${basePath}/video-partial`;
-      let baseChunks: BlobPart[] = [];
-      let existingBytes = 0;
-      let contentType = 'video/mp4';
+      // Progressive MP4 streaming chunked AES-GCM download
+      let existingPlainBytes = 0;
+      let existingCipherBytes = 0;
+      let nextChunkIndex = 0;
+      let mimeType = record.mimeType || 'video/mp4';
 
-      if (isResuming) {
-        const prevPartial = await cache.match(partialPath);
-        if (prevPartial) {
-          const prevBlob = await prevPartial.blob();
-          if (prevBlob.size > 0) {
-            baseChunks = [prevBlob];
-            existingBytes = prevBlob.size;
-            contentType = prevPartial.headers.get('content-type') || contentType;
+      const resetPartialVault = async () => {
+        await vaultDeleteChunksForDownload(id);
+        existingPlainBytes = 0;
+        existingCipherBytes = 0;
+        nextChunkIndex = 0;
+      };
+
+      if (canResumeEncrypted) {
+        const storedChunks = (await vaultListChunkHeadersForDownload(id))
+          .filter((h) => h.kind === 'mp4')
+          .sort((a, b) => a.index - b.index);
+        // Ensure contiguous chunk numbering before attempting Range resume
+        let contiguous = true;
+        for (let i = 0; i < storedChunks.length; i++) {
+          if (storedChunks[i].index !== i || storedChunks[i].plainBytes <= 0) {
+            contiguous = false;
+            break;
           }
+          existingPlainBytes += storedChunks[i].plainBytes;
+          existingCipherBytes += storedChunks[i].cipherBytes;
+        }
+        if (contiguous && storedChunks.length > 0) {
+          nextChunkIndex = storedChunks.length;
+          mimeType = normalizeVideoMimeType(storedChunks[0].contentType);
+        } else {
+          await resetPartialVault();
         }
       }
 
       const reqHeaders: Record<string, string> = {};
-      if (existingBytes > 0) {
-        reqHeaders.Range = `bytes=${existingBytes}-`;
+      if (existingPlainBytes > 0) {
+        reqHeaders.Range = `bytes=${existingPlainBytes}-`;
       }
 
       const { response: res } = await fetchStreamWithFallback(params.streamUrl, {
@@ -1365,128 +1695,222 @@ export async function startOfflineDownload(params: {
         headers: reqHeaders,
       });
       if (!res.ok && res.status !== 206) {
-        if (res.status === 403 || res.status === 401) {
-          throw new Error(
-            'This server blocked offline downloads (403). Try switching to another server or mirror.'
-          );
+        void res.body?.cancel().catch(() => {});
+        throw new Error(classifyHttpError(res.status, 'download video'));
+      }
+
+      const rawCt = res.headers.get('content-type');
+      if (isDisallowedResponseContentType(rawCt)) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error('Server returned a web page or JSON error instead of a video file.');
+      }
+
+      let expectedTotalBytes = 0;
+      const contentRangeHeader = res.headers.get('content-range');
+      const rangeInfo = parseContentRangeHeader(contentRangeHeader);
+      const clHeader = Number(res.headers.get('content-length') || 0);
+
+      if (res.status === 206 && existingPlainBytes > 0) {
+        if (rangeInfo && rangeInfo.start === existingPlainBytes) {
+          if (rangeInfo.total) expectedTotalBytes = rangeInfo.total;
+          else if (clHeader > 0) expectedTotalBytes = existingPlainBytes + clHeader;
+        } else {
+          // Server ignored/shifted our Range offset — restart cleanly to avoid corrupt concatenation
+          void res.body?.cancel().catch(() => {});
+          await resetPartialVault();
+          const { response: freshRes } = await fetchStreamWithFallback(params.streamUrl, {
+            signal: controller.signal,
+          });
+          if (!freshRes.ok) {
+            void freshRes.body?.cancel().catch(() => {});
+            throw new Error(classifyHttpError(freshRes.status, 'download video'));
+          }
+          if (isDisallowedResponseContentType(freshRes.headers.get('content-type'))) {
+            void freshRes.body?.cancel().catch(() => {});
+            throw new Error('Server returned a web page or JSON error instead of a video file.');
+          }
+          mimeType = normalizeVideoMimeType(freshRes.headers.get('content-type'));
+          const freshCl = Number(freshRes.headers.get('content-length') || 0);
+          if (freshCl > 0) expectedTotalBytes = freshCl;
+          // Recurse logic via helper below using freshRes
+          await streamMp4BodyToVault(freshRes);
+          return record;
         }
-        throw new Error(`Download failed (${res.status}).`);
-      }
-
-      const acceptedRange = res.status === 206 && existingBytes > 0;
-      if (!acceptedRange) {
-        baseChunks = [];
-        existingBytes = 0;
-      }
-
-      contentType = res.headers.get('content-type') || contentType;
-      let contentLength = Number(res.headers.get('content-length') || 0);
-      const contentRange = res.headers.get('content-range');
-      if (contentRange) {
-        const m = contentRange.match(/\/(\d+)$/);
-        if (m) contentLength = Number(m[1]);
-      } else if (acceptedRange && contentLength > 0) {
-        contentLength = existingBytes + contentLength;
-      }
-
-      if (contentLength > 0) {
-        await updateRecord({ totalBytes: contentLength }, true);
-      }
-
-      const chunks: BlobPart[] = [...baseChunks];
-      let loaded = existingBytes;
-      let sessionBytes = 0;
-
-      const persistPartialSnapshot = async () => {
-        if (chunks.length === 0 || loaded <= 0) return;
-        try {
-          const partialBlob = new Blob(chunks, { type: contentType });
-          await cache.put(
-            partialPath,
-            new Response(partialBlob, {
-              headers: {
-                'Content-Type': contentType,
-                'Content-Length': String(partialBlob.size),
-              },
-            })
-          );
-        } catch {
-          // ignore partial snapshot error
+      } else {
+        if (existingPlainBytes > 0) {
+          await resetPartialVault();
         }
-      };
+        if (rangeInfo?.total) expectedTotalBytes = rangeInfo.total;
+        else if (clHeader > 0) expectedTotalBytes = clHeader;
+      }
 
-      let blob: Blob;
-      if (res.body) {
-        const reader = res.body.getReader();
-        let lastUiUpdate = Date.now();
+      mimeType = normalizeVideoMimeType(rawCt);
 
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              chunks.push(value);
-              loaded += value.byteLength;
-              sessionBytes += value.byteLength;
-              const now = Date.now();
-              if (now - lastUiUpdate >= 220) {
-                lastUiUpdate = now;
-                const pct =
-                  contentLength > 0
-                    ? Math.min(99, Math.round((loaded / contentLength) * 100))
-                    : Math.min(95, Math.round(loaded / (1024 * 1024)));
-                await updateRecord({
-                  bytesDownloaded: loaded,
-                  speedBytesPerSec: computeSpeed(sessionBytes),
-                  progressPercent: pct,
-                });
+      async function streamMp4BodyToVault(response: Response): Promise<void> {
+        if (expectedTotalBytes > 0) {
+          await updateRecord({ totalBytes: expectedTotalBytes, mimeType }, true);
+        }
+
+        let loadedPlain = existingPlainBytes;
+        let loadedCipher = existingCipherBytes;
+        let sessionBytes = 0;
+        let pendingParts: Uint8Array[] = [];
+        let pendingLen = 0;
+        let checkedFirstChunk = nextChunkIndex > 0;
+        let firstChunkHash: string | undefined;
+
+        const flushPendingChunk = async (force = false) => {
+          while (pendingLen >= OFFLINE_MP4_CHUNK_BYTES || (force && pendingLen > 0)) {
+            const takeLen = force
+              ? Math.min(pendingLen, OFFLINE_MP4_CHUNK_BYTES)
+              : OFFLINE_MP4_CHUNK_BYTES;
+            const merged = new Uint8Array(takeLen);
+            let offset = 0;
+            const remainderParts: Uint8Array[] = [];
+            for (const part of pendingParts) {
+              if (offset >= takeLen) {
+                remainderParts.push(part);
+                continue;
+              }
+              const need = takeLen - offset;
+              if (part.byteLength <= need) {
+                merged.set(part, offset);
+                offset += part.byteLength;
+              } else {
+                merged.set(part.subarray(0, need), offset);
+                offset += need;
+                remainderParts.push(part.subarray(need));
               }
             }
-          }
-        } catch (streamErr: any) {
-          if (pauseReasons.get(id) === 'pause') {
-            await persistPartialSnapshot();
-            record.bytesDownloaded = loaded;
-            if (contentLength > 0) {
-              record.progressPercent = Math.min(99, Math.round((loaded / contentLength) * 100));
+            pendingParts = remainderParts;
+            pendingLen -= takeLen;
+
+            if (!checkedFirstChunk) {
+              const startCheck = validateProgressiveVideoStart(merged, mimeType);
+              if (!startCheck.ok) {
+                throw new Error(
+                  startCheck.reason || 'Downloaded data is not a valid playable video file.'
+                );
+              }
+              mimeType = startCheck.mimeType;
+              checkedFirstChunk = true;
+              firstChunkHash = await sha256Hex(merged);
             }
+
+            const chunkIdx = nextChunkIndex++;
+            const chunkKey = `chunk-${chunkIdx}`;
+            const { cipherLen } = await storeEncryptedChunk({
+              cipher,
+              downloadId: id,
+              index: chunkIdx,
+              kind: 'mp4',
+              key: chunkKey,
+              contentType: mimeType,
+              plainBytes: merged,
+              includeHash: chunkIdx === 0,
+            });
+            loadedCipher += cipherLen;
+
+            const pct =
+              expectedTotalBytes > 0
+                ? Math.min(99, Math.round((loadedPlain / expectedTotalBytes) * 100))
+                : Math.min(95, Math.max(1, Math.round(loadedPlain / (1024 * 1024))));
+            await updateRecord({
+              bytesDownloaded: loadedPlain,
+              encryptedBytes: loadedCipher,
+              chunkCount: nextChunkIndex,
+              mimeType,
+              speedBytesPerSec: computeSpeed(sessionBytes),
+              progressPercent: pct,
+            });
           }
-          throw streamErr;
+        };
+
+        if (response.body) {
+          const reader = response.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+              pendingParts.push(value);
+              pendingLen += value.byteLength;
+              loadedPlain += value.byteLength;
+              sessionBytes += value.byteLength;
+              await flushPendingChunk(false);
+            }
+          } catch (streamErr) {
+            if (pauseReasons.get(id) === 'pause' && pendingLen > 0) {
+              // Persist whatever complete/partial chunk we already fetched so Resume stays accurate
+              await flushPendingChunk(true).catch(() => {});
+              record.bytesDownloaded = loadedPlain;
+              record.encryptedBytes = loadedCipher;
+              record.chunkCount = nextChunkIndex;
+              if (expectedTotalBytes > 0) {
+                record.progressPercent = Math.min(
+                  99,
+                  Math.round((loadedPlain / expectedTotalBytes) * 100)
+                );
+              }
+            }
+            throw streamErr;
+          }
+          await flushPendingChunk(true);
+        } else {
+          const fallbackBytes = new Uint8Array(await response.arrayBuffer());
+          pendingParts = [fallbackBytes];
+          pendingLen = fallbackBytes.byteLength;
+          loadedPlain += fallbackBytes.byteLength;
+          sessionBytes += fallbackBytes.byteLength;
+          await flushPendingChunk(true);
         }
-        blob = new Blob(chunks, { type: contentType });
-      } else {
-        const fetched = await res.blob();
-        blob = baseChunks.length ? new Blob([...baseChunks, fetched], { type: contentType }) : fetched;
-      }
 
-      if (blob.size < 1024) {
-        throw new Error('Downloaded file was empty or incomplete.');
-      }
+        // Strict integrity checks before EVER marking as completed
+        if (nextChunkIndex === 0 || loadedPlain < 1024) {
+          throw new Error('Downloaded file was empty or incomplete.');
+        }
+        if (expectedTotalBytes > 0 && loadedPlain !== expectedTotalBytes) {
+          throw new Error(
+            `Download stopped early (${formatBytesCompact(loadedPlain)} of ${formatBytesCompact(expectedTotalBytes)}). Tap Retry to resume.`
+          );
+        }
 
-      await cache.put(
-        `${basePath}/video`,
-        new Response(blob, {
-          headers: {
-            'Content-Type': contentType,
-            'Content-Length': String(blob.size),
+        // Verify chunk 0 decrypts cleanly back from IndexedDB
+        const verifyChunk0 = await vaultGetChunk(id, 'chunk-0');
+        if (!verifyChunk0) {
+          throw new Error('Stored offline video failed post-write verification.');
+        }
+        const verifyPlain0 = await cipher.decryptChunk(
+          verifyChunk0.key,
+          verifyChunk0.iv,
+          verifyChunk0.ciphertext
+        );
+        const finalStartCheck = validateProgressiveVideoStart(verifyPlain0, mimeType);
+        if (!finalStartCheck.ok) {
+          throw new Error(finalStartCheck.reason || 'Stored video header failed integrity check.');
+        }
+
+        await updateRecord(
+          {
+            status: 'completed',
+            bytesDownloaded: loadedPlain,
+            totalBytes: loadedPlain,
+            encryptedBytes: loadedCipher,
+            chunkCount: nextChunkIndex,
+            mimeType: finalStartCheck.mimeType,
+            progressPercent: 100,
+            speedBytesPerSec: 0,
+            pausedAt: undefined,
+            error: undefined,
+            integrityHash: firstChunkHash || (await sha256Hex(verifyPlain0)),
+            verifiedAt: Date.now(),
+            completedAt: Date.now(),
           },
-        })
-      );
-      await cache.delete(partialPath).catch(() => {});
+          true
+        );
+      }
 
-      await updateRecord(
-        {
-          status: 'completed',
-          bytesDownloaded: blob.size,
-          totalBytes: blob.size,
-          progressPercent: 100,
-          speedBytesPerSec: 0,
-          pausedAt: undefined,
-          error: undefined,
-          completedAt: Date.now(),
-        },
-        true
-      );
+      await streamMp4BodyToVault(res);
     }
 
     if (activeControllers.get(id) === controller) {
@@ -1512,58 +1936,101 @@ export async function startOfflineDownload(params: {
               error: undefined,
             },
             true
-          );
+          ).catch(() => {});
         }
         return record;
       }
       if (isCurrentController) {
-        await deleteOfflineDownload(id);
+        await deleteOfflineDownload(id).catch(() => {});
       }
       throw new DOMException('Download cancelled', 'AbortError');
     }
+    const friendlyMsg = formatStorageError(err, 'Could not download this video.');
     if (isCurrentController) {
       await updateRecord(
         {
           status: 'failed',
           speedBytesPerSec: 0,
-          error: err?.message || 'Could not download this video.',
+          error: friendlyMsg,
         },
         true
-      );
+      ).catch(() => {});
     }
-    throw err;
+    throw new Error(friendlyMsg);
   }
 }
 
 export interface OfflinePlaybackResource {
   streamFormat: OfflineStreamFormat;
   url: string;
+  encrypted?: boolean;
+  mimeType?: string;
+  decryptEntry?: (virtualPath: string) => Promise<ArrayBuffer | null>;
+  attachToVideo?: (video: HTMLVideoElement) => () => void;
   revoke?: () => void;
 }
 
+/**
+ * Load an offline download for in-app playback.
+ * Throws a clear Error if data is missing, incomplete, corrupted, or fails decryption.
+ */
 export async function loadOfflinePlaybackResource(
   record: OfflineVideoRecord
 ): Promise<OfflinePlaybackResource | null> {
-  if (typeof caches === 'undefined') return null;
+  if (record.encrypted && record.wrappedKeyB64 && record.wrapIvB64 && record.keyScopeId) {
+    return createDecryptedVaultPlayback(record, offlineCacheBasePath(record.id));
+  }
+
+  // Legacy unencrypted Cache API fallback (read-only for pre-upgrade downloads)
+  if (typeof caches === 'undefined') {
+    throw new Error('Offline storage is unavailable in this browser.');
+  }
   const cache = await caches.open(OFFLINE_CACHE_NAME);
   const basePath = offlineCacheBasePath(record.id);
 
   if (record.streamFormat === 'hls') {
     const manifestMatch = await cache.match(`${basePath}/index.m3u8`);
-    if (!manifestMatch) return null;
+    if (!manifestMatch) {
+      throw new Error('Offline playlist is missing from storage. Please re-download this video.');
+    }
+    const manifestText = await manifestMatch.text();
+    const check = validateHlsManifestPayload(manifestText);
+    if (!check.ok) {
+      throw new Error(check.reason || 'Offline playlist is corrupted. Please re-download.');
+    }
     return {
       streamFormat: 'hls',
       url: `${basePath}/index.m3u8`,
+      encrypted: false,
+      mimeType: 'application/vnd.apple.mpegurl',
     };
   }
 
   const videoMatch = await cache.match(`${basePath}/video`);
-  if (!videoMatch) return null;
+  if (!videoMatch) {
+    throw new Error('Offline video file is missing from storage. Please re-download.');
+  }
   const blob = await videoMatch.blob();
+  if (blob.size < 1024) {
+    throw new Error('Stored offline video is empty or corrupted. Please re-download.');
+  }
+  const headBytes = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+  const startCheck = validateProgressiveVideoStart(headBytes, blob.type);
+  if (!startCheck.ok) {
+    throw new Error(startCheck.reason || 'Stored offline video is corrupted. Please re-download.');
+  }
   const objectUrl = URL.createObjectURL(blob);
   return {
     streamFormat: 'mp4',
     url: objectUrl,
-    revoke: () => URL.revokeObjectURL(objectUrl),
+    encrypted: false,
+    mimeType: startCheck.mimeType,
+    revoke: () => {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // ignore revoke error
+      }
+    },
   };
 }

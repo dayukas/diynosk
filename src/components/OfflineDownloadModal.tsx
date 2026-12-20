@@ -114,7 +114,7 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
         <div className="flex items-start justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
           <div className="min-w-0">
             <h2 id="offlineQualityHeading" className="font-display text-base font-bold text-white">
-              Download inside DIYNOSK
+              Download Options
             </h2>
             <p className="mt-0.5 truncate text-xs text-[#9e989a]">
               {title} · {episodeLabel}
@@ -134,7 +134,7 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
         {/* Body */}
         <div className="p-5 space-y-4">
           <p className="text-xs leading-relaxed text-[#a8a2a5]">
-            Choose a quality to save privately inside DIYNOSK so you can watch offline with no internet. Nothing is saved to your device files.
+            Choose a quality for <span className="font-semibold text-white">Download Offline (.diynosk)</span> — encrypted AES-GCM chunks played inside DIYNOSK only — or pick <span className="font-semibold text-white">Download MP4</span> for a standard playable file.
           </p>
 
           {alreadySavedQuality && (
@@ -255,35 +255,42 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
             {freeBytes > 0 && <span>{formatBytesCompact(freeBytes)} free</span>}
           </div>
 
-          {/* Primary CTA */}
-          {(loading || selectedOption || !onRetry) && (
-            <div className="flex items-center gap-2">
+          {/* Primary Dual CTAs */}
+          <div className="space-y-2">
+            {(loading || selectedOption || !onRetry) && (
               <button
                 type="button"
                 disabled={loading || !selectedOption}
                 onClick={() => selectedOption && onSelect(selectedOption)}
-                className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#e11d48] px-4 text-sm font-semibold text-white hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#e11d48] px-4 text-sm font-semibold text-white hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
                 <Download className="h-4 w-4" aria-hidden="true" />
                 <span>
-                  {selectedOption ? `Save ${selectedOption.label} offline` : 'Save offline'}
+                  {selectedOption
+                    ? `Download Offline · ${selectedOption.label} (.diynosk)`
+                    : 'Download Offline (App Format)'}
                 </span>
               </button>
-            </div>
-          )}
+            )}
 
-          {onExportMp4 && (
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onExportMp4();
-              }}
-              className="w-full py-1 text-center text-[11px] text-[#7f797c] hover:text-[#d4ced0] transition-colors cursor-pointer"
-            >
-              Or export as .MP4 file to device
-            </button>
-          )}
+            {onExportMp4 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onExportMp4();
+                }}
+                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-4 text-xs font-semibold text-[#e5e0e2] hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Download MP4 (Standard playable file)</span>
+              </button>
+            )}
+          </div>
+
+          <p className="text-center text-[10px] leading-relaxed text-[#7f797c]">
+            Offline .diynosk files use AES-GCM encryption bound to this browser/account (not hardware DRM).
+          </p>
         </div>
       </div>
     </div>

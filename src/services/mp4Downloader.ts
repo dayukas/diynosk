@@ -8,7 +8,14 @@ import {
   offlineCacheBasePath,
   parseHlsPlaylistText,
   pickPreferredHlsAudioRendition,
+  type OfflineVideoRecord,
 } from './offlineDownloads';
+import {
+  createDecryptedVaultPlayback,
+  decryptVaultMp4ToBlob,
+  vaultGetRecord,
+  type ManagedOfflinePlayback,
+} from './offline';
 
 export function sanitizeMp4Filename(raw: string): string {
   const cleaned = String(raw || '')
@@ -62,12 +69,20 @@ function triggerAnchorDownload(href: string, filename: string, revokeAfterMs = 0
 async function fetchBufferWithRetry(
   url: string,
   signal?: AbortSignal,
-  cache?: Cache | null
+  cache?: Cache | null,
+  decryptEntry?: (virtualPath: string) => Promise<ArrayBuffer | null>
 ): Promise<Uint8Array> {
-  if (cache && url.startsWith('/offline-media/')) {
-    const cached = await cache.match(url);
-    if (cached) {
-      return new Uint8Array(await cached.arrayBuffer());
+  if (url.startsWith('/offline-media/')) {
+    if (decryptEntry) {
+      const decrypted = await decryptEntry(url);
+      if (decrypted) return new Uint8Array(decrypted);
+      throw new Error('Encrypted offline segment missing or unreadable.');
+    }
+    if (cache) {
+      const cached = await cache.match(url);
+      if (cached) {
+        return new Uint8Array(await cached.arrayBuffer());
+      }
     }
   }
 
@@ -106,23 +121,46 @@ export async function exportStreamAsMp4(
 ): Promise<{ mode: 'direct' | 'remux'; bytes: number }> {
   const safeName = sanitizeMp4Filename(opts.filename);
 
-  // Fast path 1: already-saved offline copy (MP4 or cached HLS)
-  if (opts.offlineId && typeof caches !== 'undefined') {
-    const cache = await caches.open(OFFLINE_CACHE_NAME);
-    const base = offlineCacheBasePath(opts.offlineId);
-    const offlineMp4 = await cache.match(`${base}/video`);
-    if (offlineMp4) {
-      opts.onProgress?.(100, 'Saving MP4');
-      const blob = await offlineMp4.blob();
-      const url = URL.createObjectURL(blob);
-      triggerAnchorDownload(url, safeName, 60_000);
-      return { mode: 'direct', bytes: blob.size };
+  // Fast path 1: already-saved offline copy (encrypted vault or legacy Cache API)
+  let vaultPlayback: ManagedOfflinePlayback | null = null;
+  if (opts.offlineId) {
+    const vaultRec =
+      typeof indexedDB !== 'undefined'
+        ? await vaultGetRecord<OfflineVideoRecord>(opts.offlineId).catch(() => null)
+        : null;
+    if (vaultRec && vaultRec.encrypted && vaultRec.wrappedKeyB64 && vaultRec.keyScopeId && vaultRec.wrapIvB64) {
+      if (vaultRec.streamFormat === 'mp4') {
+        const blob = await decryptVaultMp4ToBlob(vaultRec, opts.onProgress, opts.signal);
+        if (blob.size < 1024) {
+          throw new Error('Decrypted MP4 is empty or corrupted.');
+        }
+        const url = URL.createObjectURL(blob);
+        triggerAnchorDownload(url, safeName, 60_000);
+        opts.onProgress?.(100, 'Saved MP4');
+        return { mode: 'direct', bytes: blob.size };
+      }
+      vaultPlayback = await createDecryptedVaultPlayback(
+        vaultRec,
+        offlineCacheBasePath(opts.offlineId)
+      );
+    } else if (typeof caches !== 'undefined') {
+      const cache = await caches.open(OFFLINE_CACHE_NAME);
+      const base = offlineCacheBasePath(opts.offlineId);
+      const offlineMp4 = await cache.match(`${base}/video`);
+      if (offlineMp4) {
+        opts.onProgress?.(100, 'Saving MP4');
+        const blob = await offlineMp4.blob();
+        const url = URL.createObjectURL(blob);
+        triggerAnchorDownload(url, safeName, 60_000);
+        return { mode: 'direct', bytes: blob.size };
+      }
     }
   }
 
   const isHls =
-    !opts.downloadProxyUrl &&
-    (isHlsStreamUrl(opts.streamUrl) || /\/api\/media\/proxy\?.*m3u8/i.test(opts.streamUrl));
+    Boolean(vaultPlayback) ||
+    (!opts.downloadProxyUrl &&
+      (isHlsStreamUrl(opts.streamUrl) || /\/api\/media\/proxy\?.*m3u8/i.test(opts.streamUrl)));
 
   // Fast path 2: progressive MP4 via Content-Disposition attachment proxy (zero browser memory overhead)
   if (!isHls) {
@@ -142,159 +180,171 @@ export async function exportStreamAsMp4(
     return { mode: 'direct', bytes: 0 };
   }
 
-  // HLS path: transmux segments via mux.js into a single playable .mp4 Blob
-  opts.onProgress?.(2, 'Reading stream playlist…');
-  const cache =
-    opts.offlineId && typeof caches !== 'undefined'
-      ? await caches.open(OFFLINE_CACHE_NAME)
-      : null;
+  try {
+    // HLS path: transmux segments via mux.js into a single playable .mp4 Blob
+    opts.onProgress?.(2, 'Reading stream playlist…');
+    const cache =
+      !vaultPlayback && opts.offlineId && typeof caches !== 'undefined'
+        ? await caches.open(OFFLINE_CACHE_NAME)
+        : null;
+    const decryptEntry = vaultPlayback?.decryptEntry;
 
-  const readPlaylistText = async (url: string): Promise<string> => {
-    if (cache && url.startsWith('/offline-media/')) {
-      const m = await cache.match(url);
-      if (m) return m.text();
-    }
-    const { response: res } = await fetchStreamWithFallback(url, { signal: opts.signal });
-    if (!res.ok) {
-      if (res.status === 403 || res.status === 401) {
-        throw new Error('This server blocked downloads (403). Try another server or mirror.');
+    const readPlaylistText = async (url: string): Promise<string> => {
+      if (url.startsWith('/offline-media/')) {
+        if (decryptEntry) {
+          const buf = await decryptEntry(url);
+          if (!buf) throw new Error('Encrypted offline playlist missing.');
+          return new TextDecoder('utf-8').decode(buf);
+        }
+        if (cache) {
+          const m = await cache.match(url);
+          if (m) return m.text();
+        }
       }
-      throw new Error(`Could not fetch stream manifest (${res.status})`);
+      const { response: res } = await fetchStreamWithFallback(url, { signal: opts.signal });
+      if (!res.ok) {
+        if (res.status === 403 || res.status === 401) {
+          throw new Error('This server blocked downloads (403). Try another server or mirror.');
+        }
+        throw new Error(`Could not fetch stream manifest (${res.status})`);
+      }
+      return res.text();
+    };
+
+    let manifestUrl = opts.offlineId
+      ? `${offlineCacheBasePath(opts.offlineId)}/index.m3u8`
+      : opts.streamUrl;
+    let parsed = parseHlsPlaylistText(await readPlaylistText(manifestUrl), manifestUrl);
+    let parsedAudio: ReturnType<typeof parseHlsPlaylistText> | null = null;
+
+    if (parsed.isMaster && parsed.variants.length > 0) {
+      const pickedVariant =
+        parsed.variants.find((v) => v.height > 0 && v.height <= 1080) || parsed.variants[0];
+      const pickedAudio = pickPreferredHlsAudioRendition(
+        parsed.audioRenditions,
+        opts.preferredTrack || 'sub',
+        pickedVariant.audioGroupId
+      );
+      manifestUrl = pickedVariant.url;
+      const [varText, audText] = await Promise.all([
+        readPlaylistText(manifestUrl),
+        pickedAudio ? readPlaylistText(pickedAudio.uri) : Promise.resolve(''),
+      ]);
+      parsed = parseHlsPlaylistText(varText, manifestUrl);
+      if (audText && pickedAudio) {
+        parsedAudio = parseHlsPlaylistText(audText, pickedAudio.uri);
+      }
     }
-    return res.text();
-  };
 
-  let manifestUrl = opts.offlineId
-    ? `${offlineCacheBasePath(opts.offlineId)}/index.m3u8`
-    : opts.streamUrl;
-  let parsed = parseHlsPlaylistText(await readPlaylistText(manifestUrl), manifestUrl);
-  let parsedAudio: ReturnType<typeof parseHlsPlaylistText> | null = null;
-
-  if (parsed.isMaster && parsed.variants.length > 0) {
-    const pickedVariant =
-      parsed.variants.find((v) => v.height > 0 && v.height <= 1080) || parsed.variants[0];
-    const pickedAudio = pickPreferredHlsAudioRendition(
-      parsed.audioRenditions,
-      opts.preferredTrack || 'sub',
-      pickedVariant.audioGroupId
-    );
-    manifestUrl = pickedVariant.url;
-    const [varText, audText] = await Promise.all([
-      readPlaylistText(manifestUrl),
-      pickedAudio ? readPlaylistText(pickedAudio.uri) : Promise.resolve(''),
-    ]);
-    parsed = parseHlsPlaylistText(varText, manifestUrl);
-    if (audText && pickedAudio) {
-      parsedAudio = parseHlsPlaylistText(audText, pickedAudio.uri);
+    const videoSegs = parsed.segments;
+    if (!videoSegs.length) {
+      throw new Error('This stream did not expose downloadable segments.');
     }
-  }
 
-  const videoSegs = parsed.segments;
-  if (!videoSegs.length) {
-    throw new Error('This stream did not expose downloadable segments.');
-  }
+    const audioSegs = parsedAudio?.segments || [];
 
-  const audioSegs = parsedAudio?.segments || [];
+    // Probe first segment or #EXT-X-MAP to see if already fMP4
+    if (parsed.initSegmentUrl) {
+      const parts: BlobPart[] = [];
+      const initBuf = await fetchBufferWithRetry(parsed.initSegmentUrl, opts.signal, cache, decryptEntry);
+      parts.push(initBuf as BlobPart);
+      let totalBytes = initBuf.byteLength;
+      const batchSize = 4;
+      for (let start = 0; start < videoSegs.length; start += batchSize) {
+        if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const batch = videoSegs.slice(start, start + batchSize);
+        const bufs = await Promise.all(
+          batch.map((seg) => fetchBufferWithRetry(seg.url, opts.signal, cache, decryptEntry))
+        );
+        for (const b of bufs) {
+          parts.push(b as BlobPart);
+          totalBytes += b.byteLength;
+        }
+        opts.onProgress?.(
+          Math.min(98, Math.round(((start + batch.length) / videoSegs.length) * 100)),
+          `Downloading ${start + batch.length}/${videoSegs.length}`
+        );
+      }
+      const blob = new Blob(parts, { type: 'video/mp4' });
+      triggerAnchorDownload(URL.createObjectURL(blob), safeName, 60_000);
+      opts.onProgress?.(100, 'Saved MP4');
+      return { mode: 'direct', bytes: totalBytes };
+    }
 
-  // Probe first segment or #EXT-X-MAP to see if already fMP4
-  if (parsed.initSegmentUrl) {
-    const parts: BlobPart[] = [];
-    const initBuf = await fetchBufferWithRetry(parsed.initSegmentUrl, opts.signal, cache);
-    parts.push(initBuf as BlobPart);
-    let totalBytes = initBuf.byteLength;
+    // Standard MPEG-TS HLS -> MP4 transmuxing via mux.js
+    const muxMod = await import('mux.js');
+    const muxjs = (muxMod as any).default || muxMod;
+    const transmuxer = new muxjs.mp4.Transmuxer({ remux: true });
+    const mp4Chunks: BlobPart[] = [];
+    let wroteInit = false;
+    let totalMp4Bytes = 0;
+
+    transmuxer.on('data', (segment: TransmuxedSegment) => {
+      if (!wroteInit && segment.initSegment?.byteLength) {
+        const copy = new Uint8Array(segment.initSegment);
+        mp4Chunks.push(copy);
+        totalMp4Bytes += copy.byteLength;
+        wroteInit = true;
+      }
+      if (segment.data?.byteLength) {
+        const copy = new Uint8Array(segment.data);
+        mp4Chunks.push(copy);
+        totalMp4Bytes += copy.byteLength;
+      }
+    });
+
     const batchSize = 4;
     for (let start = 0; start < videoSegs.length; start += batchSize) {
       if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const batch = videoSegs.slice(start, start + batchSize);
-      const bufs = await Promise.all(
-        batch.map((seg) => fetchBufferWithRetry(seg.url, opts.signal, cache))
-      );
-      for (const b of bufs) {
-        parts.push(b as BlobPart);
-        totalBytes += b.byteLength;
+      const batchEnd = Math.min(videoSegs.length, start + batchSize);
+
+      const tasks: Array<Promise<{ v: Uint8Array; a?: Uint8Array }>> = [];
+      for (let idx = start; idx < batchEnd; idx++) {
+        tasks.push(
+          (async () => {
+            const vPromise = fetchBufferWithRetry(videoSegs[idx].url, opts.signal, cache, decryptEntry);
+            const aPromise =
+              idx < audioSegs.length
+                ? fetchBufferWithRetry(audioSegs[idx].url, opts.signal, cache, decryptEntry)
+                : Promise.resolve(undefined);
+            const [v, a] = await Promise.all([vPromise, aPromise]);
+            return { v, a };
+          })()
+        );
       }
-      opts.onProgress?.(
-        Math.min(98, Math.round(((start + batch.length) / videoSegs.length) * 100)),
-        `Downloading ${start + batch.length}/${videoSegs.length}`
-      );
-    }
-    const blob = new Blob(parts, { type: 'video/mp4' });
-    triggerAnchorDownload(URL.createObjectURL(blob), safeName, 60_000);
-    opts.onProgress?.(100, 'Saved MP4');
-    return { mode: 'direct', bytes: totalBytes };
-  }
 
-  // Standard MPEG-TS HLS -> MP4 transmuxing via mux.js
-  const muxMod = await import('mux.js');
-  const muxjs = (muxMod as any).default || muxMod;
-  const transmuxer = new muxjs.mp4.Transmuxer({ remux: true });
-  const mp4Chunks: BlobPart[] = [];
-  let wroteInit = false;
-  let totalMp4Bytes = 0;
-
-  transmuxer.on('data', (segment: TransmuxedSegment) => {
-    if (!wroteInit && segment.initSegment?.byteLength) {
-      const copy = new Uint8Array(segment.initSegment);
-      mp4Chunks.push(copy);
-      totalMp4Bytes += copy.byteLength;
-      wroteInit = true;
-    }
-    if (segment.data?.byteLength) {
-      const copy = new Uint8Array(segment.data);
-      mp4Chunks.push(copy);
-      totalMp4Bytes += copy.byteLength;
-    }
-  });
-
-  const batchSize = 4;
-  for (let start = 0; start < videoSegs.length; start += batchSize) {
-    if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const batchEnd = Math.min(videoSegs.length, start + batchSize);
-
-    const tasks: Array<Promise<{ v: Uint8Array; a?: Uint8Array }>> = [];
-    for (let idx = start; idx < batchEnd; idx++) {
-      tasks.push(
-        (async () => {
-          const vPromise = fetchBufferWithRetry(videoSegs[idx].url, opts.signal, cache);
-          const aPromise =
-            idx < audioSegs.length
-              ? fetchBufferWithRetry(audioSegs[idx].url, opts.signal, cache)
-              : Promise.resolve(undefined);
-          const [v, a] = await Promise.all([vPromise, aPromise]);
-          return { v, a };
-        })()
-      );
-    }
-
-    const pairs = await Promise.all(tasks);
-    for (let j = 0; j < pairs.length; j++) {
-      const { v, a } = pairs[j];
-      if (start === 0 && j === 0 && looksLikeMp4InitOrFragment(v)) {
-        mp4Chunks.push(v as BlobPart);
-        totalMp4Bytes += v.byteLength;
-        continue;
+      const pairs = await Promise.all(tasks);
+      for (let j = 0; j < pairs.length; j++) {
+        const { v, a } = pairs[j];
+        if (start === 0 && j === 0 && looksLikeMp4InitOrFragment(v)) {
+          mp4Chunks.push(v as BlobPart);
+          totalMp4Bytes += v.byteLength;
+          continue;
+        }
+        transmuxer.push(v);
+        if (a) transmuxer.push(a);
       }
-      transmuxer.push(v);
-      if (a) transmuxer.push(a);
+
+      // Flush regularly when combined mux or single mux to avoid holding all uncompressed GOPs in mux.js
+      transmuxer.flush();
+
+      const pct = Math.min(97, Math.max(3, Math.round((batchEnd / videoSegs.length) * 97)));
+      opts.onProgress?.(pct, `Building MP4 · ${pct}%`);
     }
 
-    // Flush regularly when combined mux or single mux to avoid holding all uncompressed GOPs in mux.js
     transmuxer.flush();
 
-    const pct = Math.min(97, Math.max(3, Math.round((batchEnd / videoSegs.length) * 97)));
-    opts.onProgress?.(pct, `Building MP4 · ${pct}%`);
+    if (totalMp4Bytes < 1024) {
+      throw new Error('Could not build a playable MP4 from this stream.');
+    }
+
+    opts.onProgress?.(99, 'Preparing MP4 download…');
+    const mp4Blob = new Blob(mp4Chunks, { type: 'video/mp4' });
+    const blobUrl = URL.createObjectURL(mp4Blob);
+    triggerAnchorDownload(blobUrl, safeName, 60_000);
+    opts.onProgress?.(100, 'MP4 saved');
+    return { mode: 'remux', bytes: mp4Blob.size };
+  } finally {
+    vaultPlayback?.revoke();
   }
-
-  transmuxer.flush();
-
-  if (totalMp4Bytes < 1024) {
-    throw new Error('Could not build a playable MP4 from this stream.');
-  }
-
-  opts.onProgress?.(99, 'Preparing MP4 download…');
-  const mp4Blob = new Blob(mp4Chunks, { type: 'video/mp4' });
-  const blobUrl = URL.createObjectURL(mp4Blob);
-  triggerAnchorDownload(blobUrl, safeName, 60_000);
-  opts.onProgress?.(100, 'MP4 saved');
-  return { mode: 'remux', bytes: mp4Blob.size };
 }

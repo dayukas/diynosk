@@ -231,7 +231,7 @@ export function isAllowedMediaContentType(
     .trim()
     .toLowerCase();
 
-  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml') || ct.includes('application/json')) {
     return false;
   }
   if (!ct) {
@@ -314,9 +314,9 @@ function isLikelyHlsManifest(ct: string, urlPath: string, fmtHint?: string | nul
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Range',
+  'Access-Control-Allow-Headers': 'Range, If-Range',
   'Access-Control-Expose-Headers':
-    'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition',
+    'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified',
 };
 
 function jsonError(status: number, message: string): Response {
@@ -461,10 +461,13 @@ export async function handleMediaProxyRequest(
     if (!outHeaders.has('content-type') && /\.m3u8(\?|#|$)/i.test(currentUrl)) {
       outHeaders.set('content-type', 'application/vnd.apple.mpegurl');
     } else if (
-      fmtHint === 'mp4' &&
+      (fmtHint === 'mp4' || (downloadRequested && /\.mp4(\?|#|$)/i.test(currentUrl))) &&
       (!outHeaders.has('content-type') || /octet-stream/i.test(outHeaders.get('content-type') || ''))
     ) {
       outHeaders.set('content-type', 'video/mp4');
+    }
+    if (!outHeaders.has('accept-ranges') && !isLikelyHlsManifest(ct, currentUrl, fmtHint)) {
+      outHeaders.set('accept-ranges', 'bytes');
     }
     outHeaders.set('Cache-Control', 'private, max-age=300');
 

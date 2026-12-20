@@ -362,6 +362,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [mp4ProgressPercent, setMp4ProgressPercent] = useState(0);
   const mp4AbortRef = useRef<AbortController | null>(null);
   const [offlinePlaybackResource, setOfflinePlaybackResource] = useState<OfflinePlaybackResource | null>(null);
+  const [offlinePlaybackError, setOfflinePlaybackError] = useState('');
+  const [offlineRetryNonce, setOfflineRetryNonce] = useState(0);
+  const [offlineForceOnline, setOfflineForceOnline] = useState(false);
 
   // External Arabic Subtitles state
   const [initialSubPrefs] = useState(() => loadArabicSubtitlePrefs());
@@ -2558,30 +2561,66 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const currentOfflineRecordCompletedAt = currentOfflineRecord?.completedAt || 0;
 
   useEffect(() => {
+    setOfflineForceOnline(false);
+  }, [currentOfflineId, currentTitle.preferOffline]);
+
+  useEffect(() => {
     let cancelled = false;
     let activeRes: OfflinePlaybackResource | null = null;
     const record = currentOfflineRecordRef.current;
-    if (!currentTitle.preferOffline || currentOfflineRecordStatus !== 'completed' || !record) {
+    if (!currentTitle.preferOffline || offlineForceOnline) {
+      setOfflinePlaybackError('');
       setOfflinePlaybackResource(null);
       return;
     }
+    if (!record || currentOfflineRecordStatus !== 'completed') {
+      setOfflinePlaybackResource(null);
+      if (currentOfflineRecordStatus === 'failed') {
+        setOfflinePlaybackError(
+          record?.error || 'Offline download failed. Please retry or re-download.'
+        );
+      } else if (currentOfflineRecordStatus === 'paused') {
+        setOfflinePlaybackError('This offline download is paused. Resume it to watch offline.');
+      } else {
+        setOfflinePlaybackError('');
+      }
+      return;
+    }
+    setOfflinePlaybackError('');
     void loadOfflinePlaybackResource(record)
       .then((res) => {
         if (cancelled) {
           res?.revoke?.();
           return;
         }
+        if (!res) {
+          setOfflinePlaybackResource(null);
+          setOfflinePlaybackError('Offline video could not be loaded. Please re-download.');
+          return;
+        }
         activeRes = res;
         setOfflinePlaybackResource(res);
       })
-      .catch(() => {
-        if (!cancelled) setOfflinePlaybackResource(null);
+      .catch((err: any) => {
+        if (!cancelled) {
+          setOfflinePlaybackResource(null);
+          setOfflinePlaybackError(
+            err?.message || 'Offline video could not be decrypted or played. Please re-download.'
+          );
+        }
       });
     return () => {
       cancelled = true;
       activeRes?.revoke?.();
     };
-  }, [currentTitle.preferOffline, currentOfflineRecordId, currentOfflineRecordStatus, currentOfflineRecordCompletedAt]);
+  }, [
+    currentTitle.preferOffline,
+    offlineForceOnline,
+    currentOfflineRecordId,
+    currentOfflineRecordStatus,
+    currentOfflineRecordCompletedAt,
+    offlineRetryNonce,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -3603,6 +3642,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
   );
 
   const handleDirectVideoError = useCallback(() => {
+    if (offlinePlaybackResource?.url) {
+      offlinePlaybackResource.revoke?.();
+      setOfflinePlaybackResource(null);
+      setOfflinePlaybackError(
+        'Offline playback failed — the stored video may be incomplete or corrupted. Try re-downloading.'
+      );
+      return;
+    }
     if (effectiveSource === 'witanime') {
       const failedId = witanimeActiveMirrorId;
       if (failedId) {
@@ -4549,16 +4596,63 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </div>
               </>
             )}
-            {offlinePlaybackResource?.url || (embedded && effectiveInfo.url) ? (
+            {currentTitle.preferOffline && !offlineForceOnline && offlinePlaybackError && !offlinePlaybackResource?.url ? (
+              <div className="flex h-full w-full flex-col items-center justify-center bg-[#09090d] px-6 text-center">
+                <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl border border-rose-500/30 bg-rose-500/10 text-[#fda4af]">
+                  <AlertCircle className="h-7 w-7" aria-hidden="true" />
+                </div>
+                <h3 className="font-display text-lg font-bold text-white">
+                  Offline playback unavailable
+                </h3>
+                <p className="mt-2 max-w-md text-xs sm:text-sm leading-relaxed text-[#b8b1b3]">
+                  {offlinePlaybackError}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setOfflineRetryNonce((n) => n + 1)}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#e11d48] px-4 text-xs font-semibold text-white hover:bg-[#be123c] transition-colors cursor-pointer"
+                  >
+                    <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Retry offline</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfflineForceOnline(true);
+                      setOfflinePlaybackError('');
+                      void handleOpenOfflineQualityPicker();
+                    }}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-4 text-xs font-semibold text-white hover:border-white/30 transition-colors cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Re-download</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfflineForceOnline(true);
+                      setOfflinePlaybackError('');
+                    }}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-white/15 bg-transparent px-4 text-xs font-medium text-[#d4ced0] hover:text-white transition-colors cursor-pointer"
+                  >
+                    <span>Watch online</span>
+                  </button>
+                </div>
+              </div>
+            ) : offlinePlaybackResource?.url || (embedded && effectiveInfo.url) ? (
               offlinePlaybackResource?.url || effectiveInfo.mediaType === 'video' ? (
                 <DirectVideoPlayer
                   src={offlinePlaybackResource?.url || effectiveInfo.url}
-                  streamKey={offlinePlaybackResource?.url ? `offline:${currentOfflineId}` : activeStreamKey}
+                  streamKey={offlinePlaybackResource?.url ? `offline:${currentOfflineId}:${offlineRetryNonce}` : activeStreamKey}
                   initialResumeSeconds={lockedResumeSeconds}
                   skipSegments={skipSegments}
                   isFilmMode={isFilmMode}
                   isTvMode={isTvMode}
                   isOfflinePlayback={Boolean(offlinePlaybackResource?.url)}
+                  offlineFormat={offlinePlaybackResource?.streamFormat}
+                  offlineDecryptEntry={offlinePlaybackResource?.decryptEntry}
+                  offlineAttachToVideo={offlinePlaybackResource?.attachToVideo}
                   hasNextEpisode={Boolean(nextTarget)}
                   qualityOptions={offlinePlaybackResource?.url ? undefined : directQualityOptions}
                   onSelectQualityMirror={handleSelectDirectQualityMirror}
@@ -5221,12 +5315,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     ) : currentOfflineRecord?.status === 'completed' ? (
                       <>
                         <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Saved in DIYNOSK ({currentOfflineRecord.quality})</span>
+                        <span>
+                          Saved Offline ({currentOfflineRecord.quality}
+                          {currentOfflineRecord.encrypted ? ' · .diynosk' : ''})
+                        </span>
                       </>
                     ) : (
                       <>
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{resolvingDownload ? 'Finding qualities…' : 'Download inside DIYNOSK'}</span>
+                        <span>
+                          {resolvingDownload
+                            ? 'Finding qualities…'
+                            : 'Download Offline (App Format)'}
+                        </span>
                       </>
                     )}
                   </button>
@@ -5244,12 +5345,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     {mp4Downloading ? (
                       <>
                         <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Cancel .MP4 ({mp4ProgressPercent}%)</span>
+                        <span>Cancel MP4 ({mp4ProgressPercent}%)</span>
                       </>
                     ) : (
                       <>
                         <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Export .MP4</span>
+                        <span>Download MP4</span>
                       </>
                     )}
                   </button>
@@ -5267,9 +5368,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </div>
 
                 <span className="text-[11px] text-[#9e989a]">
-                  {effectiveInfo.mediaType === 'video'
-                    ? 'Ready for instant ad-free download'
-                    : 'Auto-resolves best direct MP4/HLS mirror when clicked'}
+                  App format encrypts chunks inside DIYNOSK · MP4 saves a standard playable file
                 </span>
               </div>
             )}
