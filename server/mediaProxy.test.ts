@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  handleMediaProxyRequest,
+  inferRefererPresetFromUrl,
   isAllowedMediaContentType,
   isSafeMediaProxyUrl,
+  looksLikeHtmlOrJsonErrorPayload,
   normalizeRefererPreset,
   rewriteHlsPlaylistUrls,
   sanitizeDownloadFilename,
@@ -92,4 +95,63 @@ test('rewriteHlsPlaylistUrls rewrites relative segment, audio track, and key URI
   assert.ok(rewritten.includes('/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fseg-1.ts.jpg&ref=zokoanime'));
   assert.ok(!rewritten.includes('/api/media/proxy?url=http%3A%2F%2Finsecure.example.com'));
 });
+
+test('inferRefererPresetFromUrl matches known video hosts and leaves unknown hosts blank', () => {
+  assert.equal(inferRefererPresetFromUrl('https://cdn.vidrock.net/hls/1/master.m3u8'), 'vidrock');
+  assert.equal(inferRefererPresetFromUrl('https://s3.mp4upload.com/d/abc/video.mp4'), 'mp4upload');
+  assert.equal(inferRefererPresetFromUrl('https://node.zokoanime.video/ep1.m3u8'), 'zokoanime');
+  assert.equal(inferRefererPresetFromUrl('https://example.org/file.mp4'), '');
+});
+
+test('looksLikeHtmlOrJsonErrorPayload detects HTML, XML, and JSON errors while allowing MP4 bytes', () => {
+  const enc = new TextEncoder();
+  assert.equal(looksLikeHtmlOrJsonErrorPayload(enc.encode('<!DOCTYPE html><html>blocked</html>')), true);
+  assert.equal(looksLikeHtmlOrJsonErrorPayload(enc.encode('  <html><title>403</title></html>')), true);
+  assert.equal(looksLikeHtmlOrJsonErrorPayload(enc.encode('{"error":"Token expired"}')), true);
+  const mp4Start = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  assert.equal(looksLikeHtmlOrJsonErrorPayload(mp4Start), false);
+});
+
+test('handleMediaProxyRequest rejects disguised HTML 200 OK, retries on 403, and exposes diagnostics', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Disguised HTML error page returned with 200 OK application/octet-stream
+    globalThis.fetch = async () =>
+      new Response('<!DOCTYPE html><html><body>Cloudflare Challenge</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+      });
+
+    const htmlRes = await handleMediaProxyRequest(
+      new URL('https://app.test/api/media/proxy?url=https%3A%2F%2Fcdn.example.com%2Fep1.mp4')
+    );
+    assert.equal(htmlRes.status, 502);
+    assert.ok(htmlRes.headers.get('x-diynosk-proxy-reason')?.includes('HTML/JSON'));
+
+    // 2. Always-403 upstream tries multiple header profiles and sets diagnostic header
+    let attempts = 0;
+    globalThis.fetch = async () => {
+      attempts++;
+      return new Response('Forbidden', { status: 403 });
+    };
+    const blockedRes = await handleMediaProxyRequest(
+      new URL('https://app.test/api/media/proxy?url=https%3A%2F%2Fcdn.vidrock.net%2Fep1.mp4')
+    );
+    assert.equal(blockedRes.status, 403);
+    assert.ok(attempts >= 4);
+    const body = (await blockedRes.json()) as { code?: string; attempts?: number };
+    assert.equal(body.code, 'upstream_hotlink_blocked');
+    assert.equal(body.attempts, attempts);
+    assert.ok(blockedRes.headers.get('x-diynosk-proxy-reason')?.includes('403'));
+
+    // 3. SSRF block on loopback target
+    const ssrfRes = await handleMediaProxyRequest(
+      new URL('https://app.test/api/media/proxy?url=https%3A%2F%2F127.0.0.1%2Fsecret')
+    );
+    assert.equal(ssrfRes.status, 400);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 

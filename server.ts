@@ -89,7 +89,7 @@ app.use((req, res, next) => {
       if (raw.startsWith('/api/media/proxy')) {
         res.setHeader(
           'Access-Control-Expose-Headers',
-          'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified'
+          'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified, X-Diynosk-Proxy-Reason'
         );
       }
       res.status(204).end();
@@ -219,10 +219,10 @@ app.all('/api/media/proxy', async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Range, If-Range');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, If-Range, Content-Type');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified'
+      'Content-Length, Content-Range, Content-Type, Accept-Ranges, Content-Disposition, ETag, Last-Modified, X-Diynosk-Proxy-Reason'
     );
     res.status(204).end();
     return;
@@ -235,6 +235,7 @@ app.all('/api/media/proxy', async (req, res) => {
   try {
     const webRes = await handleMediaProxyRequest(url, {
       range: typeof req.headers.range === 'string' ? req.headers.range : null,
+      ifRange: typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : null,
       method: req.method,
     });
     await sendWebResponse(res, webRes);

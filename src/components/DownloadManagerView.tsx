@@ -549,6 +549,7 @@ export const DownloadManagerView: React.FC<DownloadManagerViewProps> = ({
                             <Lock className="h-3 w-3" aria-hidden="true" />
                             <span>
                               DIYNV1{rec.chunkCount ? ` · ${rec.chunkCount} chunks` : ''}
+                              {rec.storageBackend === 'opfs' ? ' · OPFS' : ''}
                             </span>
                           </span>
                         ) : (

@@ -219,13 +219,14 @@ export async function probeOfflineServerAvailability(
       });
       const latencyMs = Math.max(1, Date.now() - startedAt);
       if (!res.ok) {
+        const proxyReason = res.headers.get('x-diynosk-proxy-reason') || '';
         void res.body?.cancel().catch(() => {});
         const classified = classifyProbeHttpStatus(res.status);
         return {
           status: classified.status,
           statusCode: res.status,
           latencyMs,
-          reason: classified.reason,
+          reason: proxyReason ? proxyReason.slice(0, 80) : classified.reason,
           options: [],
         };
       }
@@ -291,12 +292,13 @@ export async function probeOfflineServerAvailability(
     }
 
     if (headRes && (headRes.status === 403 || headRes.status === 401)) {
+      const proxyReason = headRes.headers.get('x-diynosk-proxy-reason') || '';
       const latencyMs = Math.max(1, Date.now() - startedAt);
       return {
         status: 'blocked',
         statusCode: headRes.status,
         latencyMs,
-        reason: `Blocked (${headRes.status})`,
+        reason: proxyReason ? proxyReason.slice(0, 80) : `Blocked (${headRes.status})`,
         options: [],
       };
     }
@@ -333,6 +335,7 @@ export async function probeOfflineServerAvailability(
       headers: { Range: 'bytes=0-1' },
       signal: controller.signal,
     });
+    const rangeProxyReason = rangeRes.headers.get('x-diynosk-proxy-reason') || '';
     void rangeRes.body?.cancel().catch(() => {});
     const latencyMs = Math.max(1, Date.now() - startedAt);
 
@@ -342,7 +345,7 @@ export async function probeOfflineServerAvailability(
         status: classified.status,
         statusCode: rangeRes.status,
         latencyMs,
-        reason: classified.reason,
+        reason: rangeProxyReason ? rangeProxyReason.slice(0, 80) : classified.reason,
         options: [],
       };
     }

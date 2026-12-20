@@ -7,8 +7,10 @@ import {
   createAssetCipherContext,
   exportVaultAsContainerFile,
   formatStorageError,
+  getActiveStorageBackend,
   getOfflineKeyScope,
   importContainerFileIntoVault,
+  importLocalVideoIntoVault,
   isDisallowedResponseContentType,
   normalizeVideoMimeType,
   parseContentRangeHeader,
@@ -40,6 +42,7 @@ import {
   type MirrorProbeStatus,
   type OfflineChunkKind,
   type OfflineDownloadServer,
+  type OfflineStorageBackend,
 } from './offline';
 
 export {
@@ -49,8 +52,10 @@ export {
   classifyProbeHttpStatus,
   createProbeTimeoutController,
   exportVaultAsContainerFile,
+  getActiveStorageBackend,
   getOfflineKeyScope,
   importContainerFileIntoVault,
+  importLocalVideoIntoVault,
   isRetryableMirrorError,
   pickNextWorkingMirror,
   probeOfflineServerAvailability,
@@ -59,6 +64,7 @@ export {
   type MirrorProbeResult,
   type MirrorProbeStatus,
   type OfflineDownloadServer,
+  type OfflineStorageBackend,
 };
 
 export type OfflineDownloadStatus = 'downloading' | 'paused' | 'completed' | 'failed';
@@ -109,6 +115,7 @@ export interface OfflineVideoRecord {
   encryptedBytes?: number;
   containerFormat?: OfflineContainerFormat;
   containerVersion?: number;
+  storageBackend?: OfflineStorageBackend;
   keyScopeId?: string;
   wrappedKeyB64?: string;
   wrapIvB64?: string;
@@ -227,19 +234,45 @@ export function buildDirectOrProxyCandidates(url: string): string[] {
   if (!clean) return [];
   if (clean.startsWith('/offline-media/') || clean.startsWith('blob:')) return [clean];
 
+  const out: string[] = [];
+  const pushUnique = (u: string) => {
+    if (u && !out.includes(u)) out.push(u);
+  };
+
   const unwrapped = unwrapProxiedMediaUrl(clean);
   if (unwrapped) {
-    const normalizedProxy = buildProxiedMediaUrl(clean);
-    return normalizedProxy !== unwrapped ? [normalizedProxy, unwrapped] : [normalizedProxy];
+    // Prefer direct browser fetch only AFTER proxy if proxy already specifies provider headers,
+    // because some CDNs block cloud proxy IPs while allowing the user's residential IP.
+    pushUnique(buildProxiedMediaUrl(clean));
+    pushUnique(unwrapped);
+    return out;
   }
 
   if (/^https:\/\//i.test(clean)) {
-    const proxied = buildProxiedMediaUrl(clean);
-    return proxied !== clean ? [clean, proxied] : [clean];
+    // Strategy order: direct fetch -> backend proxy (with Referer/Origin header profiles)
+    pushUnique(clean);
+    pushUnique(buildProxiedMediaUrl(clean));
+    return out;
   }
 
   const proxied = buildProxiedMediaUrl(clean);
-  return proxied ? [proxied] : [];
+  if (proxied) pushUnique(proxied);
+  return out;
+}
+
+export async function readProxyDiagnosticReason(response: Response): Promise<string> {
+  const headerReason = response.headers.get('x-diynosk-proxy-reason');
+  if (headerReason) return headerReason.trim().slice(0, 140);
+  const ct = String(response.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('application/json')) {
+    try {
+      const data = (await response.clone().json()) as { reason?: string; error?: string };
+      return String(data?.reason || data?.error || '').trim().slice(0, 140);
+    } catch {
+      return '';
+    }
+  }
+  return '';
 }
 
 export async function fetchStreamWithFallback(
@@ -260,14 +293,24 @@ export async function fetchStreamWithFallback(
     lastUrl = candidate;
     try {
       const res = await fetch(candidate, init);
-      if (res.ok || res.status === 206) {
+      const isBadDisguisedType =
+        (res.ok || res.status === 206) &&
+        isDisallowedResponseContentType(res.headers.get('content-type'));
+
+      if ((res.ok || res.status === 206) && !isBadDisguisedType) {
         return { response: res, resolvedUrl: candidate };
       }
+
       lastResponse = res;
-      // Retry via alternate path on 403/401/5xx (e.g. proxy IP blocked by CDN or CORS block)
+      // Retry via alternate path on 403/401/406/429/5xx OR disguised HTML/JSON 200 OK error pages
       if (
         i < candidates.length - 1 &&
-        (res.status === 403 || res.status === 401 || res.status >= 500)
+        (isBadDisguisedType ||
+          res.status === 403 ||
+          res.status === 401 ||
+          res.status === 406 ||
+          res.status === 429 ||
+          res.status >= 500)
       ) {
         void res.body?.cancel().catch(() => {});
         continue;
@@ -1183,17 +1226,18 @@ export async function getOfflineStorageEstimate(): Promise<OfflineStorageEstimat
   };
 }
 
-function classifyHttpError(status: number, contextLabel = 'download'): string {
+function classifyHttpError(status: number, contextLabel = 'download', detail?: string): string {
+  const suffix = detail ? ` (${detail})` : '';
   if (status === 403 || status === 401) {
-    return 'This server blocked offline downloads (403). Try switching to another server or mirror.';
+    return `This server blocked offline downloads (${status})${suffix}. Try switching to another server or mirror.`;
   }
   if (status === 404 || status === 410) {
-    return 'Stream link expired or was removed (404). Open this title online to refresh the mirror.';
+    return `Stream link expired or was removed (${status})${suffix}. Open this title online to refresh the mirror.`;
   }
   if (status === 429) {
-    return 'Server is rate-limiting requests (429). Wait a moment and tap Retry.';
+    return `Server is rate-limiting requests (429)${suffix}. Wait a moment and tap Retry.`;
   }
-  return `Could not ${contextLabel} (${status}). Try another server or mirror.`;
+  return `Could not ${contextLabel} (${status})${suffix}. Try another server or mirror.`;
 }
 
 async function storeEncryptedChunk(params: {
@@ -1317,6 +1361,8 @@ export async function startOfflineDownload(params: {
     ]);
   }
 
+  const storageBackend = await getActiveStorageBackend();
+
   let record: OfflineVideoRecord = {
     id,
     watchIdentity: params.watchIdentity,
@@ -1352,6 +1398,7 @@ export async function startOfflineDownload(params: {
     encryptedBytes: canResumeEncrypted ? existingRec?.encryptedBytes || 0 : 0,
     containerFormat: 'diynosk',
     containerVersion: CONTAINER_VERSION,
+    storageBackend,
     keyScopeId: cipher.wrappedKey.keyScopeId,
     wrappedKeyB64: cipher.wrappedKey.wrappedKeyB64,
     wrapIvB64: cipher.wrappedKey.wrapIvB64,
@@ -1750,66 +1797,233 @@ export async function startOfflineDownload(params: {
         }
       }
 
+      // Helper: Fallback Strategy — Range-chunked MP4 downloader (2 MiB windows with per-chunk retry)
+      const downloadMp4ViaRangeChunks = async (startOffset = 0, knownTotal = 0): Promise<boolean> => {
+        let cursor = startOffset;
+        let total = knownTotal;
+        let loadedPlain = existingPlainBytes;
+        let loadedCipher = existingCipherBytes;
+        let sessionBytes = 0;
+        let firstChunkHash: string | undefined;
+
+        while (true) {
+          if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          const rangeEnd = total > 0 ? Math.min(total - 1, cursor + OFFLINE_MP4_CHUNK_BYTES - 1) : cursor + OFFLINE_MP4_CHUNK_BYTES - 1;
+          let chunkBuf: Uint8Array | null = null;
+          let chunkCt = mimeType;
+          let chunkRangeTotal: number | null = null;
+          let chunkStatus = 0;
+
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const { response: rangeRes } = await fetchStreamWithFallback(params.streamUrl, {
+                signal: controller.signal,
+                headers: { Range: `bytes=${cursor}-${rangeEnd}` },
+              });
+              chunkStatus = rangeRes.status;
+              if (rangeRes.status !== 206) {
+                void rangeRes.body?.cancel().catch(() => {});
+                if (attempt === 0 && (rangeRes.status >= 500 || rangeRes.status === 429)) {
+                  continue;
+                }
+                return false;
+              }
+              const ct = rangeRes.headers.get('content-type');
+              if (isDisallowedResponseContentType(ct)) {
+                void rangeRes.body?.cancel().catch(() => {});
+                return false;
+              }
+              const rInfo = parseContentRangeHeader(rangeRes.headers.get('content-range'));
+              if (!rInfo || rInfo.start !== cursor) {
+                void rangeRes.body?.cancel().catch(() => {});
+                return false;
+              }
+              chunkRangeTotal = rInfo.total;
+              chunkCt = normalizeVideoMimeType(ct);
+              chunkBuf = new Uint8Array(await rangeRes.arrayBuffer());
+              if (chunkBuf.byteLength > 0) break;
+            } catch (err: any) {
+              if (err?.name === 'AbortError' || controller.signal.aborted) throw err;
+              if (attempt === 1 && cursor === 0) return false;
+              if (attempt === 1) throw err;
+            }
+          }
+
+          if (!chunkBuf || chunkBuf.byteLength === 0 || chunkStatus !== 206) {
+            return false;
+          }
+
+          if (nextChunkIndex === 0) {
+            const startCheck = validateProgressiveVideoStart(chunkBuf, chunkCt);
+            if (!startCheck.ok) {
+              throw new Error(startCheck.reason || 'Downloaded video header is invalid.');
+            }
+            mimeType = startCheck.mimeType;
+            firstChunkHash = await sha256Hex(chunkBuf);
+          }
+
+          if (chunkRangeTotal && chunkRangeTotal > 0) {
+            total = chunkRangeTotal;
+          }
+
+          const chunkIdx = nextChunkIndex++;
+          const { cipherLen } = await storeEncryptedChunk({
+            cipher,
+            downloadId: id,
+            index: chunkIdx,
+            kind: 'mp4',
+            key: `chunk-${chunkIdx}`,
+            contentType: mimeType,
+            plainBytes: chunkBuf,
+            includeHash: chunkIdx === 0,
+          });
+          loadedPlain += chunkBuf.byteLength;
+          loadedCipher += cipherLen;
+          sessionBytes += chunkBuf.byteLength;
+          cursor += chunkBuf.byteLength;
+
+          const pct =
+            total > 0
+              ? Math.min(99, Math.round((loadedPlain / total) * 100))
+              : Math.min(95, Math.max(1, Math.round(loadedPlain / (1024 * 1024))));
+          await updateRecord({
+            bytesDownloaded: loadedPlain,
+            totalBytes: total > 0 ? total : loadedPlain,
+            encryptedBytes: loadedCipher,
+            chunkCount: nextChunkIndex,
+            mimeType,
+            speedBytesPerSec: computeSpeed(sessionBytes),
+            progressPercent: pct,
+          });
+
+          if (total > 0 && cursor >= total) break;
+          if (chunkBuf.byteLength < rangeEnd - (cursor - chunkBuf.byteLength) + 1 && !total) {
+            break;
+          }
+        }
+
+        if (nextChunkIndex === 0 || loadedPlain < 1024) {
+          return false;
+        }
+        if (total > 0 && loadedPlain !== total) {
+          throw new Error(
+            `Download stopped early (${formatBytesCompact(loadedPlain)} of ${formatBytesCompact(total)}). Tap Retry to resume.`
+          );
+        }
+
+        const verifyChunk0 = await vaultGetChunk(id, 'chunk-0');
+        if (!verifyChunk0) {
+          throw new Error('Stored offline video failed post-write verification.');
+        }
+        const verifyPlain0 = await cipher.decryptChunk(
+          verifyChunk0.key,
+          verifyChunk0.iv,
+          verifyChunk0.ciphertext
+        );
+        const finalStartCheck = validateProgressiveVideoStart(verifyPlain0, mimeType);
+        if (!finalStartCheck.ok) {
+          throw new Error(finalStartCheck.reason || 'Stored video header failed integrity check.');
+        }
+
+        await updateRecord(
+          {
+            status: 'completed',
+            bytesDownloaded: loadedPlain,
+            totalBytes: loadedPlain,
+            encryptedBytes: loadedCipher,
+            chunkCount: nextChunkIndex,
+            mimeType: finalStartCheck.mimeType,
+            progressPercent: 100,
+            speedBytesPerSec: 0,
+            pausedAt: undefined,
+            error: undefined,
+            integrityHash: firstChunkHash || (await sha256Hex(verifyPlain0)),
+            verifiedAt: Date.now(),
+            completedAt: Date.now(),
+          },
+          true
+        );
+        return true;
+      };
+
       const reqHeaders: Record<string, string> = {};
       if (existingPlainBytes > 0) {
         reqHeaders.Range = `bytes=${existingPlainBytes}-`;
       }
 
-      const { response: res } = await fetchStreamWithFallback(params.streamUrl, {
-        signal: controller.signal,
-        headers: reqHeaders,
-      });
-      if (!res.ok && res.status !== 206) {
-        void res.body?.cancel().catch(() => {});
-        throw new Error(classifyHttpError(res.status, 'download video'));
-      }
-
-      const rawCt = res.headers.get('content-type');
-      if (isDisallowedResponseContentType(rawCt)) {
-        void res.body?.cancel().catch(() => {});
-        throw new Error('Server returned a web page or JSON error instead of a video file.');
-      }
-
-      let expectedTotalBytes = 0;
-      const contentRangeHeader = res.headers.get('content-range');
-      const rangeInfo = parseContentRangeHeader(contentRangeHeader);
-      const clHeader = Number(res.headers.get('content-length') || 0);
-
-      if (res.status === 206 && existingPlainBytes > 0) {
-        if (rangeInfo && rangeInfo.start === existingPlainBytes) {
-          if (rangeInfo.total) expectedTotalBytes = rangeInfo.total;
-          else if (clHeader > 0) expectedTotalBytes = existingPlainBytes + clHeader;
+      let activeRes: Response | null = null;
+      let initialFailureErr: Error | null = null;
+      try {
+        const { response: res } = await fetchStreamWithFallback(params.streamUrl, {
+          signal: controller.signal,
+          headers: reqHeaders,
+        });
+        if (res.ok || res.status === 206) {
+          const rawCt = res.headers.get('content-type');
+          if (isDisallowedResponseContentType(rawCt)) {
+            void res.body?.cancel().catch(() => {});
+            initialFailureErr = new Error(
+              'Server returned a web page or JSON error instead of a video file.'
+            );
+          } else {
+            activeRes = res;
+          }
         } else {
-          // Server ignored/shifted our Range offset — restart cleanly to avoid corrupt concatenation
+          const diag = await readProxyDiagnosticReason(res);
           void res.body?.cancel().catch(() => {});
-          await resetPartialVault();
-          const { response: freshRes } = await fetchStreamWithFallback(params.streamUrl, {
-            signal: controller.signal,
-          });
-          if (!freshRes.ok) {
-            void freshRes.body?.cancel().catch(() => {});
-            throw new Error(classifyHttpError(freshRes.status, 'download video'));
-          }
-          if (isDisallowedResponseContentType(freshRes.headers.get('content-type'))) {
-            void freshRes.body?.cancel().catch(() => {});
-            throw new Error('Server returned a web page or JSON error instead of a video file.');
-          }
-          mimeType = normalizeVideoMimeType(freshRes.headers.get('content-type'));
-          const freshCl = Number(freshRes.headers.get('content-length') || 0);
-          if (freshCl > 0) expectedTotalBytes = freshCl;
-          // Recurse logic via helper below using freshRes
-          await streamMp4BodyToVault(freshRes);
-          return record;
+          initialFailureErr = new Error(classifyHttpError(res.status, 'download video', diag));
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) throw err;
+        initialFailureErr = err instanceof Error ? err : new Error('Could not reach stream server.');
+      }
+
+      if (!activeRes) {
+        // Real fallback strategy: try Range-chunked fetch (2 MiB windows) before failing mirror
+        const recovered = await downloadMp4ViaRangeChunks(existingPlainBytes, 0);
+        if (!recovered) {
+          throw initialFailureErr || new Error('Could not download video from this mirror.');
         }
       } else {
-        if (existingPlainBytes > 0) {
-          await resetPartialVault();
-        }
-        if (rangeInfo?.total) expectedTotalBytes = rangeInfo.total;
-        else if (clHeader > 0) expectedTotalBytes = clHeader;
-      }
+        const rawCt = activeRes.headers.get('content-type');
+        let expectedTotalBytes = 0;
+        const contentRangeHeader = activeRes.headers.get('content-range');
+        const rangeInfo = parseContentRangeHeader(contentRangeHeader);
+        const clHeader = Number(activeRes.headers.get('content-length') || 0);
 
-      mimeType = normalizeVideoMimeType(rawCt);
+        if (activeRes.status === 206 && existingPlainBytes > 0) {
+          if (rangeInfo && rangeInfo.start === existingPlainBytes) {
+            if (rangeInfo.total) expectedTotalBytes = rangeInfo.total;
+            else if (clHeader > 0) expectedTotalBytes = existingPlainBytes + clHeader;
+          } else {
+            // Server ignored/shifted our Range offset — restart cleanly to avoid corrupt concatenation
+            void activeRes.body?.cancel().catch(() => {});
+            await resetPartialVault();
+            const { response: freshRes } = await fetchStreamWithFallback(params.streamUrl, {
+              signal: controller.signal,
+            });
+            if (!freshRes.ok) {
+              const diag = await readProxyDiagnosticReason(freshRes);
+              void freshRes.body?.cancel().catch(() => {});
+              throw new Error(classifyHttpError(freshRes.status, 'download video', diag));
+            }
+            if (isDisallowedResponseContentType(freshRes.headers.get('content-type'))) {
+              void freshRes.body?.cancel().catch(() => {});
+              throw new Error('Server returned a web page or JSON error instead of a video file.');
+            }
+            mimeType = normalizeVideoMimeType(freshRes.headers.get('content-type'));
+            const freshCl = Number(freshRes.headers.get('content-length') || 0);
+            if (freshCl > 0) expectedTotalBytes = freshCl;
+            activeRes = freshRes;
+          }
+        } else {
+          if (existingPlainBytes > 0) {
+            await resetPartialVault();
+          }
+          if (rangeInfo?.total) expectedTotalBytes = rangeInfo.total;
+          else if (clHeader > 0) expectedTotalBytes = clHeader;
+          mimeType = normalizeVideoMimeType(rawCt);
+        }
 
       async function streamMp4BodyToVault(response: Response): Promise<void> {
         if (expectedTotalBytes > 0) {
@@ -1975,7 +2189,8 @@ export async function startOfflineDownload(params: {
         );
       }
 
-      await streamMp4BodyToVault(res);
+      await streamMp4BodyToVault(activeRes);
+      }
     }
 
     if (activeControllers.get(id) === controller) {

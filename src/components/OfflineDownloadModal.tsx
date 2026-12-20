@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -8,13 +8,16 @@ import {
   Loader2,
   RotateCcw,
   ShieldOff,
+  Upload,
   X,
 } from 'lucide-react';
 import {
   formatBytesCompact,
+  getActiveStorageBackend,
   getOfflineStorageEstimate,
   type OfflineDownloadServer,
   type OfflineQualityOption,
+  type OfflineStorageBackend,
   type OfflineStorageEstimate,
 } from '../services/offlineDownloads';
 
@@ -53,6 +56,10 @@ interface OfflineDownloadModalProps {
   onSelect: (option: OfflineQualityOption, serverId?: string) => void;
   onRetry?: () => void;
   onExportMp4?: (server?: OfflineDownloadServer, option?: OfflineQualityOption) => void;
+  onImportLocalVideo?: (
+    file: File,
+    onProgress: (percent: number, stage: string) => void
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -74,10 +81,19 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
   onSelect,
   onRetry,
   onExportMp4,
+  onImportLocalVideo,
   onClose,
 }) => {
   const [selectedId, setSelectedId] = useState<string>('');
   const [workingOnly, setWorkingOnly] = useState(false);
+  const [storageBackend, setStorageBackend] = useState<OfflineStorageBackend>('indexeddb');
+  const [localImportState, setLocalImportState] = useState<{
+    busy: boolean;
+    percent: number;
+    stage: string;
+    error: string;
+  }>({ busy: false, percent: 0, stage: '', error: '' });
+  const localFileInputRef = useRef<HTMLInputElement | null>(null);
   const [storage, setStorage] = useState<OfflineStorageEstimate>({
     usageBytes: 0,
     quotaBytes: 0,
@@ -89,7 +105,9 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setWorkingOnly(false);
+    setLocalImportState({ busy: false, percent: 0, stage: '', error: '' });
     void getOfflineStorageEstimate().then(setStorage);
+    void getActiveStorageBackend().then(setStorageBackend);
   }, [open]);
 
   const hasServers = servers.length > 0;
@@ -546,11 +564,48 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
             </div>
           )}
 
+          {/* Per-mirror failure diagnostics when all checked servers failed/blocked */}
+          {hasServers && checkingCount === 0 && readyServers.length === 0 && (
+            <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-3.5 py-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-rose-200">
+                  Mirror diagnostics ({servers.length} failed)
+                </span>
+                <span className="text-[10px] text-rose-200/80">
+                  Direct + Proxy + Range checked
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-[#fda4af]/90">
+                Remote CDNs rejected automated requests (hotlink protection, IP gating, or expired
+                signed URLs). You can still import a local video file below to encrypt &amp; watch
+                offline inside DIYNOSK.
+              </p>
+              <div className="max-h-[112px] overflow-y-auto episode-scroll space-y-1 pr-1">
+                {servers.map((s) => (
+                  <div
+                    key={`diag-${s.id}`}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-black/30 px-2.5 py-1.5 text-[10px]"
+                  >
+                    <span className="truncate font-semibold text-[#e5e0e2]">{s.label}</span>
+                    <span className="shrink-0 tabular-nums text-rose-300">
+                      {s.statusCode ? `HTTP ${s.statusCode} · ` : ''}
+                      {s.reason || 'Unavailable'}
+                      {s.latencyMs ? ` (${s.latencyMs}ms)` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Storage Footer */}
-          <div className="flex items-center justify-between gap-2 rounded-xl bg-white/[0.03] px-3.5 py-2.5 text-[11px] text-[#9e989a] tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/[0.03] px-3.5 py-2.5 text-[11px] text-[#9e989a] tabular-nums">
             <span className="inline-flex items-center gap-1.5">
               <HardDrive className="h-3.5 w-3.5 text-[#b5afb2]" aria-hidden="true" />
-              <span>DIYNOSK storage used: {formatBytesCompact(storage.downloadsBytes)}</span>
+              <span>
+                DIYNOSK storage: {formatBytesCompact(storage.downloadsBytes)} ·{' '}
+                {storageBackend === 'opfs' ? 'OPFS disk vault' : 'IndexedDB'}
+              </span>
             </span>
             {freeBytes > 0 && <span>{formatBytesCompact(freeBytes)} free</span>}
           </div>
@@ -559,7 +614,7 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
           <div className="space-y-2">
             <button
               type="button"
-              disabled={!canSaveOffline}
+              disabled={!canSaveOffline || localImportState.busy}
               onClick={() => selectedOption && onSelect(selectedOption, activeServer?.id)}
               className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#e11d48] px-4 text-sm font-semibold text-white hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
@@ -576,7 +631,7 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
             {onExportMp4 && (
               <button
                 type="button"
-                disabled={hasServers && checkingCount === servers.length}
+                disabled={(hasServers && checkingCount === servers.length) || localImportState.busy}
                 onClick={() => {
                   const chosenOpt =
                     mp4TargetServer?.id === activeServer?.id
@@ -594,6 +649,63 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
                     : 'Download MP4 (Standard playable file)'}
                 </span>
               </button>
+            )}
+
+            {onImportLocalVideo && (
+              <div className="space-y-1.5">
+                <input
+                  ref={localFileInputRef}
+                  type="file"
+                  accept="video/mp4,video/webm,video/quicktime,video/x-matroska,.mp4,.webm,.mov,.mkv,.ts"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (localFileInputRef.current) localFileInputRef.current.value = '';
+                    if (!file) return;
+                    setLocalImportState({
+                      busy: true,
+                      percent: 1,
+                      stage: 'Validating video file…',
+                      error: '',
+                    });
+                    void onImportLocalVideo(file, (percent, stage) => {
+                      setLocalImportState({ busy: true, percent, stage, error: '' });
+                    })
+                      .then(() => {
+                        setLocalImportState({ busy: false, percent: 100, stage: '', error: '' });
+                        onClose();
+                      })
+                      .catch((err: any) => {
+                        setLocalImportState({
+                          busy: false,
+                          percent: 0,
+                          stage: '',
+                          error: err?.message || 'Could not import and encrypt local video.',
+                        });
+                      });
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={localImportState.busy}
+                  onClick={() => localFileInputRef.current?.click()}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-4 text-xs font-semibold text-emerald-200 hover:border-emerald-400/50 hover:bg-emerald-500/[0.12] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {localImportState.busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {localImportState.busy
+                      ? `${localImportState.stage || 'Encrypting…'} (${localImportState.percent}%)`
+                      : 'Import & encrypt local video into DIYNOSK'}
+                  </span>
+                </button>
+                {localImportState.error && (
+                  <p className="text-center text-[11px] text-[#fda4af]">{localImportState.error}</p>
+                )}
+              </div>
             )}
           </div>
 

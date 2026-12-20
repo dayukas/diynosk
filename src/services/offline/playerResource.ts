@@ -12,7 +12,9 @@
 
 import {
   bytesToBase64,
+  createAssetCipherContext,
   restoreAssetCipherContext,
+  sha256Hex,
   type AssetCipherContext,
   type WrappedAssetKey,
 } from './crypto';
@@ -35,6 +37,7 @@ import {
   vaultPutChunk,
   vaultPutRecord,
 } from './indexedDbStore';
+import { getActiveStorageBackend, type OfflineStorageBackend } from './opfsStore';
 import {
   isFragmentedMp4Header,
   validateHlsManifestPayload,
@@ -667,6 +670,171 @@ export async function importContainerFileIntoVault(
     return record;
   } catch (err) {
     await vaultDeleteChunksForDownload(meta.downloadId).catch(() => {});
+    throw err;
+  }
+}
+
+export interface ImportLocalVideoParams {
+  file: Blob & { name?: string };
+  id: string;
+  watchIdentity: string;
+  title: string;
+  kind: 'Film' | 'Series' | 'Anime';
+  format?: string;
+  season: number;
+  episode: number;
+  episodeLabel: string;
+  poster?: string;
+  year?: string;
+  genres?: string[];
+  quality?: string;
+  durationSeconds?: number;
+  chunkSizeBytes?: number;
+  onProgress?: (percent: number, stage: string) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Encrypt and store a user-selected local video file (.mp4/.webm/.mkv/.mov)
+ * into DIYNOSK's offline vault (OPFS with IndexedDB fallback) in 2 MiB chunks
+ * so large episodes never blow up mobile RAM.
+ */
+export async function importLocalVideoIntoVault(
+  params: ImportLocalVideoParams
+): Promise<
+  VaultPlayableMeta & {
+    status: 'completed';
+    progressPercent: number;
+    sourceLabel: string;
+    containerFormat: 'diynosk';
+    containerVersion: number;
+    storageBackend: OfflineStorageBackend;
+    encryptedBytes: number;
+    verifiedAt: number;
+  }
+> {
+  const { file, id } = params;
+  if (!file || file.size < 1024) {
+    throw new Error('Selected video file is empty or too small to play.');
+  }
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Web Crypto encryption is unavailable in this browser context (HTTPS required).');
+  }
+
+  const chunkSize = Math.max(256 * 1024, params.chunkSizeBytes || 2 * 1024 * 1024);
+  const totalChunks = Math.ceil(file.size / chunkSize);
+
+  // Peek & validate container start before allocating keys or deleting old chunks
+  const headBytes = new Uint8Array(await file.slice(0, Math.min(file.size, 64 * 1024)).arrayBuffer());
+  const startCheck = validateProgressiveVideoStart(headBytes, file.type || 'video/mp4');
+  if (!startCheck.ok) {
+    throw new Error(
+      startCheck.reason || 'Selected file does not look like a valid MP4/WebM/TS video.'
+    );
+  }
+
+  const storageBackend = await getActiveStorageBackend();
+  const cipher = await createAssetCipherContext(id, undefined, CONTAINER_VERSION);
+  await vaultDeleteChunksForDownload(id).catch(() => {});
+
+  let totalPlainBytes = 0;
+  let totalCipherBytes = 0;
+  let firstChunkHash = '';
+
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const start = i * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const plainBytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      if (plainBytes.byteLength === 0) continue;
+
+      const key = `chunk-${i}`;
+      const { iv, ciphertext } = await cipher.encryptChunk(key, plainBytes);
+      const sha256 = i === 0 ? await sha256Hex(plainBytes) : undefined;
+      if (i === 0 && sha256) firstChunkHash = sha256;
+
+      await vaultPutChunk({
+        id: `${id}::${key}`,
+        downloadId: id,
+        index: i,
+        kind: 'mp4',
+        key,
+        contentType: startCheck.mimeType,
+        plainBytes: plainBytes.byteLength,
+        cipherBytes: ciphertext.byteLength,
+        iv,
+        ciphertext,
+        storageBackend,
+        ...(sha256 ? { sha256 } : {}),
+      });
+
+      totalPlainBytes += plainBytes.byteLength;
+      totalCipherBytes += ciphertext.byteLength;
+
+      params.onProgress?.(
+        Math.min(98, Math.round(((i + 1) / totalChunks) * 98)),
+        `Encrypting chunk ${i + 1}/${totalChunks}`
+      );
+    }
+
+    if (totalPlainBytes !== file.size || totalPlainBytes < 1024) {
+      throw new Error('Imported file size verification failed.');
+    }
+
+    // Verify chunk 0 decrypts cleanly back from OPFS/IndexedDB before marking complete
+    const verifyRow = await vaultGetChunk(id, 'chunk-0');
+    if (!verifyRow) {
+      throw new Error('Encrypted local video failed post-write verification.');
+    }
+    const verifyPlain = await cipher.decryptChunk(verifyRow.key, verifyRow.iv, verifyRow.ciphertext);
+    const verifyCheck = validateProgressiveVideoStart(verifyPlain, startCheck.mimeType);
+    if (!verifyCheck.ok) {
+      throw new Error(verifyCheck.reason || 'Decrypted local video header failed verification.');
+    }
+
+    const record = {
+      id,
+      watchIdentity: params.watchIdentity,
+      title: params.title,
+      kind: params.kind,
+      ...(params.format ? { format: params.format } : {}),
+      season: Math.max(1, Math.floor(Number(params.season) || 1)),
+      episode: Math.max(1, Math.floor(Number(params.episode) || 1)),
+      episodeLabel: params.episodeLabel,
+      poster: params.poster || '',
+      year: params.year || '',
+      genres: params.genres || [],
+      quality: params.quality || 'Local',
+      streamFormat: 'mp4' as const,
+      mimeType: verifyCheck.mimeType,
+      sourceLabel: 'Imported Local Video',
+      status: 'completed' as const,
+      bytesDownloaded: totalPlainBytes,
+      totalBytes: totalPlainBytes,
+      encryptedBytes: totalCipherBytes,
+      progressPercent: 100,
+      durationSeconds: Number(params.durationSeconds) || 0,
+      chunkCount: totalChunks,
+      chunkSize,
+      encrypted: true,
+      containerFormat: 'diynosk' as const,
+      containerVersion: CONTAINER_VERSION,
+      storageBackend,
+      keyScopeId: cipher.wrappedKey.keyScopeId,
+      wrappedKeyB64: cipher.wrappedKey.wrappedKeyB64,
+      wrapIvB64: cipher.wrappedKey.wrapIvB64,
+      integrityHash: firstChunkHash || (await sha256Hex(verifyPlain)),
+      verifiedAt: Date.now(),
+      createdAt: Date.now(),
+      completedAt: Date.now(),
+    };
+
+    await vaultPutRecord(record);
+    params.onProgress?.(100, 'Encrypted & saved offline');
+    return record;
+  } catch (err) {
+    await vaultDeleteChunksForDownload(id).catch(() => {});
     throw err;
   }
 }

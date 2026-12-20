@@ -109,8 +109,10 @@ import {
   cancelOfflineDownload,
   classifyProbeHttpStatus,
   fetchStreamWithFallback,
+  importLocalVideoIntoVault,
   isHlsStreamUrl,
   isRetryableMirrorError,
+  listOfflineDownloads,
   loadOfflinePlaybackResource,
   parseHlsQualitiesFromManifest,
   pickNextWorkingMirror,
@@ -6630,6 +6632,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
         onSelect={(opt, srvId) => void handleConfirmOfflineDownload(opt, srvId)}
         onRetry={() => void handleOpenOfflineQualityPicker()}
         onExportMp4={(srv, opt) => void handleStartMp4Download(srv, opt)}
+        onImportLocalVideo={async (file, onProgress) => {
+          const rec = await importLocalVideoIntoVault({
+            file,
+            id: currentOfflineId,
+            watchIdentity,
+            title: currentTitle.title,
+            kind: currentTitle.kind,
+            format: currentTitle.format,
+            season: currentTitle.season,
+            episode: currentTitle.episode,
+            episodeLabel,
+            poster: currentTitle.poster || '',
+            year: currentTitle.year || '',
+            genres: currentTitle.genres || [],
+            quality: 'Local',
+            durationSeconds: currentTitle.durationSeconds || 0,
+            onProgress,
+          });
+          await listOfflineDownloads();
+          onShowToast(
+            `Encrypted "${rec.title}" into DIYNOSK (${rec.storageBackend === 'opfs' ? 'OPFS' : 'IndexedDB'})`
+          );
+        }}
         onClose={() => {
           downloadProbeAbortRef.current?.abort();
           setDownloadModalOpen(false);

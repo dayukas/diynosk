@@ -11,6 +11,14 @@
 
 import { setKeyPersistenceAdapter } from './crypto';
 import type { OfflineChunkKind } from './container';
+import {
+  isOpfsAvailable,
+  opfsClearAll,
+  opfsDeleteDownload,
+  opfsReadChunk,
+  opfsWriteChunk,
+  type OfflineStorageBackend,
+} from './opfsStore';
 
 export const VAULT_DB_NAME = 'diynosk-offline-vault-v2';
 export const VAULT_DB_VERSION = 1;
@@ -29,6 +37,7 @@ export interface StoredEncryptedChunk {
   cipherBytes: number;
   iv: Uint8Array;
   ciphertext: ArrayBuffer;
+  storageBackend?: OfflineStorageBackend;
   sha256?: string;
 }
 
@@ -182,10 +191,36 @@ export async function vaultDeleteRecord(id: string): Promise<void> {
 }
 
 export async function vaultPutChunk(chunk: StoredEncryptedChunk): Promise<void> {
+  const preferOpfs = chunk.storageBackend !== 'indexeddb' && (await isOpfsAvailable());
+  let rowToStore: StoredEncryptedChunk = chunk;
+
+  if (preferOpfs) {
+    try {
+      await opfsWriteChunk(chunk.downloadId, chunk.key, chunk.ciphertext);
+      // Keep only metadata + IV in IndexedDB; heavy encrypted bytes live on disk in OPFS
+      rowToStore = {
+        ...chunk,
+        storageBackend: 'opfs',
+        ciphertext: new ArrayBuffer(0),
+      };
+    } catch {
+      // OPFS write failed (e.g., transient quota/permission issue) — gracefully store in IndexedDB
+      rowToStore = {
+        ...chunk,
+        storageBackend: 'indexeddb',
+      };
+    }
+  } else {
+    rowToStore = {
+      ...chunk,
+      storageBackend: 'indexeddb',
+    };
+  }
+
   const db = await openVaultDb();
   const tx = db.transaction(VAULT_CHUNKS_STORE, 'readwrite');
-  tx.objectStore(VAULT_CHUNKS_STORE).put(chunk);
-  await awaitTx(tx, 'Could not save encrypted video chunk to IndexedDB.');
+  tx.objectStore(VAULT_CHUNKS_STORE).put(rowToStore);
+  await awaitTx(tx, 'Could not save encrypted video chunk to offline storage.');
 }
 
 export async function vaultGetChunk(
@@ -198,7 +233,21 @@ export async function vaultGetChunk(
     tx.objectStore(VAULT_CHUNKS_STORE).get(buildChunkStorageId(downloadId, key)),
     'Could not read encrypted video chunk.'
   );
-  return res || null;
+  if (!res) return null;
+
+  if (res.storageBackend === 'opfs' || (!res.ciphertext?.byteLength && res.cipherBytes > 0)) {
+    const opfsBuf = await opfsReadChunk(downloadId, key);
+    if (!opfsBuf || opfsBuf.byteLength === 0) {
+      return null;
+    }
+    return {
+      ...res,
+      storageBackend: 'opfs',
+      ciphertext: opfsBuf,
+    };
+  }
+
+  return res;
 }
 
 export async function vaultListChunkHeadersForDownload(
@@ -229,6 +278,7 @@ export async function vaultListChunkHeadersForDownload(
         plainBytes: val.plainBytes,
         cipherBytes: val.cipherBytes,
         iv: val.iv,
+        storageBackend: val.storageBackend || 'indexeddb',
         sha256: val.sha256,
       });
       cursor.continue();
@@ -247,18 +297,21 @@ export async function vaultDeleteChunksForDownload(downloadId: string): Promise<
   const index = tx.objectStore(VAULT_CHUNKS_STORE).index('by_downloadId');
   const range = IDBKeyRange.only(downloadId);
 
-  await new Promise<void>((resolve, reject) => {
-    const req = index.openKeyCursor(range);
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) return;
-      tx.objectStore(VAULT_CHUNKS_STORE).delete(cursor.primaryKey);
-      cursor.continue();
-    };
-    req.onerror = () => reject(new Error(formatStorageError(req.error, 'Could not clear offline chunks.')));
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(new Error(formatStorageError(tx.error, 'Could not clear offline chunks.')));
-  });
+  await Promise.all([
+    opfsDeleteDownload(downloadId).catch(() => {}),
+    new Promise<void>((resolve, reject) => {
+      const req = index.openKeyCursor(range);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        tx.objectStore(VAULT_CHUNKS_STORE).delete(cursor.primaryKey);
+        cursor.continue();
+      };
+      req.onerror = () => reject(new Error(formatStorageError(req.error, 'Could not clear offline chunks.')));
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(new Error(formatStorageError(tx.error, 'Could not clear offline chunks.')));
+    }),
+  ]);
 }
 
 export async function vaultClearAllData(): Promise<void> {
@@ -266,5 +319,8 @@ export async function vaultClearAllData(): Promise<void> {
   const tx = db.transaction([VAULT_RECORDS_STORE, VAULT_CHUNKS_STORE], 'readwrite');
   tx.objectStore(VAULT_RECORDS_STORE).clear();
   tx.objectStore(VAULT_CHUNKS_STORE).clear();
-  await awaitTx(tx, 'Could not clear offline vault.');
+  await Promise.all([
+    awaitTx(tx, 'Could not clear offline vault.'),
+    opfsClearAll().catch(() => {}),
+  ]);
 }
