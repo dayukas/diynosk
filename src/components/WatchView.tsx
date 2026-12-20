@@ -107,11 +107,18 @@ import { buildEpisodeDownloadFilename, exportStreamAsMp4 } from '../services/mp4
 import {
   buildOfflineDownloadId,
   cancelOfflineDownload,
+  classifyProbeHttpStatus,
+  fetchStreamWithFallback,
+  isHlsStreamUrl,
+  isRetryableMirrorError,
   loadOfflinePlaybackResource,
-  probeStreamOfflineQualities,
+  parseHlsQualitiesFromManifest,
+  pickNextWorkingMirror,
+  probeOfflineServerAvailability,
   resumeOfflineDownload,
   startOfflineDownload,
   useOfflineDownloads,
+  type OfflineDownloadServer,
   type OfflinePlaybackResource,
   type OfflineQualityOption,
 } from '../services/offlineDownloads';
@@ -356,6 +363,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [downloadQualityLoading, setDownloadQualityLoading] = useState(false);
   const [downloadQualityError, setDownloadQualityError] = useState('');
   const [downloadQualityOptions, setDownloadQualityOptions] = useState<OfflineQualityOption[]>([]);
+  const [downloadServers, setDownloadServers] = useState<OfflineDownloadServer[]>([]);
+  const [downloadSelectedServerId, setDownloadSelectedServerId] = useState<string>('');
+  const downloadServersRef = useRef<OfflineDownloadServer[]>([]);
+  downloadServersRef.current = downloadServers;
+  const downloadManualServerPickRef = useRef<boolean>(false);
   const [downloadExternalLinks, setDownloadExternalLinks] = useState<ExternalDownloadLink[]>([]);
   const downloadProbeAbortRef = useRef<AbortController | null>(null);
   const [mp4Downloading, setMp4Downloading] = useState(false);
@@ -2766,98 +2778,245 @@ export const WatchView: React.FC<WatchViewProps> = ({
     ]
   );
 
-  const handleStartMp4Download = useCallback(async () => {
-    if (mp4Downloading) {
-      mp4AbortRef.current?.abort();
-      setMp4Downloading(false);
-      onShowToast('MP4 download cancelled');
-      return;
-    }
-
-    const filename = buildEpisodeDownloadFilename({
-      title: currentTitle.title,
-      kind: currentTitle.kind,
-      season: currentTitle.season,
-      episode: currentTitle.episode,
-    });
-
-    const target =
-      currentOfflineRecord?.status === 'completed'
-        ? { url: '', quality: currentOfflineRecord.quality, label: 'Offline Copy' }
-        : await resolveDownloadableTarget(true);
-
-    if (!target) {
-      onShowToast('No direct MP4/HLS download stream found for this title — try Arabic server first.');
-      return;
-    }
-
-    const ctrl = new AbortController();
-    mp4AbortRef.current = ctrl;
-    setMp4Downloading(true);
-    setMp4ProgressPercent(1);
-    onShowToast(`Preparing .MP4 (${target.quality || 'HD'})…`);
-
-    try {
-      await exportStreamAsMp4({
-        streamUrl: target.url,
-        downloadProxyUrl: target.downloadProxyUrl,
-        filename,
-        preferredTrack: audioTrack,
-        offlineId: currentOfflineRecord?.status === 'completed' ? currentOfflineId : undefined,
-        signal: ctrl.signal,
-        onProgress: (pct) => setMp4ProgressPercent(pct),
-      });
-      setMp4Downloading(false);
-      setMp4ProgressPercent(100);
-      onShowToast(`Saved ${filename}`);
-    } catch (err: any) {
-      setMp4Downloading(false);
-      if (err?.name !== 'AbortError') {
-        onShowToast(err?.message || 'Could not export MP4.');
+  const handleStartMp4Download = useCallback(
+    async (
+      preferredServer?: OfflineDownloadServer,
+      preferredOption?: OfflineQualityOption
+    ) => {
+      if (mp4Downloading) {
+        mp4AbortRef.current?.abort();
+        setMp4Downloading(false);
+        onShowToast('MP4 download cancelled');
+        return;
       }
-    }
-  }, [
-    mp4Downloading,
-    currentTitle,
-    currentOfflineRecord,
-    currentOfflineId,
-    resolveDownloadableTarget,
-    audioTrack,
-    onShowToast,
-  ]);
 
-  const handleConfirmOfflineDownload = useCallback(
-    async (option: OfflineQualityOption) => {
-      setDownloadModalOpen(false);
-      setDownloadPanelOpen(false);
-      onShowToast(`Saving ${option.label} inside DIYNOSK…`);
-      try {
-        await startOfflineDownload({
-          watchIdentity,
-          title: currentTitle.title,
-          kind: currentTitle.kind,
-          format: currentTitle.format,
-          season: currentTitle.season,
-          episode: currentTitle.episode,
-          episodeLabel,
-          poster: currentTitle.poster,
-          year: currentTitle.year,
-          genres: currentTitle.genres,
-          streamUrl: option.streamUrl,
-          preferredTrack: audioTrack,
-          quality: option.label,
-          preferredHeight: option.height || undefined,
-          selectedVariantUrl: option.selectedVariantUrl,
-          sourceLabel: option.sourceLabel,
-          durationSeconds: currentTitle.durationSeconds,
-          subtitleCues: arCues.length ? arCues : undefined,
+      const filename = buildEpisodeDownloadFilename({
+        title: currentTitle.title,
+        kind: currentTitle.kind,
+        season: currentTitle.season,
+        episode: currentTitle.episode,
+      });
+
+      const isOfflineCompleted = currentOfflineRecord?.status === 'completed';
+
+      // Build ordered candidate list: selected working server first, then remaining working mirrors, then fallback discovery
+      type Mp4AttemptTarget = {
+        id: string;
+        url: string;
+        downloadProxyUrl?: string;
+        quality: string;
+        label: string;
+        offlineId?: string;
+      };
+      const attempts: Mp4AttemptTarget[] = [];
+
+      if (isOfflineCompleted) {
+        attempts.push({
+          id: 'offline-vault',
+          url: '',
+          quality: currentOfflineRecord.quality,
+          label: 'Offline Copy',
+          offlineId: currentOfflineId,
         });
-        onShowToast(`Saved ${currentTitle.title} (${option.label}) for offline viewing`);
-      } catch (err: any) {
-        if (err?.name !== 'AbortError') {
-          onShowToast(err?.message || 'Offline download failed.');
+      } else {
+        if (preferredServer?.streamUrl) {
+          attempts.push({
+            id: preferredServer.id,
+            url: preferredOption?.streamUrl || preferredServer.streamUrl,
+            downloadProxyUrl: preferredServer.downloadProxyUrl,
+            quality: preferredOption?.label || preferredServer.qualityHint || 'HD',
+            label: preferredServer.label,
+          });
+        }
+        const extraReady = downloadServersRef.current.filter(
+          (s) => s.status === 'ready' && s.id !== preferredServer?.id && s.streamUrl
+        );
+        for (const s of extraReady) {
+          attempts.push({
+            id: s.id,
+            url: s.options[0]?.streamUrl || s.streamUrl,
+            downloadProxyUrl: s.downloadProxyUrl,
+            quality: s.options[0]?.label || s.qualityHint || 'HD',
+            label: s.label,
+          });
+        }
+        if (!attempts.length) {
+          const fallbackTarget = await resolveDownloadableTarget(true);
+          if (fallbackTarget) {
+            attempts.push({
+              id: 'resolved-fallback',
+              url: fallbackTarget.url,
+              downloadProxyUrl: fallbackTarget.downloadProxyUrl,
+              quality: fallbackTarget.quality,
+              label: fallbackTarget.label,
+            });
+          }
         }
       }
+
+      if (!attempts.length) {
+        onShowToast('No direct MP4/HLS download stream found for this title — try Arabic server first.');
+        return;
+      }
+
+      const ctrl = new AbortController();
+      mp4AbortRef.current = ctrl;
+      setMp4Downloading(true);
+      setMp4ProgressPercent(1);
+
+      let lastErr: any = null;
+      for (let i = 0; i < attempts.length; i++) {
+        const target = attempts[i];
+        onShowToast(
+          i === 0
+            ? `Preparing .MP4 via ${target.label} (${target.quality || 'HD'})…`
+            : `Switching MP4 download to ${target.label}…`
+        );
+        try {
+          await exportStreamAsMp4({
+            streamUrl: target.url,
+            downloadProxyUrl: target.downloadProxyUrl,
+            filename,
+            preferredTrack: audioTrack,
+            offlineId: target.offlineId,
+            signal: ctrl.signal,
+            onProgress: (pct) => setMp4ProgressPercent(pct),
+          });
+          setMp4Downloading(false);
+          setMp4ProgressPercent(100);
+          onShowToast(`Saved ${filename}`);
+          return;
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || ctrl.signal.aborted) {
+            setMp4Downloading(false);
+            return;
+          }
+          lastErr = err;
+          if (!isRetryableMirrorError(err) || i === attempts.length - 1) {
+            break;
+          }
+        }
+      }
+
+      setMp4Downloading(false);
+      onShowToast(lastErr?.message || 'Could not export MP4.');
+    },
+    [
+      mp4Downloading,
+      currentTitle,
+      currentOfflineRecord,
+      currentOfflineId,
+      resolveDownloadableTarget,
+      audioTrack,
+      onShowToast,
+    ]
+  );
+
+  const handleConfirmOfflineDownload = useCallback(
+    async (option: OfflineQualityOption, serverId?: string) => {
+      setDownloadModalOpen(false);
+      setDownloadPanelOpen(false);
+
+      const triedIds = new Set<string>();
+      const startServer = serverId
+        ? downloadServersRef.current.find((s) => s.id === serverId)
+        : downloadServersRef.current.find((s) => s.streamUrl === option.streamUrl);
+
+      let currentAttempt: { server?: OfflineDownloadServer; opt: OfflineQualityOption } | null = {
+        server: startServer,
+        opt: option,
+      };
+      const preferredHeight = option.height || 0;
+      let lastError: any = null;
+      let attemptNumber = 0;
+
+      while (currentAttempt) {
+        attemptNumber++;
+        const { server, opt } = currentAttempt;
+        if (server) triedIds.add(server.id);
+
+        onShowToast(
+          attemptNumber === 1
+            ? `Saving ${opt.label} via ${opt.sourceLabel}…`
+            : `Trying next working mirror: ${opt.sourceLabel} (${opt.label})…`
+        );
+
+        try {
+          await startOfflineDownload({
+            watchIdentity,
+            title: currentTitle.title,
+            kind: currentTitle.kind,
+            format: currentTitle.format,
+            season: currentTitle.season,
+            episode: currentTitle.episode,
+            episodeLabel,
+            poster: currentTitle.poster,
+            year: currentTitle.year,
+            genres: currentTitle.genres,
+            streamUrl: opt.streamUrl,
+            preferredTrack: audioTrack,
+            quality: opt.label,
+            preferredHeight: opt.height || undefined,
+            selectedVariantUrl: opt.selectedVariantUrl,
+            sourceLabel: opt.sourceLabel,
+            durationSeconds: currentTitle.durationSeconds,
+            subtitleCues: arCues.length ? arCues : undefined,
+          });
+          onShowToast(`Saved ${currentTitle.title} (${opt.label}) for offline viewing`);
+          return;
+        } catch (err: any) {
+          if (err?.name === 'AbortError') return;
+          lastError = err;
+          const msg = String(err?.message || 'Download failed.');
+          const statusMatch = msg.match(/\b(401|403|404|410|429|5\d\d)\b/);
+          const code = statusMatch ? Number(statusMatch[1]) : undefined;
+
+          if (server) {
+            const classified = code
+              ? classifyProbeHttpStatus(code)
+              : { status: 'error' as const, reason: msg.slice(0, 40) };
+            setDownloadServers((prev) =>
+              prev.map((s) =>
+                s.id === server.id
+                  ? {
+                      ...s,
+                      status: classified.status,
+                      statusCode: code,
+                      reason: classified.reason,
+                    }
+                  : s
+              )
+            );
+          }
+
+          if (!isRetryableMirrorError(err)) {
+            break;
+          }
+
+          // Automatically fail over to the next ready working mirror
+          const nextServer = pickNextWorkingMirror(downloadServersRef.current, triedIds);
+          if (!nextServer || !nextServer.options.length) {
+            break;
+          }
+
+          const matchingOpt =
+            (preferredHeight > 0
+              ? nextServer.options.find((o) => o.height === preferredHeight) ||
+                nextServer.options.find((o) => o.height > 0 && o.height < preferredHeight)
+              : undefined) || nextServer.options[0];
+
+          onShowToast(
+            `${opt.sourceLabel} failed${code ? ` (${code})` : ''} — switching to ${nextServer.label}…`
+          );
+          currentAttempt = { server: nextServer, opt: matchingOpt };
+        }
+      }
+
+      // All attempted mirrors failed — reopen modal so user can review badges, re-check, or export MP4
+      const failMsg = lastError?.message || 'All working mirrors failed to save offline.';
+      setDownloadQualityError(failMsg);
+      setDownloadModalOpen(true);
+      onShowToast(failMsg);
     },
     [watchIdentity, currentTitle, episodeLabel, audioTrack, arCues, onShowToast]
   );
@@ -2881,11 +3040,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
     downloadProbeAbortRef.current?.abort();
     const ctrl = new AbortController();
     downloadProbeAbortRef.current = ctrl;
+    downloadManualServerPickRef.current = false;
 
     setDownloadModalOpen(true);
     setDownloadQualityLoading(true);
     setDownloadQualityError('');
     setDownloadQualityOptions([]);
+    setDownloadServers([]);
+    setDownloadSelectedServerId('');
     setDownloadExternalLinks([]);
 
     const DOWNLOADABLE_HOST_ORDER = [
@@ -2935,11 +3097,106 @@ export const WatchView: React.FC<WatchViewProps> = ({
     pushExternalLinks(witanimeDownloads, 'WitAnime');
     pushExternalLinks(arabicDownloads, 'Arabic');
 
+    const seenServerUrls = new Set<string>();
+    const allDiscoveredServers: OfflineDownloadServer[] = [];
+    const registerServer = (entry: {
+      id: string;
+      label: string;
+      streamUrl: string;
+      downloadProxyUrl?: string;
+      qualityHint?: string;
+      group: OfflineDownloadServer['group'];
+    }): OfflineDownloadServer | null => {
+      const url = String(entry.streamUrl || '').trim();
+      if (!url || seenServerUrls.has(url)) return null;
+      seenServerUrls.add(url);
+      const isHls = isHlsStreamUrl(url) || /\/api\/media\/proxy\?.*m3u8/i.test(url);
+      const server: OfflineDownloadServer = {
+        id: entry.id,
+        label: entry.label,
+        streamUrl: url,
+        downloadProxyUrl: entry.downloadProxyUrl,
+        qualityHint: entry.qualityHint,
+        group: entry.group,
+        isHls,
+        status: 'checking',
+        options: [],
+      };
+      allDiscoveredServers.push(server);
+      return server;
+    };
+
+    const probeDeps = {
+      fetchWithFallback: fetchStreamWithFallback,
+      parseHlsQualities: parseHlsQualitiesFromManifest,
+    };
+
+    const applyProbeUpdate = (serverId: string, patch: Partial<OfflineDownloadServer>) => {
+      if (ctrl.signal.aborted) return;
+      setDownloadServers((prev) => {
+        const updated = prev.map((s) => (s.id === serverId ? { ...s, ...patch } : s));
+        // Auto-select the first working server if user hasn't manually picked one
+        if (patch.status === 'ready' && !downloadManualServerPickRef.current) {
+          setDownloadSelectedServerId((curr) => {
+            const currObj = updated.find((s) => s.id === curr);
+            if (currObj && currObj.status === 'ready') return curr;
+            return serverId;
+          });
+        }
+        return updated;
+      });
+    };
+
+    const probeBatchInParallel = async (
+      batch: OfflineDownloadServer[]
+    ): Promise<OfflineQualityOption[]> => {
+      if (!batch.length) return [];
+      setDownloadServers((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const additions = batch.filter((b) => !existingIds.has(b.id));
+        return additions.length ? [...prev, ...additions] : prev;
+      });
+
+      const collected: OfflineQualityOption[] = [];
+      await Promise.all(
+        batch.map(async (server) => {
+          try {
+            const result = await probeOfflineServerAvailability(server, probeDeps, {
+              durationSeconds: currentTitle.durationSeconds,
+              signal: ctrl.signal,
+              timeoutMs: 7000,
+            });
+            if (ctrl.signal.aborted) return;
+            applyProbeUpdate(server.id, {
+              status: result.status,
+              statusCode: result.statusCode,
+              latencyMs: result.latencyMs,
+              reason: result.reason,
+              supportsRange: result.supportsRange,
+              contentLength: result.contentLength,
+              options: result.options,
+            });
+            if (result.status === 'ready' && result.options.length > 0) {
+              collected.push(...result.options);
+            }
+          } catch (err: any) {
+            if (ctrl.signal.aborted) return;
+            applyProbeUpdate(server.id, {
+              status: 'error',
+              reason: err?.message ? String(err.message).slice(0, 48) : 'Unavailable',
+              options: [],
+            });
+          }
+        })
+      );
+      return collected;
+    };
+
     try {
-      const candidateUrls = new Map<string, { url: string; label: string; quality?: string }>();
-      const addCandidate = (url: string, label: string, quality?: string) => {
-        if (!url || candidateUrls.has(url)) return;
-        candidateUrls.set(url, { url, label, quality });
+      // Seed initial known servers immediately so UI lists all mirrors while checking
+      const phase1Batch: OfflineDownloadServer[] = [];
+      const pushPhase1 = (s: OfflineDownloadServer | null) => {
+        if (s) phase1Batch.push(s);
       };
 
       if (effectiveInfo.mediaType === 'video' && effectiveInfo.url) {
@@ -2949,60 +3206,42 @@ export const WatchView: React.FC<WatchViewProps> = ({
             : effectiveSource === 'arabic'
               ? 'Arabic · '
               : '';
-        addCandidate(
-          effectiveInfo.url,
-          `${prefix}${effectiveInfo.label || 'Active Stream'}`,
-          effectiveInfo.label
+        pushPhase1(
+          registerServer({
+            id: `active:${effectiveSource}:${effectiveInfo.label || 'stream'}`,
+            label: `${prefix}${effectiveInfo.label || 'Active Stream'}`,
+            streamUrl: effectiveInfo.url,
+            qualityHint: effectiveInfo.label,
+            group: 'Active',
+          })
         );
       }
-      for (const m of witanimeMirrors) {
+      witanimeMirrors.forEach((m, idx) => {
         if (m.mediaType === 'video' && m.url) {
-          addCandidate(m.url, `WitAnime · ${m.label || 'Mirror'}`, m.quality);
-        }
-      }
-      for (const m of arabicMirrors) {
-        if (m.mediaType === 'video' && m.url) {
-          addCandidate(m.url, `Arabic · ${m.label || 'Mirror'}`, m.quality);
-        }
-      }
-
-      const runProbes = async (
-        targets: Array<{ url: string; label: string; quality?: string }>
-      ): Promise<{ options: OfflineQualityOption[]; errors: string[] }> => {
-        const errors: string[] = [];
-        const results = await Promise.all(
-          targets.map((cand) =>
-            probeStreamOfflineQualities({
-              streamUrl: cand.url,
-              sourceLabel: cand.label,
-              qualityHint: cand.quality,
-              durationSeconds: currentTitle.durationSeconds,
-              signal: ctrl.signal,
-            }).catch((err: any) => {
-              if (err?.message) errors.push(String(err.message));
-              return [];
+          pushPhase1(
+            registerServer({
+              id: `wit:${m.id || idx}`,
+              label: `WitAnime · ${m.label || 'Mirror'}`,
+              streamUrl: m.url,
+              qualityHint: m.quality,
+              group: 'WitAnime',
             })
-          )
-        );
-        const out: OfflineQualityOption[] = [];
-        for (const list of results) {
-          for (const opt of list) out.push(opt);
+          );
         }
-        return { options: out, errors };
-      };
-
-      const mergeOptions = (rawList: OfflineQualityOption[]): OfflineQualityOption[] => {
-        const out: OfflineQualityOption[] = [];
-        const seenKeys = new Set<string>();
-        for (const opt of rawList) {
-          const dedupeKey = `${opt.height || opt.label}:${opt.isHls ? 'hls' : 'mp4'}`;
-          if (seenKeys.has(dedupeKey)) continue;
-          seenKeys.add(dedupeKey);
-          out.push(opt);
+      });
+      arabicMirrors.forEach((m, idx) => {
+        if (m.mediaType === 'video' && m.url) {
+          pushPhase1(
+            registerServer({
+              id: `ar:${m.id || idx}`,
+              label: `Arabic · ${m.label || 'Mirror'}`,
+              streamUrl: m.url,
+              qualityHint: m.quality,
+              group: 'Arabic',
+            })
+          );
         }
-        out.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
-        return out;
-      };
+      });
 
       const titleCandidates = Array.from(
         new Set(
@@ -3012,148 +3251,74 @@ export const WatchView: React.FC<WatchViewProps> = ({
         )
       );
 
-      const triedUrls = new Set<string>();
-      const phase1Targets = [...candidateUrls.values()].slice(0, 6);
-      phase1Targets.forEach((c) => triedUrls.add(c.url));
+      // Start probing known servers immediately in parallel
+      const phase1Promise = probeBatchInParallel(phase1Batch.slice(0, 8));
 
-      const phase1 = phase1Targets.length
-        ? await runProbes(phase1Targets)
-        : { options: [], errors: [] };
+      // Also discover additional downloadable mirrors (WitAnime/Arabic/Direct) so user sees ALL working options
+      const witSlug =
+        witResolvedSlugRef.current ||
+        (currentTitle.witanimeSlug && !isForeignArabicSlug(currentTitle.witanimeSlug)
+          ? currentTitle.witanimeSlug
+          : '');
+      const arSlug =
+        arabicResolvedSlugRef.current ||
+        (currentTitle.witanimeSlug && /^(?:a4u|risto)--/i.test(currentTitle.witanimeSlug)
+          ? currentTitle.witanimeSlug
+          : '');
 
-      if (ctrl.signal.aborted) return;
+      const discoveryJobs: Array<Promise<OfflineDownloadServer[]>> = [];
 
-      let collectedOptions = phase1.options;
-      const allErrors = [...phase1.errors];
-
-      // Phase 1.5: Lazily resolve unfetched downloadable WitAnime / Arabic mirrors (e.g. Mail.ru, Mp4upload, Vidmoly)
-      if (collectedOptions.length === 0) {
-        const lazyJobs: Array<Promise<{ server: string; res: Awaited<ReturnType<typeof fetchWitAnimeSources>> | null }>> = [];
-        const witSlug = witResolvedSlugRef.current || (
-          currentTitle.witanimeSlug && !isForeignArabicSlug(currentTitle.witanimeSlug)
-            ? currentTitle.witanimeSlug
-            : ''
-        );
-        const arSlug = arabicResolvedSlugRef.current || (
-          currentTitle.witanimeSlug && /^(?:a4u|risto)--/i.test(currentTitle.witanimeSlug)
-            ? currentTitle.witanimeSlug
-            : ''
-        );
-
-        const witCandidates = witanimeMirrors
-          .filter((m) => !m.url && getDownloadableHostRank(m) >= 0)
-          .sort((a, b) => getDownloadableHostRank(a) - getDownloadableHostRank(b))
-          .slice(0, 2);
-        const arCandidates = arabicMirrors
-          .filter((m) => !m.url && getDownloadableHostRank(m) >= 0)
-          .sort((a, b) => getDownloadableHostRank(a) - getDownloadableHostRank(b))
-          .slice(0, 2);
-
-        for (const m of witCandidates) {
-          lazyJobs.push(
-            fetchWitAnimeSources({
-              slug: witSlug,
-              title: currentTitle.title,
-              titles: titleCandidates,
-              format: currentTitle.format,
-              episode: currentTitle.episode,
-              prefer: m.id,
-              track: audioTrack,
-            })
-              .then((res) => ({ server: 'WitAnime', res }))
-              .catch(() => ({ server: 'WitAnime', res: null }))
-          );
-        }
-        for (const m of arCandidates) {
-          lazyJobs.push(
-            fetchArabicAnimeSources({
-              slug: arSlug,
-              title: currentTitle.title,
-              titles: titleCandidates,
-              kind: currentTitle.kind,
-              format: currentTitle.format,
-              season: currentTitle.season,
-              episode: currentTitle.episode,
-              year: currentTitle.year,
-              prefer: m.id,
-            })
-              .then((res) => ({ server: 'Arabic', res }))
-              .catch(() => ({ server: 'Arabic', res: null }))
-          );
-        }
-
-        // If we are on an anime title and WitAnime hasn't been fetched yet, fetch it once to grab Mail.ru / downloads
-        if (isAnimeTitle && witanimeMirrors.length === 0) {
-          lazyJobs.push(
-            fetchWitAnimeSources({
-              slug: witSlug,
-              title: currentTitle.title,
-              titles: titleCandidates,
-              format: currentTitle.format,
-              episode: currentTitle.episode,
-              prefer: 'mail',
-              track: audioTrack,
-            })
-              .then((res) => ({ server: 'WitAnime', res }))
-              .catch(() => ({ server: 'WitAnime', res: null }))
-          );
-        }
-
-        if (lazyJobs.length > 0) {
-          const lazyResults = await Promise.all(lazyJobs);
-          if (ctrl.signal.aborted) return;
-
-          const lazyTargets: Array<{ url: string; label: string; quality?: string }> = [];
-          const addLazy = (url: string, label: string, quality?: string) => {
-            if (!url || triedUrls.has(url)) return;
-            triedUrls.add(url);
-            lazyTargets.push({ url, label, quality });
-          };
-
-          for (const { server, res } of lazyResults) {
-            if (!res) continue;
-            if (Array.isArray(res.downloads) && res.downloads.length > 0) {
-              pushExternalLinks(
-                res.downloads.map((d) => ({ ...d, serverName: server })),
-                server
-              );
-            }
-            if (res.available) {
-              for (const s of [...(res.sources || []), ...(res.mirrors || [])]) {
-                if (s.mediaType === 'video' && s.url) {
-                  addLazy(s.url, `${server} · ${s.label || 'Direct'}`, s.quality);
-                }
-              }
-            }
-          }
-
-          if (lazyTargets.length > 0) {
-            const phase15 = await runProbes(lazyTargets.slice(0, 6));
-            if (ctrl.signal.aborted) return;
-            collectedOptions = phase15.options;
-            allErrors.push(...phase15.errors);
-          }
-        }
-      }
-
-      // Phase 2: If Arabic/WitAnime mirrors failed or had no direct MP4/HLS, auto-discover backup direct streams
-      if (collectedOptions.length === 0) {
-        const [directRes, arRes] = await Promise.all([
-          fetchDirectStreams({
-            kind: currentTitle.kind,
-            tmdbId: currentTitle.kind === 'Anime' ? currentTitle.tmdbId : currentTitle.apiId,
-            tmdbMediaType: currentTitle.tmdbMediaType,
-            tmdbSeason: currentTitle.tmdbSeason,
-            tmdbEpisodeOffset: currentTitle.tmdbEpisodeOffset,
-            malId: currentTitle.malId,
+      const lazyWit = witanimeMirrors
+        .filter((m) => !m.url && getDownloadableHostRank(m) >= 0)
+        .sort((a, b) => getDownloadableHostRank(a) - getDownloadableHostRank(b))
+        .slice(0, 2);
+      for (const m of lazyWit) {
+        discoveryJobs.push(
+          fetchWitAnimeSources({
+            slug: witSlug,
             title: currentTitle.title,
             titles: titleCandidates,
             format: currentTitle.format,
-            season: currentTitle.season,
             episode: currentTitle.episode,
+            prefer: m.id,
             track: audioTrack,
-          }).catch(() => null),
+          })
+            .then((res) => {
+              const found: OfflineDownloadServer[] = [];
+              if (res?.downloads?.length) {
+                pushExternalLinks(
+                  res.downloads.map((d) => ({ ...d, serverName: 'WitAnime' })),
+                  'WitAnime'
+                );
+              }
+              if (res?.available) {
+                for (const s of [...(res.sources || []), ...(res.mirrors || [])]) {
+                  if (s.mediaType === 'video' && s.url) {
+                    const reg = registerServer({
+                      id: `wit-lazy:${s.id || s.label || found.length}`,
+                      label: `WitAnime · ${s.label || 'Direct'}`,
+                      streamUrl: s.url,
+                      qualityHint: s.quality,
+                      group: 'WitAnime',
+                    });
+                    if (reg) found.push(reg);
+                  }
+                }
+              }
+              return found;
+            })
+            .catch(() => [])
+        );
+      }
+
+      const lazyAr = arabicMirrors
+        .filter((m) => !m.url && getDownloadableHostRank(m) >= 0)
+        .sort((a, b) => getDownloadableHostRank(a) - getDownloadableHostRank(b))
+        .slice(0, 2);
+      for (const m of lazyAr) {
+        discoveryJobs.push(
           fetchArabicAnimeSources({
-            slug: currentTitle.witanimeSlug,
+            slug: arSlug,
             title: currentTitle.title,
             titles: titleCandidates,
             kind: currentTitle.kind,
@@ -3161,65 +3326,159 @@ export const WatchView: React.FC<WatchViewProps> = ({
             season: currentTitle.season,
             episode: currentTitle.episode,
             year: currentTitle.year,
-          }).catch(() => null),
-        ]);
-
-        if (ctrl.signal.aborted) return;
-
-        const backupTargets: Array<{ url: string; label: string; quality?: string }> = [];
-        const addBackup = (url: string, label: string, quality?: string) => {
-          if (!url || triedUrls.has(url)) return;
-          triedUrls.add(url);
-          backupTargets.push({ url, label, quality });
-        };
-
-        if (directRes?.available && Array.isArray(directRes.sources)) {
-          for (const s of directRes.sources) {
-            addBackup(s.proxiedUrl || s.url, s.label || s.providerLabel || 'Direct', s.quality);
-          }
-        }
-        if (arRes?.available) {
-          if (Array.isArray(arRes.downloads) && arRes.downloads.length > 0) {
-            pushExternalLinks(
-              arRes.downloads.map((d) => ({ ...d, serverName: 'Arabic' })),
-              'Arabic'
-            );
-          }
-          for (const s of [...(arRes.sources || []), ...(arRes.mirrors || [])]) {
-            if (s.mediaType === 'video' && s.url) {
-              addBackup(s.url, `Arabic · ${s.label || 'Direct'}`, s.quality);
-            }
-          }
-        }
-
-        if (backupTargets.length > 0) {
-          const phase2 = await runProbes(backupTargets.slice(0, 6));
-          if (ctrl.signal.aborted) return;
-          collectedOptions = phase2.options;
-          allErrors.push(...phase2.errors);
-        }
+            prefer: m.id,
+          })
+            .then((res) => {
+              const found: OfflineDownloadServer[] = [];
+              if (res?.downloads?.length) {
+                pushExternalLinks(
+                  res.downloads.map((d) => ({ ...d, serverName: 'Arabic' })),
+                  'Arabic'
+                );
+              }
+              if (res?.available) {
+                for (const s of [...(res.sources || []), ...(res.mirrors || [])]) {
+                  if (s.mediaType === 'video' && s.url) {
+                    const reg = registerServer({
+                      id: `ar-lazy:${s.id || s.label || found.length}`,
+                      label: `Arabic · ${s.label || 'Direct'}`,
+                      streamUrl: s.url,
+                      qualityHint: s.quality,
+                      group: 'Arabic',
+                    });
+                    if (reg) found.push(reg);
+                  }
+                }
+              }
+              return found;
+            })
+            .catch(() => [])
+        );
       }
 
-      setDownloadExternalLinks(collectedExternal);
-      const merged = mergeOptions(collectedOptions);
+      if (isAnimeTitle && witanimeMirrors.length === 0) {
+        discoveryJobs.push(
+          fetchWitAnimeSources({
+            slug: witSlug,
+            title: currentTitle.title,
+            titles: titleCandidates,
+            format: currentTitle.format,
+            episode: currentTitle.episode,
+            prefer: 'mail',
+            track: audioTrack,
+          })
+            .then((res) => {
+              const found: OfflineDownloadServer[] = [];
+              if (res?.downloads?.length) {
+                pushExternalLinks(
+                  res.downloads.map((d) => ({ ...d, serverName: 'WitAnime' })),
+                  'WitAnime'
+                );
+              }
+              if (res?.available) {
+                for (const s of [...(res.sources || []), ...(res.mirrors || [])]) {
+                  if (s.mediaType === 'video' && s.url) {
+                    const reg = registerServer({
+                      id: `wit-disc:${s.id || s.label || found.length}`,
+                      label: `WitAnime · ${s.label || 'Direct'}`,
+                      streamUrl: s.url,
+                      qualityHint: s.quality,
+                      group: 'WitAnime',
+                    });
+                    if (reg) found.push(reg);
+                  }
+                }
+              }
+              return found;
+            })
+            .catch(() => [])
+        );
+      }
 
-      if (!merged.length) {
-        const hit403 = allErrors.some((msg) => /\b(403|401)\b/.test(msg));
+      // Direct backup stream discovery (works for Movies, Series, and Anime)
+      discoveryJobs.push(
+        fetchDirectStreams({
+          kind: currentTitle.kind,
+          tmdbId: currentTitle.kind === 'Anime' ? currentTitle.tmdbId : currentTitle.apiId,
+          tmdbMediaType: currentTitle.tmdbMediaType,
+          tmdbSeason: currentTitle.tmdbSeason,
+          tmdbEpisodeOffset: currentTitle.tmdbEpisodeOffset,
+          malId: currentTitle.malId,
+          title: currentTitle.title,
+          titles: titleCandidates,
+          format: currentTitle.format,
+          season: currentTitle.season,
+          episode: currentTitle.episode,
+          track: audioTrack,
+        })
+          .then((res) => {
+            const found: OfflineDownloadServer[] = [];
+            if (res?.available && Array.isArray(res.sources)) {
+              for (let i = 0; i < res.sources.length; i++) {
+                const s = res.sources[i];
+                const reg = registerServer({
+                  id: `direct:${s.provider || s.providerLabel || i}:${i}`,
+                  label: s.label || s.providerLabel || 'Direct Stream',
+                  streamUrl: s.proxiedUrl || s.url,
+                  downloadProxyUrl: s.downloadProxyUrl,
+                  qualityHint: s.quality,
+                  group: 'Direct',
+                });
+                if (reg) found.push(reg);
+              }
+            }
+            return found;
+          })
+          .catch(() => [])
+      );
+
+      // Probe phase 1 + discover extra mirrors simultaneously
+      const [phase1Options, discoveredGroups] = await Promise.all([
+        phase1Promise,
+        Promise.all(discoveryJobs),
+      ]);
+      if (ctrl.signal.aborted) return;
+
+      const phase2Batch = discoveredGroups.flat().slice(0, 8);
+      const phase2Options = await probeBatchInParallel(phase2Batch);
+      if (ctrl.signal.aborted) return;
+
+      setDownloadExternalLinks(collectedExternal);
+
+      const allOptions = [...phase1Options, ...phase2Options];
+      const deduped: OfflineQualityOption[] = [];
+      const seenKeys = new Set<string>();
+      for (const opt of allOptions) {
+        const key = `${opt.height || opt.label}:${opt.isHls ? 'hls' : 'mp4'}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        deduped.push(opt);
+      }
+      deduped.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
+      setDownloadQualityOptions(deduped);
+
+      // Ensure a default selected server is set even if zero servers succeeded
+      setDownloadSelectedServerId((curr) => {
+        if (curr) return curr;
+        const firstReady = allDiscoveredServers.find((s) =>
+          downloadServersRef.current.some((d) => d.id === s.id && d.status === 'ready')
+        );
+        return firstReady?.id || allDiscoveredServers[0]?.id || '';
+      });
+
+      if (!deduped.length) {
+        const blockedAny = downloadServersRef.current.some((s) => s.status === 'blocked');
         setDownloadQualityError(
           collectedExternal.length > 0
             ? 'Direct in-app offline stream was unavailable for this episode. Use a direct Arabic link below or try another server.'
-            : hit403
-              ? 'All checked mirrors blocked offline downloads (403). Try switching to another server or export .MP4.'
-              : 'Could not reach any downloadable quality for this title right now. Try again or pick another server.'
+            : blockedAny
+              ? 'All checked mirrors blocked offline downloads (403). Try Re-check or pick Download MP4.'
+              : 'Could not reach any downloadable server for this title right now. Try Re-check.'
         );
-        setDownloadQualityLoading(false);
-        return;
       }
-
-      setDownloadQualityOptions(merged);
     } catch (err: any) {
       if (!ctrl.signal.aborted) {
-        setDownloadQualityError(err?.message || 'Could not inspect stream qualities.');
+        setDownloadQualityError(err?.message || 'Could not inspect available servers.');
       }
     } finally {
       if (!ctrl.signal.aborted) setDownloadQualityLoading(false);
@@ -6357,13 +6616,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
         loading={downloadQualityLoading}
         error={downloadQualityError}
         options={downloadQualityOptions}
+        servers={downloadServers}
+        selectedServerId={downloadSelectedServerId}
+        onSelectServer={(id) => {
+          downloadManualServerPickRef.current = true;
+          setDownloadSelectedServerId(id);
+        }}
+        onRecheckServers={() => void handleOpenOfflineQualityPicker()}
         externalDownloads={downloadExternalLinks}
         alreadySavedQuality={
           currentOfflineRecord?.status === 'completed' ? currentOfflineRecord.quality : undefined
         }
-        onSelect={(opt) => void handleConfirmOfflineDownload(opt)}
+        onSelect={(opt, srvId) => void handleConfirmOfflineDownload(opt, srvId)}
         onRetry={() => void handleOpenOfflineQualityPicker()}
-        onExportMp4={() => void handleStartMp4Download()}
+        onExportMp4={(srv, opt) => void handleStartMp4Download(srv, opt)}
         onClose={() => {
           downloadProbeAbortRef.current?.abort();
           setDownloadModalOpen(false);

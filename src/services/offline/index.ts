@@ -14,3 +14,4 @@ export * from './container';
 export * from './mediaValidation';
 export * from './indexedDbStore';
 export * from './playerResource';
+export * from './mirrorProbe';

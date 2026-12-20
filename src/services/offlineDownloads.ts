@@ -15,6 +15,11 @@ import {
   restoreAssetCipherContext,
   setOfflineKeyScope,
   sha256Hex,
+  classifyProbeHttpStatus,
+  createProbeTimeoutController,
+  isRetryableMirrorError,
+  pickNextWorkingMirror,
+  probeOfflineServerAvailability,
   validateHlsManifestPayload,
   validateHlsSegmentPayload,
   validateProgressiveVideoStart,
@@ -30,17 +35,30 @@ import {
   buildChunkStorageId,
   createDecryptedVaultPlayback,
   type AssetCipherContext,
+  type MirrorGroup,
+  type MirrorProbeResult,
+  type MirrorProbeStatus,
   type OfflineChunkKind,
+  type OfflineDownloadServer,
 } from './offline';
 
 export {
   CONTAINER_EXTENSION,
   CONTAINER_MAGIC,
   CONTAINER_VERSION,
+  classifyProbeHttpStatus,
+  createProbeTimeoutController,
   exportVaultAsContainerFile,
   getOfflineKeyScope,
   importContainerFileIntoVault,
+  isRetryableMirrorError,
+  pickNextWorkingMirror,
+  probeOfflineServerAvailability,
   setOfflineKeyScope,
+  type MirrorGroup,
+  type MirrorProbeResult,
+  type MirrorProbeStatus,
+  type OfflineDownloadServer,
 };
 
 export type OfflineDownloadStatus = 'downloading' | 'paused' | 'completed' | 'failed';
@@ -611,6 +629,53 @@ function qualitySubtitle(height: number): string {
   if (height >= 480) return 'Standard · Light storage';
   if (height > 0) return 'Data saver · Smallest file';
   return 'Best available quality';
+}
+
+export function parseHlsQualitiesFromManifest(params: {
+  manifestText: string;
+  streamUrl: string;
+  sourceLabel: string;
+  qualityHint?: string;
+  durationSeconds?: number;
+}): OfflineQualityOption[] {
+  const parsed = parseHlsPlaylistText(params.manifestText, params.streamUrl);
+  if (parsed.isMaster && parsed.variants.length > 0) {
+    const seenHeights = new Set<string>();
+    const out: OfflineQualityOption[] = [];
+    for (const v of parsed.variants) {
+      const key = v.height > 0 ? `${v.height}p` : v.label;
+      if (seenHeights.has(key)) continue;
+      seenHeights.add(key);
+      const est = estimateDownloadBytes(v.bandwidth, params.durationSeconds);
+      out.push({
+        id: `hls:${encodeURIComponent(params.sourceLabel)}:${key}`,
+        label: v.height > 0 ? `${v.height}p` : v.label,
+        sublabel: qualitySubtitle(v.height),
+        height: v.height || 0,
+        bandwidth: v.bandwidth || 0,
+        streamUrl: params.streamUrl,
+        sourceLabel: params.sourceLabel,
+        selectedVariantUrl: v.url,
+        audioGroupId: v.audioGroupId,
+        estimatedBytes: est > 0 ? est : undefined,
+        isHls: true,
+      });
+    }
+    return out;
+  }
+  const hintHeight = Number((String(params.qualityHint || '').match(/(\d{3,4})p/i) || [])[1] || 0);
+  return [
+    {
+      id: `hls:${encodeURIComponent(params.sourceLabel)}:single`,
+      label: params.qualityHint || (hintHeight ? `${hintHeight}p` : 'HD'),
+      sublabel: qualitySubtitle(hintHeight),
+      height: hintHeight,
+      bandwidth: 0,
+      streamUrl: params.streamUrl,
+      sourceLabel: params.sourceLabel,
+      isHls: true,
+    },
+  ];
 }
 
 export async function probeStreamOfflineQualities(params: {
