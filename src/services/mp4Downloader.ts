@@ -2,6 +2,7 @@ import type { TransmuxedSegment } from 'mux.js';
 import type { MediaKind } from '../types/media';
 import {
   buildProxiedMediaUrl,
+  fetchStreamWithFallback,
   isHlsStreamUrl,
   OFFLINE_CACHE_NAME,
   offlineCacheBasePath,
@@ -73,7 +74,7 @@ async function fetchBufferWithRetry(
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(buildProxiedMediaUrl(url), { signal });
+      const { response: res } = await fetchStreamWithFallback(url, { signal });
       if (!res.ok) throw new Error(`Segment fetch failed (${res.status})`);
       return new Uint8Array(await res.arrayBuffer());
     } catch (err: any) {
@@ -153,8 +154,13 @@ export async function exportStreamAsMp4(
       const m = await cache.match(url);
       if (m) return m.text();
     }
-    const res = await fetch(buildProxiedMediaUrl(url), { signal: opts.signal });
-    if (!res.ok) throw new Error(`Could not fetch stream manifest (${res.status})`);
+    const { response: res } = await fetchStreamWithFallback(url, { signal: opts.signal });
+    if (!res.ok) {
+      if (res.status === 403 || res.status === 401) {
+        throw new Error('This server blocked downloads (403). Try another server or mirror.');
+      }
+      throw new Error(`Could not fetch stream manifest (${res.status})`);
+    }
     return res.text();
   };
 

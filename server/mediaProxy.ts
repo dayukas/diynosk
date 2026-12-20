@@ -349,31 +349,68 @@ export async function handleMediaProxyRequest(
   try {
     let upstream: Response | null = null;
     for (let hop = 0; hop < 5; hop++) {
-      const headers: Record<string, string> = {
+      let targetOrigin = '';
+      try {
+        targetOrigin = new URL(currentUrl).origin;
+      } catch {
+        targetOrigin = '';
+      }
+
+      const headerAttempts: Array<Record<string, string>> = [];
+      const baseHeaders: Record<string, string> = {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
         Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
       };
-      if (refererHdrs) {
-        headers.Referer = refererHdrs.referer;
-        headers.Origin = refererHdrs.origin;
-      }
       if (incomingHeaders?.range) {
-        headers.Range = incomingHeaders.range;
+        baseHeaders.Range = incomingHeaders.range;
       }
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 25000);
-      let res: Response;
-      try {
-        res = await fetch(currentUrl, {
-          method,
-          headers,
-          redirect: 'manual',
-          signal: controller.signal,
+      if (refererHdrs) {
+        headerAttempts.push({
+          ...baseHeaders,
+          Referer: refererHdrs.referer,
+          Origin: refererHdrs.origin,
         });
-      } finally {
-        clearTimeout(timeout);
+        // Some CDNs reject Origin on HLS playlists/segments while requiring Referer
+        headerAttempts.push({
+          ...baseHeaders,
+          Referer: refererHdrs.referer,
+        });
+      } else {
+        headerAttempts.push({ ...baseHeaders });
+        if (targetOrigin) {
+          headerAttempts.push({
+            ...baseHeaders,
+            Referer: `${targetOrigin}/`,
+          });
+        }
+      }
+
+      let res: Response | null = null;
+      for (let a = 0; a < headerAttempts.length; a++) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 25000);
+        try {
+          res = await fetch(currentUrl, {
+            method,
+            headers: headerAttempts[a],
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timeout);
+        }
+
+        if (res.status !== 403 || a === headerAttempts.length - 1) {
+          break;
+        }
+        void res.body?.cancel().catch(() => {});
+      }
+
+      if (!res) {
+        return jsonError(502, 'Could not reach upstream media server.');
       }
 
       if (res.status >= 300 && res.status < 400) {

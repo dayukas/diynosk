@@ -2837,15 +2837,20 @@ export const WatchView: React.FC<WatchViewProps> = ({
         return;
       }
 
+      const candidateList = [...candidateUrls.values()].slice(0, 6);
+      const probeErrors: string[] = [];
       const probes = await Promise.all(
-        [...candidateUrls.values()].slice(0, 4).map((cand) =>
+        candidateList.map((cand) =>
           probeStreamOfflineQualities({
             streamUrl: cand.url,
             sourceLabel: cand.label,
             qualityHint: cand.quality,
             durationSeconds: currentTitle.durationSeconds,
             signal: ctrl.signal,
-          }).catch(() => [])
+          }).catch((err: any) => {
+            if (err?.message) probeErrors.push(String(err.message));
+            return [];
+          })
         )
       );
 
@@ -2865,17 +2870,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
       merged.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
 
       if (!merged.length) {
-        const first = [...candidateUrls.values()][0];
-        merged.push({
-          id: `fallback:${encodeURIComponent(first.label)}`,
-          label: first.quality || 'HD',
-          sublabel: 'Best available quality',
-          height: Number((String(first.quality || '').match(/(\d{3,4})p/i) || [])[1] || 0),
-          bandwidth: 0,
-          streamUrl: first.url,
-          sourceLabel: first.label,
-          isHls: /\.m3u8|fmt=hls/i.test(first.url),
-        });
+        const hit403 = probeErrors.some((msg) => /\b(403|401)\b/.test(msg));
+        setDownloadQualityError(
+          hit403
+            ? 'This server blocked offline downloads (403). Try switching to another server or mirror.'
+            : 'Could not reach any downloadable quality for this title. Try another server.'
+        );
+        setDownloadQualityLoading(false);
+        return;
       }
 
       setDownloadQualityOptions(merged);

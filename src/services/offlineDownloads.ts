@@ -126,6 +126,90 @@ export function buildProxiedMediaUrl(url: string): string {
   return `/api/media/proxy?url=${encodeURIComponent(clean)}`;
 }
 
+export function unwrapProxiedMediaUrl(url: string): string | null {
+  const clean = String(url || '').trim();
+  if (!clean) return null;
+  let proxyPath = clean;
+  if (typeof window !== 'undefined' && clean.startsWith(`${window.location.origin}/api/media/proxy`)) {
+    proxyPath = clean.slice(window.location.origin.length);
+  }
+  if (!proxyPath.startsWith('/api/media/proxy')) return null;
+  const qIdx = proxyPath.indexOf('?');
+  if (qIdx === -1) return null;
+  try {
+    const target = new URLSearchParams(proxyPath.slice(qIdx + 1)).get('url');
+    if (target && /^https:\/\//i.test(target)) return target;
+  } catch {
+    // ignore malformed query
+  }
+  return null;
+}
+
+export function buildDirectOrProxyCandidates(url: string): string[] {
+  const clean = String(url || '').trim();
+  if (!clean) return [];
+  if (clean.startsWith('/offline-media/') || clean.startsWith('blob:')) return [clean];
+
+  const unwrapped = unwrapProxiedMediaUrl(clean);
+  if (unwrapped) {
+    const normalizedProxy = buildProxiedMediaUrl(clean);
+    return normalizedProxy !== unwrapped ? [normalizedProxy, unwrapped] : [normalizedProxy];
+  }
+
+  if (/^https:\/\//i.test(clean)) {
+    const proxied = buildProxiedMediaUrl(clean);
+    return proxied !== clean ? [clean, proxied] : [clean];
+  }
+
+  const proxied = buildProxiedMediaUrl(clean);
+  return proxied ? [proxied] : [];
+}
+
+export async function fetchStreamWithFallback(
+  url: string,
+  init?: RequestInit
+): Promise<{ response: Response; resolvedUrl: string }> {
+  const candidates = buildDirectOrProxyCandidates(url);
+  if (!candidates.length) {
+    throw new Error('Missing stream URL.');
+  }
+
+  let lastResponse: Response | null = null;
+  let lastUrl = candidates[0];
+  let lastErr: unknown = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    lastUrl = candidate;
+    try {
+      const res = await fetch(candidate, init);
+      if (res.ok || res.status === 206) {
+        return { response: res, resolvedUrl: candidate };
+      }
+      lastResponse = res;
+      // Retry via alternate path on 403/401/5xx (e.g. proxy IP blocked by CDN or CORS block)
+      if (
+        i < candidates.length - 1 &&
+        (res.status === 403 || res.status === 401 || res.status >= 500)
+      ) {
+        void res.body?.cancel().catch(() => {});
+        continue;
+      }
+      return { response: res, resolvedUrl: candidate };
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || init?.signal?.aborted) {
+        throw err;
+      }
+      lastErr = err;
+    }
+  }
+
+  if (lastResponse) {
+    return { response: lastResponse, resolvedUrl: lastUrl };
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Could not reach stream server.');
+}
+
 export function formatBytesCompact(bytes: number): string {
   const val = Math.max(0, Number(bytes) || 0);
   if (val < 1024) return `${val} B`;
@@ -477,7 +561,7 @@ export async function probeStreamOfflineQualities(params: {
   const hlsMode = isHlsStreamUrl(url) || /\/api\/media\/proxy\?.*m3u8/i.test(url);
 
   if (hlsMode) {
-    const res = await fetch(buildProxiedMediaUrl(url), { signal: params.signal });
+    const { response: res } = await fetchStreamWithFallback(url, { signal: params.signal });
     if (!res.ok) throw new Error(`Could not inspect stream (${res.status})`);
     const text = await res.text();
     const parsed = parseHlsPlaylistText(text, url);
@@ -523,7 +607,7 @@ export async function probeStreamOfflineQualities(params: {
   // MP4 direct link — try lightweight HEAD for file size
   let contentLength = 0;
   try {
-    const headRes = await fetch(buildProxiedMediaUrl(url), {
+    const { response: headRes } = await fetchStreamWithFallback(url, {
       method: 'HEAD',
       signal: params.signal,
     });
@@ -1000,8 +1084,17 @@ export async function startOfflineDownload(params: {
       }
 
       let playlistUrl = params.streamUrl;
-      const firstRes = await fetch(buildProxiedMediaUrl(playlistUrl), { signal: controller.signal });
-      if (!firstRes.ok) throw new Error(`Could not fetch stream manifest (${firstRes.status}).`);
+      const { response: firstRes } = await fetchStreamWithFallback(playlistUrl, {
+        signal: controller.signal,
+      });
+      if (!firstRes.ok) {
+        if (firstRes.status === 403 || firstRes.status === 401) {
+          throw new Error(
+            'This server blocked offline downloads (403). Try switching to another server or mirror.'
+          );
+        }
+        throw new Error(`Could not fetch stream manifest (${firstRes.status}).`);
+      }
       const playlistText = await firstRes.text();
       let parsed = parseHlsPlaylistText(playlistText, playlistUrl);
       let pickedVariant: HlsVariantChoice | null = null;
@@ -1020,13 +1113,24 @@ export async function startOfflineDownload(params: {
             pickedVariant.audioGroupId
           );
           playlistUrl = pickedVariant.url;
-          const [varRes, audioRes] = await Promise.all([
-            fetch(buildProxiedMediaUrl(playlistUrl), { signal: controller.signal }),
+          const [varResult, audioResult] = await Promise.all([
+            fetchStreamWithFallback(playlistUrl, { signal: controller.signal }),
             pickedAudio
-              ? fetch(buildProxiedMediaUrl(pickedAudio.uri), { signal: controller.signal })
+              ? fetchStreamWithFallback(pickedAudio.uri, { signal: controller.signal }).catch(
+                  () => null
+                )
               : Promise.resolve(null),
           ]);
-          if (!varRes.ok) throw new Error(`Could not fetch quality playlist (${varRes.status}).`);
+          const varRes = varResult.response;
+          const audioRes = audioResult?.response || null;
+          if (!varRes.ok) {
+            if (varRes.status === 403 || varRes.status === 401) {
+              throw new Error(
+                'This quality was blocked by the server (403). Try another quality or mirror.'
+              );
+            }
+            throw new Error(`Could not fetch quality playlist (${varRes.status}).`);
+          }
           const varText = await varRes.text();
           parsed = parseHlsPlaylistText(varText, playlistUrl);
           if (pickedVariant.label) {
@@ -1068,7 +1172,7 @@ export async function startOfflineDownload(params: {
               if (len > 0) totalBytes += len;
             }
           } else {
-            const initRes = await fetch(buildProxiedMediaUrl(mediaParsed.initSegmentUrl), {
+            const { response: initRes } = await fetchStreamWithFallback(mediaParsed.initSegmentUrl, {
               signal: controller.signal,
             });
             if (!initRes.ok) throw new Error('Failed to fetch stream initialization segment.');
@@ -1136,7 +1240,7 @@ export async function startOfflineDownload(params: {
           const batch = missingSegments.slice(start, start + batchSize);
           await Promise.all(
             batch.map(async (seg) => {
-              const segRes = await fetch(buildProxiedMediaUrl(seg.url), {
+              const { response: segRes } = await fetchStreamWithFallback(seg.url, {
                 signal: controller.signal,
               });
               if (!segRes.ok) throw new Error(`Segment ${seg.idx + 1} failed (${segRes.status}).`);
@@ -1256,11 +1360,18 @@ export async function startOfflineDownload(params: {
         reqHeaders.Range = `bytes=${existingBytes}-`;
       }
 
-      const res = await fetch(buildProxiedMediaUrl(params.streamUrl), {
+      const { response: res } = await fetchStreamWithFallback(params.streamUrl, {
         signal: controller.signal,
         headers: reqHeaders,
       });
-      if (!res.ok && res.status !== 206) throw new Error(`Download failed (${res.status}).`);
+      if (!res.ok && res.status !== 206) {
+        if (res.status === 403 || res.status === 401) {
+          throw new Error(
+            'This server blocked offline downloads (403). Try switching to another server or mirror.'
+          );
+        }
+        throw new Error(`Download failed (${res.status}).`);
+      }
 
       const acceptedRange = res.status === 206 && existingBytes > 0;
       if (!acceptedRange) {

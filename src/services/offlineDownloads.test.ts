@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildDirectOrProxyCandidates,
   computeStorageBreakdown,
   estimateDownloadBytes,
   formatEtaCompact,
   formatSpeedCompact,
   pickHlsVariantByHeight,
   summarizeOfflineDownloads,
+  unwrapProxiedMediaUrl,
   type HlsVariantChoice,
   type OfflineVideoRecord,
 } from './offlineDownloads';
@@ -130,4 +132,19 @@ test('summarizeOfflineDownloads and computeStorageBreakdown aggregate tasks and 
       { key: 'other', bytes: 200 },
     ]
   );
+});
+
+test('unwrapProxiedMediaUrl and buildDirectOrProxyCandidates build resilient fallback order', () => {
+  const raw = 'https://cdn.example.com/hls/master.m3u8';
+  const proxied = `/api/media/proxy?url=${encodeURIComponent(raw)}&ref=vidrock`;
+
+  assert.equal(unwrapProxiedMediaUrl(proxied), raw);
+  assert.equal(unwrapProxiedMediaUrl(raw), null);
+  assert.equal(unwrapProxiedMediaUrl('/api/media/proxy?url=http%3A%2F%2Finsecure.test%2Fv.m3u8'), null);
+
+  assert.deepEqual(buildDirectOrProxyCandidates(proxied), [proxied, raw]);
+  assert.deepEqual(buildDirectOrProxyCandidates(raw), [raw, `/api/media/proxy?url=${encodeURIComponent(raw)}`]);
+  assert.deepEqual(buildDirectOrProxyCandidates('/offline-media/v1/abc/index.m3u8'), [
+    '/offline-media/v1/abc/index.m3u8',
+  ]);
 });
