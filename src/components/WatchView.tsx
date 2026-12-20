@@ -84,6 +84,7 @@ import {
   type ArabicSubtitleStyle,
 } from '../services/storage';
 import {
+  clearServerHealth,
   formatServerSpeedBadge,
   getServerHealth,
   getServerHealthRevision,
@@ -115,7 +116,7 @@ import {
   type OfflineQualityOption,
 } from '../services/offlineDownloads';
 import { DirectVideoPlayer, type DirectQualityMirrorOption } from './DirectVideoPlayer';
-import { OfflineDownloadModal } from './OfflineDownloadModal';
+import { OfflineDownloadModal, type ExternalDownloadLink } from './OfflineDownloadModal';
 
 function formatSrtTimestamp(rawSec: number): string {
   const totalMs = Math.max(0, Math.round(rawSec * 1000));
@@ -316,6 +317,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     'no-referrer' | 'origin' | 'strict-origin-when-cross-origin'
   >('no-referrer');
   const [witanimeMirrors, setWitanimeMirrors] = useState<WitAnimeMirrorOption[]>([]);
+  const [witanimeDownloads, setWitanimeDownloads] = useState<ExternalDownloadLink[]>([]);
   const [witanimeActiveMirror, setWitanimeActiveMirror] = useState('');
   const [witanimeActiveMirrorId, setWitanimeActiveMirrorId] = useState('');
   const [witanimeSwitchingId, setWitanimeSwitchingId] = useState('');
@@ -334,6 +336,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     'no-referrer' | 'origin' | 'strict-origin-when-cross-origin'
   >('no-referrer');
   const [arabicMirrors, setArabicMirrors] = useState<WitAnimeMirrorOption[]>([]);
+  const [arabicDownloads, setArabicDownloads] = useState<ExternalDownloadLink[]>([]);
   const [arabicActiveMirror, setArabicActiveMirror] = useState('');
   const [arabicActiveMirrorId, setArabicActiveMirrorId] = useState('');
   const [arabicSwitchingId, setArabicSwitchingId] = useState('');
@@ -353,6 +356,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [downloadQualityLoading, setDownloadQualityLoading] = useState(false);
   const [downloadQualityError, setDownloadQualityError] = useState('');
   const [downloadQualityOptions, setDownloadQualityOptions] = useState<OfflineQualityOption[]>([]);
+  const [downloadExternalLinks, setDownloadExternalLinks] = useState<ExternalDownloadLink[]>([]);
   const downloadProbeAbortRef = useRef<AbortController | null>(null);
   const [mp4Downloading, setMp4Downloading] = useState(false);
   const [mp4ProgressPercent, setMp4ProgressPercent] = useState(0);
@@ -571,6 +575,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setWitanimeEmbedUrl('');
       setWitanimeError('');
       setWitanimeMirrors([]);
+      setWitanimeDownloads([]);
       setWitanimeActiveMirror('');
       setWitanimeActiveMirrorId('');
       setWitanimeSwitchingId('');
@@ -671,6 +676,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
         const list = Array.isArray(res.mirrors) ? res.mirrors : [];
         setWitanimeMirrors(list);
+        setWitanimeDownloads(
+          Array.isArray(res.downloads)
+            ? res.downloads
+                .filter((d) => Boolean(d?.url))
+                .map((d) => ({
+                  id: d.id,
+                  label: d.label || 'WitAnime Download',
+                  url: d.url,
+                  quality: d.quality,
+                  serverName: 'WitAnime',
+                }))
+            : []
+        );
 
         if (res.available && res.sources?.length) {
           recordServerSuccess(serverHealthKey('witanime'), resolveLatency);
@@ -722,9 +740,11 @@ export const WatchView: React.FC<WatchViewProps> = ({
           return;
         }
 
-        recordServerFailure(serverHealthKey('witanime'), {
-          temporary: res.statusCode === 429 || (Boolean(res.statusCode) && Number(res.statusCode) >= 500),
-        });
+        if (res.statusCode === 403 || res.statusCode === 401) {
+          recordServerFailure(serverHealthKey('witanime'));
+        } else if (res.statusCode === 429 || (Boolean(res.statusCode) && Number(res.statusCode) >= 500)) {
+          recordServerFailure(serverHealthKey('witanime'), { temporary: true });
+        }
         if (res.slug && !incomingSlug) {
           onUpdateTitleStateRef.current((prev) =>
             prev.witanimeSlug ? prev : { ...prev, witanimeSlug: res.slug }
@@ -999,6 +1019,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
       setArabicEmbedUrl('');
       setArabicError('');
       setArabicMirrors([]);
+      setArabicDownloads([]);
       setArabicActiveMirror('');
       setArabicActiveMirrorId('');
       setArabicSwitchingId('');
@@ -1119,6 +1140,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
         const list = Array.isArray(res.mirrors) ? res.mirrors : [];
         setArabicMirrors(list);
+        setArabicDownloads(
+          Array.isArray(res.downloads)
+            ? res.downloads
+                .filter((d) => Boolean(d?.url))
+                .map((d) => ({
+                  id: d.id,
+                  label: d.label || 'Arabic Download',
+                  url: d.url,
+                  quality: d.quality,
+                  serverName: 'Arabic',
+                }))
+            : []
+        );
 
         if (res.available && res.sources?.length) {
           recordServerSuccess(serverHealthKey('arabic'), resolveLatency);
@@ -1165,9 +1199,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
           return;
         }
 
-        recordServerFailure(serverHealthKey('arabic'), {
-          temporary: res.statusCode === 429 || (Boolean(res.statusCode) && Number(res.statusCode) >= 500),
-        });
+        // Do not globally mark the entire multi-source Arabic server as Dead for a single-episode miss
+        if (res.statusCode === 403 || res.statusCode === 401) {
+          recordServerFailure(serverHealthKey('arabic'));
+        } else if (res.statusCode === 429 || (Boolean(res.statusCode) && Number(res.statusCode) >= 500)) {
+          recordServerFailure(serverHealthKey('arabic'), { temporary: true });
+        }
 
         if (wasAutoEnteredFromWit && arabicAutoSteppedKeyRef.current !== episodeFallbackKey) {
           arabicAutoEnteredKeyRef.current = '';
@@ -1513,6 +1550,18 @@ export const WatchView: React.FC<WatchViewProps> = ({
       label: getPlayerSourceInfo(nextId, lockedTitleForUrl, audioTrack, sourceOpts).label,
     };
   }, [enabledSources, currentTitle.kind, lockedTitleForUrl, audioTrack, sourceOpts, effectiveSource]);
+
+  const arabicPreferredFallback = useMemo(() => {
+    if (
+      effectiveSource === 'arabic' &&
+      isAnimeTitle &&
+      enabledSources.includes('witanime') &&
+      isSourceVisibleForKind('witanime', currentTitle.kind, lockedTitleForUrl)
+    ) {
+      return { id: 'witanime' as PlayerSourceId, label: 'WitAnime (AR)' };
+    }
+    return nextAvailableServer;
+  }, [effectiveSource, isAnimeTitle, enabledSources, currentTitle.kind, lockedTitleForUrl, nextAvailableServer]);
 
   useEffect(() => {
     if (isTvMode) {
@@ -2798,83 +2847,331 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setDownloadQualityLoading(true);
     setDownloadQualityError('');
     setDownloadQualityOptions([]);
+    setDownloadExternalLinks([]);
+
+    const DOWNLOADABLE_HOST_ORDER = [
+      'mail',
+      'mp4upload',
+      'lulustream',
+      'vidmoly',
+      'sendvid',
+      'mixdrop',
+      'uqload',
+      'videa',
+      'ok',
+    ];
+    const getDownloadableHostRank = (mirror: WitAnimeMirrorOption): number => {
+      const key = `${mirror.id || ''} ${mirror.label || ''}`.toLowerCase();
+      for (let i = 0; i < DOWNLOADABLE_HOST_ORDER.length; i++) {
+        if (key.includes(DOWNLOADABLE_HOST_ORDER[i])) return i;
+      }
+      return -1;
+    };
+
+    const collectedExternal: ExternalDownloadLink[] = [];
+    const seenExternalUrls = new Set<string>();
+    const pushExternalLinks = (
+      links: Array<{ id?: string; label?: string; url?: string; quality?: string; serverName?: string }>,
+      defaultServer: string
+    ) => {
+      for (const item of links) {
+        const u = String(item?.url || '').trim();
+        if (!u || seenExternalUrls.has(u)) continue;
+        try {
+          if (new URL(u).protocol !== 'https:') continue;
+        } catch {
+          continue;
+        }
+        seenExternalUrls.add(u);
+        collectedExternal.push({
+          id: item.id,
+          label: item.label || defaultServer,
+          url: u,
+          quality: item.quality,
+          serverName: item.serverName || defaultServer,
+        });
+      }
+    };
+
+    pushExternalLinks(witanimeDownloads, 'WitAnime');
+    pushExternalLinks(arabicDownloads, 'Arabic');
 
     try {
       const candidateUrls = new Map<string, { url: string; label: string; quality?: string }>();
+      const addCandidate = (url: string, label: string, quality?: string) => {
+        if (!url || candidateUrls.has(url)) return;
+        candidateUrls.set(url, { url, label, quality });
+      };
+
       if (effectiveInfo.mediaType === 'video' && effectiveInfo.url) {
-        candidateUrls.set(effectiveInfo.url, {
-          url: effectiveInfo.url,
-          label: effectiveInfo.label || 'Active Stream',
-          quality: effectiveInfo.label,
-        });
+        const prefix =
+          effectiveSource === 'witanime'
+            ? 'WitAnime · '
+            : effectiveSource === 'arabic'
+              ? 'Arabic · '
+              : '';
+        addCandidate(
+          effectiveInfo.url,
+          `${prefix}${effectiveInfo.label || 'Active Stream'}`,
+          effectiveInfo.label
+        );
       }
-      for (const m of [...arabicMirrors, ...witanimeMirrors]) {
-        if (m.mediaType === 'video' && m.url && !candidateUrls.has(m.url)) {
-          candidateUrls.set(m.url, {
-            url: m.url,
-            label: m.label || 'Mirror',
-            quality: m.quality,
-          });
+      for (const m of witanimeMirrors) {
+        if (m.mediaType === 'video' && m.url) {
+          addCandidate(m.url, `WitAnime · ${m.label || 'Mirror'}`, m.quality);
+        }
+      }
+      for (const m of arabicMirrors) {
+        if (m.mediaType === 'video' && m.url) {
+          addCandidate(m.url, `Arabic · ${m.label || 'Mirror'}`, m.quality);
         }
       }
 
-      if (candidateUrls.size === 0) {
-        const target = await resolveDownloadableTarget(false);
-        if (target?.url) {
-          candidateUrls.set(target.url, {
-            url: target.url,
-            label: target.label || 'Direct Stream',
-            quality: target.quality,
-          });
+      const runProbes = async (
+        targets: Array<{ url: string; label: string; quality?: string }>
+      ): Promise<{ options: OfflineQualityOption[]; errors: string[] }> => {
+        const errors: string[] = [];
+        const results = await Promise.all(
+          targets.map((cand) =>
+            probeStreamOfflineQualities({
+              streamUrl: cand.url,
+              sourceLabel: cand.label,
+              qualityHint: cand.quality,
+              durationSeconds: currentTitle.durationSeconds,
+              signal: ctrl.signal,
+            }).catch((err: any) => {
+              if (err?.message) errors.push(String(err.message));
+              return [];
+            })
+          )
+        );
+        const out: OfflineQualityOption[] = [];
+        for (const list of results) {
+          for (const opt of list) out.push(opt);
         }
-      }
+        return { options: out, errors };
+      };
 
-      if (ctrl.signal.aborted) return;
-
-      if (candidateUrls.size === 0) {
-        setDownloadQualityError('No downloadable stream found for this title yet. Try another server.');
-        setDownloadQualityLoading(false);
-        return;
-      }
-
-      const candidateList = [...candidateUrls.values()].slice(0, 6);
-      const probeErrors: string[] = [];
-      const probes = await Promise.all(
-        candidateList.map((cand) =>
-          probeStreamOfflineQualities({
-            streamUrl: cand.url,
-            sourceLabel: cand.label,
-            qualityHint: cand.quality,
-            durationSeconds: currentTitle.durationSeconds,
-            signal: ctrl.signal,
-          }).catch((err: any) => {
-            if (err?.message) probeErrors.push(String(err.message));
-            return [];
-          })
-        )
-      );
-
-      if (ctrl.signal.aborted) return;
-
-      const merged: OfflineQualityOption[] = [];
-      const seenKeys = new Set<string>();
-      for (const list of probes) {
-        for (const opt of list) {
+      const mergeOptions = (rawList: OfflineQualityOption[]): OfflineQualityOption[] => {
+        const out: OfflineQualityOption[] = [];
+        const seenKeys = new Set<string>();
+        for (const opt of rawList) {
           const dedupeKey = `${opt.height || opt.label}:${opt.isHls ? 'hls' : 'mp4'}`;
           if (seenKeys.has(dedupeKey)) continue;
           seenKeys.add(dedupeKey);
-          merged.push(opt);
+          out.push(opt);
+        }
+        out.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
+        return out;
+      };
+
+      const titleCandidates = Array.from(
+        new Set(
+          [currentTitle.title, ...(lockedTitleForUrlRef.current.altTitles || [])]
+            .map((t) => String(t || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      const triedUrls = new Set<string>();
+      const phase1Targets = [...candidateUrls.values()].slice(0, 6);
+      phase1Targets.forEach((c) => triedUrls.add(c.url));
+
+      const phase1 = phase1Targets.length
+        ? await runProbes(phase1Targets)
+        : { options: [], errors: [] };
+
+      if (ctrl.signal.aborted) return;
+
+      let collectedOptions = phase1.options;
+      const allErrors = [...phase1.errors];
+
+      // Phase 1.5: Lazily resolve unfetched downloadable WitAnime / Arabic mirrors (e.g. Mail.ru, Mp4upload, Vidmoly)
+      if (collectedOptions.length === 0) {
+        const lazyJobs: Array<Promise<{ server: string; res: Awaited<ReturnType<typeof fetchWitAnimeSources>> | null }>> = [];
+        const witSlug = witResolvedSlugRef.current || (
+          currentTitle.witanimeSlug && !isForeignArabicSlug(currentTitle.witanimeSlug)
+            ? currentTitle.witanimeSlug
+            : ''
+        );
+        const arSlug = arabicResolvedSlugRef.current || (
+          currentTitle.witanimeSlug && /^(?:a4u|risto)--/i.test(currentTitle.witanimeSlug)
+            ? currentTitle.witanimeSlug
+            : ''
+        );
+
+        const witCandidates = witanimeMirrors
+          .filter((m) => !m.url && getDownloadableHostRank(m) >= 0)
+          .sort((a, b) => getDownloadableHostRank(a) - getDownloadableHostRank(b))
+          .slice(0, 2);
+        const arCandidates = arabicMirrors
+          .filter((m) => !m.url && getDownloadableHostRank(m) >= 0)
+          .sort((a, b) => getDownloadableHostRank(a) - getDownloadableHostRank(b))
+          .slice(0, 2);
+
+        for (const m of witCandidates) {
+          lazyJobs.push(
+            fetchWitAnimeSources({
+              slug: witSlug,
+              title: currentTitle.title,
+              titles: titleCandidates,
+              format: currentTitle.format,
+              episode: currentTitle.episode,
+              prefer: m.id,
+              track: audioTrack,
+            })
+              .then((res) => ({ server: 'WitAnime', res }))
+              .catch(() => ({ server: 'WitAnime', res: null }))
+          );
+        }
+        for (const m of arCandidates) {
+          lazyJobs.push(
+            fetchArabicAnimeSources({
+              slug: arSlug,
+              title: currentTitle.title,
+              titles: titleCandidates,
+              kind: currentTitle.kind,
+              format: currentTitle.format,
+              season: currentTitle.season,
+              episode: currentTitle.episode,
+              year: currentTitle.year,
+              prefer: m.id,
+            })
+              .then((res) => ({ server: 'Arabic', res }))
+              .catch(() => ({ server: 'Arabic', res: null }))
+          );
+        }
+
+        // If we are on an anime title and WitAnime hasn't been fetched yet, fetch it once to grab Mail.ru / downloads
+        if (isAnimeTitle && witanimeMirrors.length === 0) {
+          lazyJobs.push(
+            fetchWitAnimeSources({
+              slug: witSlug,
+              title: currentTitle.title,
+              titles: titleCandidates,
+              format: currentTitle.format,
+              episode: currentTitle.episode,
+              prefer: 'mail',
+              track: audioTrack,
+            })
+              .then((res) => ({ server: 'WitAnime', res }))
+              .catch(() => ({ server: 'WitAnime', res: null }))
+          );
+        }
+
+        if (lazyJobs.length > 0) {
+          const lazyResults = await Promise.all(lazyJobs);
+          if (ctrl.signal.aborted) return;
+
+          const lazyTargets: Array<{ url: string; label: string; quality?: string }> = [];
+          const addLazy = (url: string, label: string, quality?: string) => {
+            if (!url || triedUrls.has(url)) return;
+            triedUrls.add(url);
+            lazyTargets.push({ url, label, quality });
+          };
+
+          for (const { server, res } of lazyResults) {
+            if (!res) continue;
+            if (Array.isArray(res.downloads) && res.downloads.length > 0) {
+              pushExternalLinks(
+                res.downloads.map((d) => ({ ...d, serverName: server })),
+                server
+              );
+            }
+            if (res.available) {
+              for (const s of [...(res.sources || []), ...(res.mirrors || [])]) {
+                if (s.mediaType === 'video' && s.url) {
+                  addLazy(s.url, `${server} · ${s.label || 'Direct'}`, s.quality);
+                }
+              }
+            }
+          }
+
+          if (lazyTargets.length > 0) {
+            const phase15 = await runProbes(lazyTargets.slice(0, 6));
+            if (ctrl.signal.aborted) return;
+            collectedOptions = phase15.options;
+            allErrors.push(...phase15.errors);
+          }
         }
       }
 
-      merged.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
+      // Phase 2: If Arabic/WitAnime mirrors failed or had no direct MP4/HLS, auto-discover backup direct streams
+      if (collectedOptions.length === 0) {
+        const [directRes, arRes] = await Promise.all([
+          fetchDirectStreams({
+            kind: currentTitle.kind,
+            tmdbId: currentTitle.kind === 'Anime' ? currentTitle.tmdbId : currentTitle.apiId,
+            tmdbMediaType: currentTitle.tmdbMediaType,
+            tmdbSeason: currentTitle.tmdbSeason,
+            tmdbEpisodeOffset: currentTitle.tmdbEpisodeOffset,
+            malId: currentTitle.malId,
+            title: currentTitle.title,
+            titles: titleCandidates,
+            format: currentTitle.format,
+            season: currentTitle.season,
+            episode: currentTitle.episode,
+            track: audioTrack,
+          }).catch(() => null),
+          fetchArabicAnimeSources({
+            slug: currentTitle.witanimeSlug,
+            title: currentTitle.title,
+            titles: titleCandidates,
+            kind: currentTitle.kind,
+            format: currentTitle.format,
+            season: currentTitle.season,
+            episode: currentTitle.episode,
+            year: currentTitle.year,
+          }).catch(() => null),
+        ]);
+
+        if (ctrl.signal.aborted) return;
+
+        const backupTargets: Array<{ url: string; label: string; quality?: string }> = [];
+        const addBackup = (url: string, label: string, quality?: string) => {
+          if (!url || triedUrls.has(url)) return;
+          triedUrls.add(url);
+          backupTargets.push({ url, label, quality });
+        };
+
+        if (directRes?.available && Array.isArray(directRes.sources)) {
+          for (const s of directRes.sources) {
+            addBackup(s.proxiedUrl || s.url, s.label || s.providerLabel || 'Direct', s.quality);
+          }
+        }
+        if (arRes?.available) {
+          if (Array.isArray(arRes.downloads) && arRes.downloads.length > 0) {
+            pushExternalLinks(
+              arRes.downloads.map((d) => ({ ...d, serverName: 'Arabic' })),
+              'Arabic'
+            );
+          }
+          for (const s of [...(arRes.sources || []), ...(arRes.mirrors || [])]) {
+            if (s.mediaType === 'video' && s.url) {
+              addBackup(s.url, `Arabic · ${s.label || 'Direct'}`, s.quality);
+            }
+          }
+        }
+
+        if (backupTargets.length > 0) {
+          const phase2 = await runProbes(backupTargets.slice(0, 6));
+          if (ctrl.signal.aborted) return;
+          collectedOptions = phase2.options;
+          allErrors.push(...phase2.errors);
+        }
+      }
+
+      setDownloadExternalLinks(collectedExternal);
+      const merged = mergeOptions(collectedOptions);
 
       if (!merged.length) {
-        const hit403 = probeErrors.some((msg) => /\b(403|401)\b/.test(msg));
+        const hit403 = allErrors.some((msg) => /\b(403|401)\b/.test(msg));
         setDownloadQualityError(
-          hit403
-            ? 'This server blocked offline downloads (403). Try switching to another server or mirror.'
-            : 'Could not reach any downloadable quality for this title. Try another server.'
+          collectedExternal.length > 0
+            ? 'Direct in-app offline stream was unavailable for this episode. Use a direct Arabic link below or try another server.'
+            : hit403
+              ? 'All checked mirrors blocked offline downloads (403). Try switching to another server or export .MP4.'
+              : 'Could not reach any downloadable quality for this title right now. Try again or pick another server.'
         );
         setDownloadQualityLoading(false);
         return;
@@ -2892,10 +3189,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
     currentOfflineRecord,
     currentOfflineId,
     effectiveInfo,
+    effectiveSource,
+    isAnimeTitle,
     arabicMirrors,
+    arabicDownloads,
     witanimeMirrors,
-    resolveDownloadableTarget,
-    currentTitle.durationSeconds,
+    witanimeDownloads,
+    currentTitle,
+    audioTrack,
     onShowToast,
   ]);
 
@@ -3395,8 +3696,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const statusText = !effectiveInfo.url
     ? isAsyncLoadingState
       ? `Loading ${effectiveInfo.label}…`
-      : nextAvailableServer
-        ? `${effectiveInfo.reason} Switch to ${nextAvailableServer.label} or use Next server above.`
+      : arabicPreferredFallback
+        ? `${effectiveInfo.reason} Switch to ${arabicPreferredFallback.label} or use Next server above.`
         : `${effectiveInfo.reason} Switch server or reload if playback stalls.`
     : effectiveInfo.mediaType === 'video'
       ? `${effectiveInfo.label} · Ad-free direct stream · Space play/pause · ←/→ seek · S subtitles · E episodes · F fullscreen.`
@@ -4398,14 +4699,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
                                 <RotateCw className="h-3.5 w-3.5" />
                                 <span>{isArabicSrv ? 'Retry Arabic' : 'Retry WitAnime'}</span>
                               </button>
-                              {nextAvailableServer && (
+                              {arabicPreferredFallback && (
                                 <button
                                   type="button"
-                                  onClick={handleTryNextServer}
+                                  onClick={() => {
+                                    if (arabicPreferredFallback.id === 'witanime') {
+                                      setActiveSource('witanime');
+                                      setEmbedded(true);
+                                      onUpdateTitleState((prev) => ({ ...prev, sourceProvider: 'witanime' }));
+                                      onShowToast('Switched to WitAnime (AR)');
+                                    } else {
+                                      handleTryNextServer();
+                                    }
+                                  }}
                                   className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
                                 >
                                   <SkipForward className="h-3.5 w-3.5" />
-                                  <span>Play via {nextAvailableServer.label}</span>
+                                  <span>Play via {arabicPreferredFallback.label}</span>
                                 </button>
                               )}
                             </>
@@ -4555,14 +4865,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {nextAvailableServer && (
+                  {arabicPreferredFallback && (
                     <button
                       type="button"
-                      onClick={handleTryNextServer}
+                      onClick={() => {
+                        if (arabicPreferredFallback.id === 'witanime') {
+                          setActiveSource('witanime');
+                          setEmbedded(true);
+                          onUpdateTitleState((prev) => ({ ...prev, sourceProvider: 'witanime' }));
+                          onShowToast('Switched to WitAnime (AR)');
+                        } else {
+                          handleTryNextServer();
+                        }
+                      }}
                       className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Try {nextAvailableServer.label}</span>
+                      <span>Try {arabicPreferredFallback.label}</span>
                     </button>
                   )}
                   {effectiveInfo.url && (
@@ -4673,10 +4992,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                               onShowToast(`${info.label} plays Sub · Switched audio to Sub`);
                             }
                             if (src === 'witanime') {
+                              clearServerHealth(serverHealthKey('witanime'));
                               witAutoFallbackKeyRef.current = `${titleIdentity}:${currentTitle.season}:${currentTitle.episode}`;
                               witanimeForceRefreshRef.current = true;
                               setWitanimeRefreshNonce((n) => n + 1);
                             } else if (src === 'arabic') {
+                              clearServerHealth(serverHealthKey('arabic'));
                               arabicAutoEnteredKeyRef.current = '';
                               setArabicPendingFallbackKey('');
                               if (activeSource === 'arabic') {
@@ -4693,17 +5014,25 @@ export const WatchView: React.FC<WatchViewProps> = ({
                             selected
                               ? 'bg-[#e11d48] text-white shadow-[0_4px_14px_rgba(225,29,72,0.38)]'
                               : srvBadge?.label === 'Dead'
-                                ? 'text-[#7f797c] hover:bg-white/[0.06] hover:text-[#d4ced0]'
+                                ? isAsyncAnimeServer
+                                  ? 'text-[#b9b3b6] hover:bg-white/[0.06] hover:text-white'
+                                  : 'text-[#8e888a] hover:bg-white/[0.06] hover:text-[#d4ced0]'
                                 : 'text-[#b9b3b6] hover:bg-white/[0.06] hover:text-white'
                           }`}
                         >
                           {srvBadge && (
                             <span
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${selected ? 'bg-white' : srvBadge.dotClass}`}
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                selected
+                                  ? 'bg-white'
+                                  : srvBadge.label === 'Dead' && isAsyncAnimeServer
+                                    ? 'bg-amber-400'
+                                    : srvBadge.dotClass
+                              }`}
                               aria-hidden="true"
                             />
                           )}
-                          <span className={srvBadge?.label === 'Dead' && !selected ? 'line-through' : undefined}>
+                          <span className={srvBadge?.label === 'Dead' && !selected && !isAsyncAnimeServer ? 'opacity-75' : undefined}>
                             {info.label}
                           </span>
                           {(info.subtitleMode === 'arabic_auto' || isAsyncAnimeServer) && (
@@ -4718,10 +5047,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           {srvBadge && (
                             <span
                               className={`hidden sm:inline text-[10px] font-semibold tabular-nums ${
-                                selected ? 'text-white/85' : srvBadge.textClass
+                                selected
+                                  ? 'text-white/85'
+                                  : srvBadge.label === 'Dead' && isAsyncAnimeServer
+                                    ? 'text-amber-300'
+                                    : srvBadge.textClass
                               }`}
                             >
-                              {srvBadge.label}
+                              {srvBadge.label === 'Dead' && isAsyncAnimeServer ? 'Retry' : srvBadge.label}
                             </span>
                           )}
                         </button>
@@ -5925,10 +6258,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
         loading={downloadQualityLoading}
         error={downloadQualityError}
         options={downloadQualityOptions}
+        externalDownloads={downloadExternalLinks}
         alreadySavedQuality={
           currentOfflineRecord?.status === 'completed' ? currentOfflineRecord.quality : undefined
         }
         onSelect={(opt) => void handleConfirmOfflineDownload(opt)}
+        onRetry={() => void handleOpenOfflineQualityPicker()}
         onExportMp4={() => void handleStartMp4Download()}
         onClose={() => {
           downloadProbeAbortRef.current?.abort();

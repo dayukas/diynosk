@@ -3,6 +3,7 @@ import {
   lookupSharedWitEpisode,
   lookupSharedWitSlugFromTitles,
 } from './witanimeCacheStore.ts';
+import { buildMediaProxyPath } from './mediaProxy.ts';
 
 export const WITANIME_BASE_URL = 'https://witanime.site';
 export const WITANIME_ORG_BASE_URL = 'https://witanime.org';
@@ -113,6 +114,7 @@ interface PersistedMirrorRecord {
 interface PersistedEpisodeRecord {
   watchUrl: string;
   subtitleTracks: WitAnimeResolvedSubtitle[];
+  downloads?: WitAnimeResolvedSource[];
   planByTrack: Partial<
     Record<
       'sub' | 'dub',
@@ -139,6 +141,7 @@ interface CachedEpisodeManifest {
   csrfToken: string;
   cookies: string;
   players: unknown;
+  downloads: WitAnimeResolvedSource[];
   subtitleTracks: WitAnimeResolvedSubtitle[];
 }
 interface ManifestFetchOutcome {
@@ -940,6 +943,218 @@ function isDotplayHost(hostname: string): boolean {
 
 function isDirectVideoFileUrl(url: string): boolean {
   return /\.(mp4|webm|m3u8)(\?|#|$)/i.test(url) || url.includes('archive.org/download/');
+}
+
+function isMailRuHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'my.mail.ru';
+}
+
+function isAllowedMailRuCdnHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'my.mail.ru' || h.endsWith('.my.mail.ru') || h.endsWith('.mail.ru');
+}
+
+function parseMailRuQualityHeight(rawKey: string): number {
+  const m = String(rawKey || '').match(/(\d{3,4})p/i);
+  if (m) return Number(m[1]) || 0;
+  const up = String(rawKey || '').toUpperCase();
+  if (up.includes('FHD') || up.includes('1080')) return 1080;
+  if (up.includes('HD') || up.includes('720')) return 720;
+  if (up.includes('480')) return 480;
+  if (up.includes('SD') || up.includes('360')) return 360;
+  return 0;
+}
+
+const mailRuStreamCache = new Map<string, { expiresAt: number; items: WitAnimeResolvedSource[] }>();
+
+export async function extractMailRuStreams(embedUrl: string): Promise<WitAnimeResolvedSource[]> {
+  let parsed: URL;
+  try {
+    parsed = new URL(embedUrl);
+  } catch {
+    return [];
+  }
+  if (parsed.protocol !== 'https:' || !isMailRuHost(parsed.hostname)) return [];
+
+  const embedIdMatch = parsed.pathname.match(/\/video\/embed\/(\d{4,24})/i);
+  const cacheKey = embedIdMatch?.[1] || parsed.href;
+  const cached = mailRuStreamCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.items;
+  }
+
+  let metadataUrl = embedIdMatch?.[1]
+    ? `https://my.mail.ru/+/video/meta/${embedIdMatch[1]}`
+    : '';
+
+  try {
+    if (!metadataUrl) {
+      const pageRes = await fetchWithTimeout(
+        parsed.href,
+        {
+          headers: {
+            ...COMMON_SEC_HEADERS,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            Referer: 'https://my.mail.ru/',
+          },
+        },
+        5500
+      );
+      if (!pageRes.ok) return [];
+      const html = await pageRes.text();
+      const metaMatch = html.match(/"metadataUrl"\s*:\s*"([^"]+)"/i);
+      if (!metaMatch?.[1]) return [];
+      const candidateMeta = metaMatch[1].replace(/\\\//g, '/').trim();
+      metadataUrl = candidateMeta.startsWith('//') ? `https:${candidateMeta}` : candidateMeta;
+    }
+
+    const metaParsed = new URL(metadataUrl);
+    if (
+      metaParsed.protocol !== 'https:' ||
+      !isMailRuHost(metaParsed.hostname) ||
+      !/^\/\+\/video\/meta\/\d+/i.test(metaParsed.pathname)
+    ) {
+      return [];
+    }
+
+    const metaRes = await fetchWithTimeout(
+      metaParsed.href,
+      {
+        headers: {
+          ...COMMON_SEC_HEADERS,
+          Accept: 'application/json',
+          Referer: parsed.href,
+        },
+      },
+      6000
+    );
+    if (!metaRes.ok) return [];
+    const data = (await metaRes.json().catch(() => null)) as {
+      videos?: Array<{ key?: string; url?: string }>;
+    } | null;
+    if (!Array.isArray(data?.videos) || data.videos.length === 0) return [];
+
+    const collected: Array<{ height: number; source: WitAnimeResolvedSource }> = [];
+    const seenUrls = new Set<string>();
+    for (const v of data.videos) {
+      const rawUrl = String(v?.url || '').trim();
+      if (!rawUrl) continue;
+      const fullUrl = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+      let vUrl: URL;
+      try {
+        vUrl = new URL(fullUrl);
+      } catch {
+        continue;
+      }
+      if (vUrl.protocol !== 'https:' || !isAllowedMailRuCdnHost(vUrl.hostname)) continue;
+      if (!isSafeExternalHttpsUrl(vUrl.href) || seenUrls.has(vUrl.href)) continue;
+      seenUrls.add(vUrl.href);
+
+      const height = parseMailRuQualityHeight(String(v?.key || ''));
+      const qualityLabel = height > 0 ? `${height}p` : String(v?.key || 'HD').toUpperCase();
+      collected.push({
+        height,
+        source: {
+          id: height > 0 ? `mail_${height}p` : 'mail_mp4',
+          label: `Mail.ru ${qualityLabel}`,
+          url: buildMediaProxyPath(vUrl.href, { ref: 'mail', fmt: 'mp4' }),
+          quality: qualityLabel,
+          mediaType: 'video',
+          referrerPolicy: 'no-referrer',
+        },
+      });
+    }
+
+    collected.sort((a, b) => b.height - a.height);
+    const items = collected.map((c) => c.source);
+    if (items.length > 0) {
+      mailRuStreamCache.set(cacheKey, {
+        expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+        items,
+      });
+      pruneCache(mailRuStreamCache, 180);
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+export function parseWitAnimeDownloads(rawDownloads: unknown): WitAnimeResolvedSource[] {
+  const out: WitAnimeResolvedSource[] = [];
+  const seenUrls = new Set<string>();
+
+  const pushEntry = (entry: unknown, fallbackQuality = '') => {
+    if (!entry || typeof entry !== 'object') return;
+    const obj = entry as Record<string, unknown>;
+    const rawUrl = String(obj.url || obj.href || obj.link || obj.download_url || '').trim();
+    if (!rawUrl) return;
+    const fullUrl = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+    if (!/^https:\/\//i.test(fullUrl) || !isSafeExternalHttpsUrl(fullUrl)) return;
+    if (fullUrl.startsWith(WITANIME_BASE_URL) || fullUrl.startsWith(WITANIME_ORG_BASE_URL)) return;
+
+    const rawLabel = stripTags(String(obj.label || obj.name || obj.server || obj.host || ''));
+    const hostKey = canonicalMirrorKey(rawLabel || (() => {
+      try {
+        return new URL(fullUrl).hostname;
+      } catch {
+        return 'download';
+      }
+    })());
+    if (hostKey === '4shared') return;
+    if (seenUrls.has(fullUrl)) return;
+    seenUrls.add(fullUrl);
+
+    const qualityRaw = stripTags(String(obj.quality || obj.res || fallbackQuality || 'HD')).toUpperCase();
+    const label = rawLabel ? formatMirrorLabel(rawLabel) : formatMirrorLabel(hostKey);
+    out.push({
+      id: `dl_${hostKey}_${out.length}`,
+      label,
+      url: fullUrl,
+      quality: qualityRaw || 'HD',
+      mediaType: isDirectVideoFileUrl(fullUrl) ? 'video' : 'iframe',
+    });
+  };
+
+  const visit = (node: unknown, hintQuality = '') => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          if (Array.isArray(obj.links) || Array.isArray(obj.servers) || Array.isArray(obj.items)) {
+            const q = String(obj.quality || obj.label || hintQuality || '');
+            visit(obj.links || obj.servers || obj.items, q);
+          } else {
+            pushEntry(obj, hintQuality);
+          }
+        }
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      const rec = node as Record<string, unknown>;
+      for (const [key, val] of Object.entries(rec)) {
+        const nextHint = /fhd|1080|hd|720|sd|480|360|4k/i.test(key) ? key.toUpperCase() : hintQuality;
+        if (val && typeof val === 'object') {
+          if (Array.isArray(val)) {
+            visit(val, nextHint);
+          } else {
+            const obj = val as Record<string, unknown>;
+            if (obj.url || obj.href || obj.link || obj.download_url) {
+              pushEntry(obj, nextHint);
+            } else {
+              visit(obj, nextHint);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  visit(rawDownloads);
+  return out.slice(0, 20);
 }
 
 function updateCookieJar(jar: Map<string, string>, setCookies: string[] | string | undefined): void {
@@ -1999,6 +2214,7 @@ function recordPersistedEpisodeData(opts: {
   watchUrl: string;
   preferredTrack: 'sub' | 'dub';
   subtitleTracks: WitAnimeResolvedSubtitle[];
+  downloads?: WitAnimeResolvedSource[];
   plan: Array<RawWitPlayerItem & { id: string; hostKey: string }>;
   resolvedMap: Map<string, WitAnimeResolvedSource>;
 }): void {
@@ -2008,12 +2224,14 @@ function recordPersistedEpisodeData(opts: {
   const record: PersistedEpisodeRecord = prev || {
     watchUrl: opts.watchUrl,
     subtitleTracks: opts.subtitleTracks,
+    downloads: opts.downloads,
     planByTrack: {},
     mirrorsByTrack: {},
     updatedAt: now,
   };
   record.watchUrl = opts.watchUrl || record.watchUrl;
   if (opts.subtitleTracks.length > 0) record.subtitleTracks = opts.subtitleTracks;
+  if (opts.downloads && opts.downloads.length > 0) record.downloads = opts.downloads;
   record.planByTrack[opts.preferredTrack] = opts.plan.map((p) => ({
     id: p.id,
     label: formatMirrorLabel(p.label),
@@ -2141,7 +2359,7 @@ function buildResultFromPersistedEpisode(opts: {
     watchUrl: rec.watchUrl,
     sources: orderedSources,
     mirrors,
-    downloads: [],
+    downloads: rec.downloads || [],
     subtitleTracks: rec.subtitleTracks || [],
   };
 }
@@ -2398,12 +2616,14 @@ export async function resolveWitAnimeSources(opts: {
           }
         }
 
+        const parsedDownloads = parseWitAnimeDownloads(data?.downloads);
         const manifest: CachedEpisodeManifest = {
           expiresAt: Date.now() + 10 * 60 * 1000,
           watchUrl,
           csrfToken,
           cookies: session.getCookies(),
           players: data?.players,
+          downloads: parsedDownloads,
           subtitleTracks,
         };
         episodeManifestCache.set(manifestKey, manifest);
@@ -2709,6 +2929,23 @@ export async function resolveWitAnimeSources(opts: {
           continue;
         }
 
+        if (isMailRuHost(parsedTarget.hostname)) {
+          const mailStreams = await extractMailRuStreams(targetUrl).catch(() => []);
+          if (mailStreams.length > 0) {
+            const primaryMail: WitAnimeResolvedSource = {
+              ...mailStreams[0],
+              id: candidate.id,
+              quality: mailStreams[0].quality || candidate.quality,
+            };
+            epMirrorEntry.mirrors.set(candidate.id, primaryMail);
+            sources.push(...mailStreams.map((ms, idx) => (idx === 0 ? primaryMail : ms)));
+            seenResolvedHost.add(candidate.hostKey);
+            resolvedCount++;
+            if (resolvedCount >= resolveLimit) break;
+            continue;
+          }
+        }
+
         const refPol: 'no-referrer' | 'origin' | 'strict-origin-when-cross-origin' =
           meta.referrerPolicy === 'origin'
             ? 'origin'
@@ -2739,6 +2976,7 @@ export async function resolveWitAnimeSources(opts: {
           watchUrl: activeWatchUrl,
           preferredTrack,
           subtitleTracks,
+          downloads: activeManifest.downloads,
           plan: uniquePlayers,
           resolvedMap: epMirrorEntry.mirrors,
         });
@@ -2769,7 +3007,7 @@ export async function resolveWitAnimeSources(opts: {
         watchUrl: activeWatchUrl,
         sources,
         mirrors,
-        downloads: [],
+        downloads: activeManifest.downloads || [],
         subtitleTracks,
         blockedByAntiBot:
           sources.length === 0

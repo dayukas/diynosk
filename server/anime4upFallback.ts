@@ -1,5 +1,6 @@
 import {
   buildSearchQueries,
+  extractMailRuStreams,
   fetchAniListAltTitlesForQuery,
   pickBestWitAnimeCandidate,
   type WitAnimeCatalogEntry,
@@ -9,7 +10,7 @@ import {
   type WitAnimeResolvedSource,
   type WitAnimeStreamResult,
 } from './witanimeProxy.ts';
-import { buildMediaProxyPath } from './mediaProxy.ts';
+import { buildMediaProxyPath, isSafeMediaProxyUrl } from './mediaProxy.ts';
 import {
   resetArabicFilmCachesForTests,
   resolveArabicFilmSeriesSources,
@@ -21,7 +22,6 @@ export const RISTOANIME_BASE_URL = 'https://ristoanime.cc';
 const A4U_HEADERS: Record<string, string> = {
   'User-Agent':
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
-  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
 };
 
@@ -382,16 +382,22 @@ export async function probeArabicMirrorHealth(
       return 'challenge';
     }
 
-    if (
-      res.status === 401 ||
-      res.status === 403 ||
-      res.status === 404 ||
-      res.status === 410 ||
-      res.status === 451 ||
-      res.status >= 520
-    ) {
+    if (res.status === 404 || res.status === 410 || res.status === 451) {
       setDirectCache(cacheKey, 'dead', 20 * 60 * 1000);
       return 'dead';
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      // Many video hosts block datacenter/Worker IPs while still playing cleanly in the user's browser iframe.
+      const explicitlyDeleted = DEAD_EMBED_TEXT_RE.test(html);
+      const outcome: ArabicMirrorHealthStatus = explicitlyDeleted ? 'dead' : 'challenge';
+      setDirectCache(cacheKey, outcome, explicitlyDeleted ? 20 * 60 * 1000 : 5 * 60 * 1000);
+      return outcome;
+    }
+
+    if (res.status >= 520) {
+      setDirectCache(cacheKey, 'challenge', 3 * 60 * 1000);
+      return 'challenge';
     }
 
     if (host.includes('ok.ru')) {
@@ -406,11 +412,22 @@ export async function probeArabicMirrorHealth(
       return 'dead';
     }
 
+    // Blank JS challenge interstitials (e.g. listeamed ?ch=1&js=...) render white/broken inside cross-origin iframes.
+    const isBlankJsChallenge =
+      html.length < 2500 &&
+      /<title>\s*Loading\.\.\.\s*<\/title>/i.test(html) &&
+      /window\.location\.replace\([^)]*[?&]ch=1&js=/i.test(html);
+    if (isBlankJsChallenge && host.includes('listeamed')) {
+      setDirectCache(cacheKey, 'dead', 15 * 60 * 1000);
+      return 'dead';
+    }
+
     setDirectCache(cacheKey, 'ok', 10 * 60 * 1000);
     return 'ok';
   } catch {
-    setDirectCache(cacheKey, 'dead', 5 * 60 * 1000);
-    return 'dead';
+    // Transient network/timeout errors from edge servers shouldn't permanently hide working browser embeds.
+    setDirectCache(cacheKey, 'challenge', 2 * 60 * 1000);
+    return 'challenge';
   }
 }
 
@@ -1074,7 +1091,7 @@ export function parseAnime4upEpisodesHtml(html: string): {
     if (!hrefMatch) continue;
 
     const fullUrl = hrefMatch[1];
-    const rawSeg = safeDecodeUri(hrefMatch[2] || '');
+    const rawSeg = safeDecodeUri(hrefMatch[2] || '').replace(/\/+$/, '');
     if (!rawSeg || fullUrl.includes('/feed/')) continue;
 
     const innerText = stripTags(m[2] || '');
@@ -1183,19 +1200,97 @@ function normalizeQualityLabel(raw: string): { label: string; bonus: number } {
   return { label: clean ? clean.slice(0, 12) : 'HD', bonus: 20 };
 }
 
+function isSafeAnime4upWrapperUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    return isSafeMediaProxyUrl(parsed.href);
+  } catch {
+    return false;
+  }
+}
+
+export async function extractAnime4upDirectStream(
+  wrapperUrl: string,
+  referer = `${ANIME4UP_BASE_URL}/`
+): Promise<{
+  streamUrl: string;
+  subtitleTracks: Array<{ label: string; url: string; lang: 'ar' }>;
+} | null> {
+  const cleanUrl = normalizeStreamUrl(wrapperUrl);
+  if (!cleanUrl || !isSafeAnime4upWrapperUrl(cleanUrl)) return null;
+
+  const cacheKey = `a4uwrap::${cleanUrl}`;
+  const cached = getDirectCache<{
+    streamUrl: string;
+    subtitleTracks: Array<{ label: string; url: string; lang: 'ar' }>;
+  } | null>(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const res = await fetchWithTimeout(
+      cleanUrl,
+      {
+        headers: {
+          'User-Agent': A4U_HEADERS['User-Agent'],
+          Referer: referer,
+        },
+      },
+      6500
+    );
+    if (!res.ok) return null;
+    const html = await res.text();
+    const streamMatch =
+      html.match(/\b(?:const|let|var)\s+streamUrl\s*=\s*["']([^"']+)["']/i) ||
+      html.match(/\bstreamUrl\s*=\s*["'](https?:\/\/[^"']+)["']/i);
+    const rawStreamUrl = streamMatch?.[1] ? decodeHtml(streamMatch[1]).replace(/\\\//g, '/').trim() : '';
+    if (!rawStreamUrl || !/^https:\/\//i.test(rawStreamUrl) || !isSafeMediaProxyUrl(rawStreamUrl)) {
+      setDirectCache(cacheKey, null, 5 * 60 * 1000);
+      return null;
+    }
+
+    const subtitleTracks: Array<{ label: string; url: string; lang: 'ar' }> = [];
+    const seenSubs = new Set<string>();
+    const subRe = /"file"\s*:\s*"(https?:\\?\/\\?\/[^"]+\.vtt[^"]*)"/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = subRe.exec(html)) !== null) {
+      const subUrl = sm[1].replace(/\\\//g, '/').trim();
+      if (!/^https:\/\//i.test(subUrl) || !isSafeMediaProxyUrl(subUrl) || seenSubs.has(subUrl)) continue;
+      seenSubs.add(subUrl);
+      subtitleTracks.push({
+        label: 'Anime4up · العربية',
+        url: subUrl,
+        lang: 'ar',
+      });
+    }
+
+    const extracted = {
+      streamUrl: buildMediaProxyPath(rawStreamUrl, { fmt: 'hls' }),
+      subtitleTracks: subtitleTracks.slice(0, 3),
+    };
+    setDirectCache(cacheKey, extracted, 15 * 60 * 1000);
+    return extracted;
+  } catch {
+    return null;
+  }
+}
+
 export function parseAnime4upServersFromEpisodeHtml(html: string): {
   episodeId: string;
   servers: Anime4upServerCandidate[];
+  directWrappers: Anime4upServerCandidate[];
 } {
   const epIdMatch = html.match(/(?:const|let|var)\s+episodeId\s*=\s*(\d+)/i);
   const episodeId = epIdMatch?.[1] || '';
 
   const ulMatch = html.match(/<ul[^>]+id=["']episode-servers["'][^>]*>([\s\S]*?)<\/ul>/i);
   const listHtml = ulMatch?.[1] || '';
-  if (!listHtml) return { episodeId, servers: [] };
+  if (!listHtml) return { episodeId, servers: [], directWrappers: [] };
 
   const out: Anime4upServerCandidate[] = [];
+  const directWrappers: Anime4upServerCandidate[] = [];
   const seenIds = new Set<string>();
+  const seenWrapperIds = new Set<string>();
   const liRe = /<li\b[^>]*data-watch=["']([a-f0-9]{16,128})["'][^>]*>([\s\S]*?)<\/li>/gi;
   let m: RegExpExecArray | null;
 
@@ -1205,10 +1300,32 @@ export function parseAnime4upServersFromEpisodeHtml(html: string): {
     const nameMatch = inner.match(/class=["']watch-server-name["'][^>]*>([\s\S]*?)<\/bdi>/i);
     const qualMatch = inner.match(/class=["']quality["'][^>]*>([\s\S]*?)<\/span>/i);
     const rawName = stripTags(nameMatch?.[1] || '');
+    const lowerName = rawName.trim().toLowerCase();
+    const qual = normalizeQualityLabel(qualMatch?.[1] || '');
+
+    // Keep anime4up1/2 separately so we can extract their direct HLS streamUrl + Arabic VTT subtitles
+    // without ever emitting their frame-ancestors 'self' HTML wrapper as an iframe.
+    if (lowerName.includes('anime4up')) {
+      const idxMatch = lowerName.match(/anime4up\s*(\d+)/);
+      const num = idxMatch?.[1] || String(directWrappers.length + 1);
+      const id = `a4u_s${num}`;
+      if (!seenWrapperIds.has(id)) {
+        seenWrapperIds.add(id);
+        directWrappers.push({
+          id,
+          hostKey: 'a4udirect',
+          token,
+          label: `Anime4up S${num} Direct`,
+          quality: qual.label === 'MULTI' ? 'FHD' : qual.label,
+          priority: 110 - Number(num),
+        });
+      }
+      continue;
+    }
+
     const host = canonicalA4uHost(rawName);
     if (host.blocked) continue;
 
-    const qual = normalizeQualityLabel(qualMatch?.[1] || '');
     const qualIdPart = qual.label.toLowerCase().replace(/[^a-z0-9]/g, '') || 'hd';
     let id = host.label === 'MegaMax 2' ? 'megamax2' : host.key;
     if (seenIds.has(id)) id = `${id}_${qualIdPart}`;
@@ -1226,7 +1343,8 @@ export function parseAnime4upServersFromEpisodeHtml(html: string): {
   }
 
   out.sort((a, b) => b.priority - a.priority);
-  return { episodeId, servers: out };
+  directWrappers.sort((a, b) => b.priority - a.priority);
+  return { episodeId, servers: out, directWrappers };
 }
 
 async function fetchAnime4upSearch(query: string): Promise<WitAnimeCatalogEntry[]> {
@@ -1546,13 +1664,14 @@ export async function resolveAnime4upFallbackSources(
     }
   }
 
-  const { episodeId, servers } = parseAnime4upServersFromEpisodeHtml(epHtml);
-  if (!episodeId || servers.length === 0) return null;
+  const { episodeId, servers, directWrappers } = parseAnime4upServersFromEpisodeHtml(epHtml);
+  if (!episodeId || (servers.length === 0 && directWrappers.length === 0)) return null;
 
   const preferClean = String(opts.prefer || '').trim().toLowerCase();
   const preferBaseId = preferClean.replace(/_(?:hls|mp4|embed)$/i, '');
   const exactPreferred = preferClean
-    ? servers.find((s) => s.id === preferClean) ||
+    ? directWrappers.find((s) => s.id === preferClean) ||
+      servers.find((s) => s.id === preferClean) ||
       servers.find((s) => s.id === preferBaseId) ||
       servers.find((s) => s.hostKey === preferClean.split('_')[0])
     : undefined;
@@ -1563,11 +1682,85 @@ export async function resolveAnime4upFallbackSources(
 
   const resolvedMap = new Map<string, WitAnimeResolvedSource>();
   const extraDirectMirrors: WitAnimeResolvedSource[] = [];
+  const extractedSubtitles: Array<{ label: string; url: string; lang: 'ar' }> = [];
+  const seenSubUrls = new Set<string>();
   const deadMirrorIds = new Set<string>();
   const cleanSources: WitAnimeResolvedSource[] = [];
   const challengeSources: WitAnimeResolvedSource[] = [];
   const seenHosts = new Set<string>();
   const limit = exactPreferred ? 1 : 3;
+
+  // First extract direct ad-free multi-quality HLS streams + synced Arabic VTT subtitles from anime4up1/2
+  const wrapperTargets = exactPreferred
+    ? exactPreferred.hostKey === 'a4udirect'
+      ? [exactPreferred]
+      : []
+    : directWrappers;
+
+  if (wrapperTargets.length > 0) {
+    const wrapperResults = await Promise.all(
+      wrapperTargets.map(async (w) => {
+        const wCacheKey = `${epCacheKey}::${w.id}`;
+        const cachedW = !opts.refresh ? resolvedMirrorCache.get(wCacheKey) : undefined;
+        if (cachedW && cachedW.expiresAt > Date.now() && cachedW.source.url) {
+          return { cand: w, source: cachedW.source, subtitleTracks: [] as Array<{ label: string; url: string; lang: 'ar' }> };
+        }
+        try {
+          const playRes = await fetchWithTimeout(
+            resolveEndpoint.href,
+            {
+              method: 'POST',
+              headers: {
+                ...A4U_HEADERS,
+                Accept: 'application/json',
+                Origin: ANIME4UP_BASE_URL,
+                Referer: epUrl,
+              },
+              body: new URLSearchParams({ ep: episodeId, kind: 'watch', id: w.token }),
+            },
+            6000
+          );
+          if (!playRes.ok) return null;
+          const playJson = (await playRes.json().catch(() => null)) as { play?: string } | null;
+          const wrapUrl = normalizeStreamUrl(String(playJson?.play || ''));
+          if (!wrapUrl) return null;
+          const direct = await extractAnime4upDirectStream(wrapUrl, epUrl);
+          if (!direct?.streamUrl) return null;
+          const src: WitAnimeResolvedSource = {
+            id: w.id,
+            label: w.label,
+            url: direct.streamUrl,
+            quality: w.quality,
+            mediaType: 'video',
+            referrerPolicy: 'no-referrer',
+          };
+          resolvedMirrorCache.set(wCacheKey, {
+            expiresAt: Date.now() + 15 * 60 * 1000,
+            source: src,
+          });
+          pruneCache(resolvedMirrorCache, 400);
+          return { cand: w, source: src, subtitleTracks: direct.subtitleTracks };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    for (const item of wrapperResults) {
+      if (!item) continue;
+      resolvedMap.set(item.cand.id, item.source);
+      if (!extraDirectMirrors.some((e) => e.id === item.source.id)) {
+        extraDirectMirrors.push(item.source);
+      }
+      cleanSources.push(item.source);
+      for (const st of item.subtitleTracks) {
+        if (!seenSubUrls.has(st.url)) {
+          seenSubUrls.add(st.url);
+          extractedSubtitles.push(st);
+        }
+      }
+    }
+  }
 
   const markDead = (mirrorId: string) => {
     deadMirrorIds.add(mirrorId);
@@ -1578,6 +1771,8 @@ export async function resolveAnime4upFallbackSources(
   };
 
   for (const cand of targets) {
+    if (cand.hostKey === 'a4udirect') continue;
+    if (!exactPreferred && cleanSources.length >= limit) break;
     const mirrorCacheKey = `${epCacheKey}::${cand.id}`;
     const deadEntry = resolvedMirrorCache.get(`${epCacheKey}::dead::${cand.id}`);
     if (!opts.refresh && (deadEntry?.expiresAt ?? 0) > Date.now()) {
@@ -1839,6 +2034,17 @@ export async function resolveAnime4upFallbackSources(
         } else {
           mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
         }
+      } else if (cand.hostKey === 'mail') {
+        const mailStreams = await extractMailRuStreams(playUrl).catch(() => []);
+        if (mailStreams.length > 0) {
+          resolved = {
+            ...mailStreams[0],
+            id: cand.id,
+            quality: mailStreams[0].quality || cand.quality,
+          };
+        } else {
+          mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
+        }
       } else if (cand.hostKey !== 'mp4upload') {
         mirrorHealth = await probeArabicMirrorHealth(playUrl, epUrl);
       }
@@ -1944,7 +2150,7 @@ export async function resolveAnime4upFallbackSources(
     sources,
     mirrors,
     downloads: [],
-    subtitleTracks: [],
+    subtitleTracks: extractedSubtitles,
   };
 }
 
@@ -1985,6 +2191,7 @@ function canonicalRistoHost(rawUrl: string): { id: string; hostKey: string; labe
   if (host.includes('filemoon')) return { id: 'filemoon', hostKey: 'filemoon', label: 'Filemoon', quality: 'HD', priority: 64 };
   if (host.includes('voe.')) return { id: 'voe', hostKey: 'voe', label: 'Voe', quality: 'HD', priority: 62 };
   if (host.includes('dood')) return { id: 'dood', hostKey: 'dood', label: 'Dood', quality: 'HD', priority: 60 };
+  if (host.includes('listeamed')) return { id: 'listeamed', hostKey: 'listeamed', label: 'Listeamed', quality: 'HD', priority: 15 };
   const shortHost = host.replace(/^www\./, '').split('.')[0] || 'mirror';
   const cleanId = shortHost.replace(/[^a-z0-9_-]/g, '') || 'mirror';
   return {
@@ -2375,6 +2582,17 @@ async function resolveRistoAnimeFallbackSources(
           label: `${src.label} Direct`,
           url: sv.directUrl,
           mediaType: 'video',
+        };
+      } else {
+        health = await probeArabicMirrorHealth(src.url, watchUrl);
+      }
+    } else if (srcId.startsWith('mail')) {
+      const mailStreams = await extractMailRuStreams(src.url).catch(() => []);
+      if (mailStreams.length > 0) {
+        nextSrc = {
+          ...mailStreams[0],
+          id: src.id,
+          quality: mailStreams[0].quality || src.quality,
         };
       } else {
         health = await probeArabicMirrorHealth(src.url, watchUrl);

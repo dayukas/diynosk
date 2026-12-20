@@ -244,6 +244,13 @@ export function getServerHealthRevision(): number {
   return revision;
 }
 
+export function clearServerHealth(key: string): void {
+  hydrateFromSession();
+  if (!healthMap.delete(key)) return;
+  persistToSession();
+  emitChange();
+}
+
 export function resetServerHealthForTests(): void {
   healthMap.clear();
   hydrated = true;

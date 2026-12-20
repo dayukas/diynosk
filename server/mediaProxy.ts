@@ -378,6 +378,14 @@ export async function handleMediaProxyRequest(
           ...baseHeaders,
           Referer: refererHdrs.referer,
         });
+        if (targetOrigin && targetOrigin !== refererHdrs.origin) {
+          headerAttempts.push({
+            ...baseHeaders,
+            Referer: `${targetOrigin}/`,
+          });
+        }
+        // Token-signed CDNs sometimes reject any Referer/Origin header
+        headerAttempts.push({ ...baseHeaders });
       } else {
         headerAttempts.push({ ...baseHeaders });
         if (targetOrigin) {

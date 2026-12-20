@@ -1,11 +1,28 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Download, HardDrive, Loader2, X } from 'lucide-react';
+import { Check, Download, ExternalLink, HardDrive, Loader2, RotateCcw, X } from 'lucide-react';
 import {
   formatBytesCompact,
   getOfflineStorageEstimate,
   type OfflineQualityOption,
   type OfflineStorageEstimate,
 } from '../services/offlineDownloads';
+
+export interface ExternalDownloadLink {
+  id?: string;
+  label: string;
+  url: string;
+  quality?: string;
+  serverName?: string;
+}
+
+function isSafeHttpsLink(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 interface OfflineDownloadModalProps {
   open: boolean;
@@ -16,8 +33,10 @@ interface OfflineDownloadModalProps {
   loading: boolean;
   error: string;
   options: OfflineQualityOption[];
+  externalDownloads?: ExternalDownloadLink[];
   alreadySavedQuality?: string;
   onSelect: (option: OfflineQualityOption) => void;
+  onRetry?: () => void;
   onExportMp4?: () => void;
   onClose: () => void;
 }
@@ -31,8 +50,10 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
   loading,
   error,
   options,
+  externalDownloads = [],
   alreadySavedQuality,
   onSelect,
+  onRetry,
   onExportMp4,
   onClose,
 }) => {
@@ -76,6 +97,7 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
 
   const selectedOption = options.find((o) => o.id === selectedId) || options[0] || null;
   const freeBytes = storage.quotaBytes > 0 ? Math.max(0, storage.quotaBytes - storage.usageBytes) : 0;
+  const safeExternalLinks = externalDownloads.filter((item) => isSafeHttpsLink(item.url));
 
   return (
     <div
@@ -128,8 +150,20 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
               <span>Checking available qualities…</span>
             </div>
           ) : error || !options.length ? (
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-5 text-center text-xs text-[#fda4af]">
-              {error || 'No downloadable stream quality is available right now. Try switching to another server first.'}
+            <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-4 py-5 text-center space-y-3">
+              <p className="text-xs leading-relaxed text-[#fda4af]">
+                {error || 'No downloadable stream quality is available right now. Try switching to another server first.'}
+              </p>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] px-3.5 text-xs font-semibold text-white transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Try other servers</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="max-h-[260px] overflow-y-auto episode-scroll space-y-1.5 pr-1" role="radiogroup" aria-label="Select download quality">
@@ -181,6 +215,37 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
             </div>
           )}
 
+          {/* Direct host links from WitAnime / Arabic servers when provided */}
+          {!loading && safeExternalLinks.length > 0 && (
+            <div className="space-y-1.5 border-t border-white/[0.08] pt-3">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9e989a]">
+                Direct links from Arabic servers
+              </p>
+              <div className="max-h-[120px] overflow-y-auto episode-scroll space-y-1.5 pr-1">
+                {safeExternalLinks.map((link, idx) => (
+                  <a
+                    key={link.id || `${link.url}-${idx}`}
+                    href={link.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex min-h-[40px] items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-xs text-[#e5e0e2] hover:border-white/[0.2] hover:bg-white/[0.07] hover:text-white transition-colors"
+                  >
+                    <span className="min-w-0 truncate">
+                      <span className="font-semibold">{link.label}</span>
+                      {link.quality ? (
+                        <span className="ml-1.5 text-[#9e989a] tabular-nums">{link.quality}</span>
+                      ) : null}
+                      {link.serverName ? (
+                        <span className="ml-1.5 text-[#7f797c]">· {link.serverName}</span>
+                      ) : null}
+                    </span>
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#9e989a]" aria-hidden="true" />
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Storage Footer */}
           <div className="flex items-center justify-between gap-2 rounded-xl bg-white/[0.03] px-3.5 py-2.5 text-[11px] text-[#9e989a] tabular-nums">
             <span className="inline-flex items-center gap-1.5">
@@ -191,19 +256,21 @@ export const OfflineDownloadModal: React.FC<OfflineDownloadModalProps> = ({
           </div>
 
           {/* Primary CTA */}
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={loading || !selectedOption}
-              onClick={() => selectedOption && onSelect(selectedOption)}
-              className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#e11d48] px-4 text-sm font-semibold text-white hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              <span>
-                {selectedOption ? `Save ${selectedOption.label} offline` : 'Save offline'}
-              </span>
-            </button>
-          </div>
+          {(loading || selectedOption || !onRetry) && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={loading || !selectedOption}
+                onClick={() => selectedOption && onSelect(selectedOption)}
+                className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#e11d48] px-4 text-sm font-semibold text-white hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>
+                  {selectedOption ? `Save ${selectedOption.label} offline` : 'Save offline'}
+                </span>
+              </button>
+            </div>
+          )}
 
           {onExportMp4 && (
             <button

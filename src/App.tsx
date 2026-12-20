@@ -653,22 +653,32 @@ export default function App() {
 
   // Featured carousel queue (mix of Trending, Top Rated, Airing Now, and Coming Soon)
   const featuredItems = useMemo(() => {
+    const currentYear = new Date().getFullYear();
+    const isReleasedForHero = (i: MediaItem) => {
+      const yr = Number(i.year);
+      if (Number.isFinite(yr) && yr > currentYear) return false;
+      if (i.overview && /provisional and subject to change/i.test(i.overview)) return false;
+      return true;
+    };
+
     const films = tmdbItems
-      .filter((i) => i.kind === 'Film')
+      .filter((i) => i.kind === 'Film' && isReleasedForHero(i))
       .slice(0, 6)
       .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
     const series = tmdbItems
-      .filter((i) => i.kind === 'Series')
+      .filter((i) => i.kind === 'Series' && isReleasedForHero(i))
       .slice(0, 6)
       .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
     const anime = animeItems
-      .filter((i) => !isAdultAnimeItem(i))
+      .filter((i) => !isAdultAnimeItem(i) && isReleasedForHero(i))
       .slice(0, 6)
       .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
     const topRatedPicks = topRatedItems
+      .filter(isReleasedForHero)
       .slice(0, 4)
       .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Top Rated' }));
     const airingPicks = newAndAiringItems
+      .filter(isReleasedForHero)
       .slice(0, 4)
       .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Airing Now' }));
     const upcomingPicks = upcomingItems

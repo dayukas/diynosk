@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyLatency,
+  clearServerHealth,
   formatLatencyLabel,
   formatServerSpeedBadge,
   getServerHealth,
@@ -54,6 +55,10 @@ test('marks failing mirrors dead with escalating cooldown and expires after cool
   assert.equal(second.failCount, 2);
   assert.equal(isServerMarkedDead(key, t0 + 2000 + 6 * 60 * 1000), true);
   assert.equal(isServerMarkedDead(key, t0 + 2000 + 10 * 60 * 1000 + 1), false);
+
+  // Manual retry clears stale dead state immediately
+  clearServerHealth(key);
+  assert.equal(getServerHealth(key, t0 + 3000), null);
 });
 
 test('pickBestHealthyMirror skips dead mirrors and prefers fast/ready mirrors', () => {

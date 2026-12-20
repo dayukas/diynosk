@@ -2247,4 +2247,150 @@ test('isForeignArabicSlug and sanitizeWitSlugCachePayload block all foreign Arab
   assert.equal(formatVttTimestamp(3599.9999), '01:00:00.000');
 });
 
+test('parseWitAnimeDownloads sanitizes HTTPS links across nested shapes and skips unsafe or 4shared entries', async () => {
+  const { parseWitAnimeDownloads } = await import('./witanimeProxy');
+
+  const downloads = parseWitAnimeDownloads({
+    fhd: [
+      { label: 'Mega', url: 'https://mega.nz/file/abc#123' },
+      { label: '4shared', url: 'https://www.4shared.com/video/blocked' },
+      { label: 'SelfLink', url: 'https://witanime.site/download/123' },
+      { label: 'BadScheme', url: 'javascript:alert(1)' },
+      { label: 'HttpOnly', url: 'http://example.com/file.mp4' },
+    ],
+    hd: [
+      { name: 'Mp4upload', href: 'https://www.mp4upload.com/xyz.mp4' },
+      { name: 'Duplicate Mega', url: 'https://mega.nz/file/abc#123' },
+    ],
+  });
+
+  assert.equal(downloads.length, 2);
+  assert.equal(downloads[0].label, 'Mega');
+  assert.equal(downloads[0].quality, 'FHD');
+  assert.equal(downloads[1].label, 'Mp4upload');
+  assert.equal(downloads[1].quality, 'HD');
+  assert.equal(downloads[1].mediaType, 'video');
+});
+
+test('extractMailRuStreams returns direct proxied MP4 qualities sorted highest first', async () => {
+  const { extractMailRuStreams } = await import('./witanimeProxy');
+  const prevFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    if (u === 'https://my.mail.ru/+/video/meta/99887766') {
+      return Response.json({
+        videos: [
+          { key: '360p', url: '//cdn30.my.mail.ru/v/99887766.mp4?sig=low' },
+          { key: '1080p', url: '//cdn30.my.mail.ru/hv/99887766.mp4?sig=high' },
+          { key: '720p', url: 'https://evil.example.com/steal.mp4' },
+        ],
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const streams = await extractMailRuStreams('https://my.mail.ru/video/embed/99887766');
+    assert.equal(streams.length, 2);
+    assert.equal(streams[0].quality, '1080p');
+    assert.equal(streams[0].mediaType, 'video');
+    assert.ok(streams[0].url.startsWith('/api/media/proxy?'));
+    assert.ok(streams[0].url.includes('ref=mail'));
+    assert.ok(streams[0].url.includes('fmt=mp4'));
+    assert.equal(streams[1].quality, '360p');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('probeArabicMirrorHealth treats datacenter 403/522 and timeouts as challenge while keeping 404 and deleted pages dead', async () => {
+  const { probeArabicMirrorHealth, resetAnime4upMemoryCachesForTests } = await import('./anime4upFallback');
+  const prevFetch = globalThis.fetch;
+  resetAnime4upMemoryCachesForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    if (u.includes('edge-403')) return new Response('Access denied', { status: 403 });
+    if (u.includes('edge-522')) return new Response('Origin timeout', { status: 522 });
+    if (u.includes('edge-throw')) throw new Error('network timeout');
+    if (u.includes('real-404')) return new Response('Not found', { status: 404 });
+    if (u.includes('real-deleted')) return new Response('<html>Video not found</html>', { status: 403 });
+    return new Response('<html>player ok</html>', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    assert.equal(await probeArabicMirrorHealth('https://host.example/edge-403'), 'challenge');
+    assert.equal(await probeArabicMirrorHealth('https://host.example/edge-522'), 'challenge');
+    assert.equal(await probeArabicMirrorHealth('https://host.example/edge-throw'), 'challenge');
+    assert.equal(await probeArabicMirrorHealth('https://host.example/real-404'), 'dead');
+    assert.equal(await probeArabicMirrorHealth('https://host.example/real-deleted'), 'dead');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+
+test('Anime4up directWrappers preserve S1/S2 distinctly, parse episode 1 trailing slash, and reject blank listeamed JS challenges', async () => {
+  const {
+    extractAnime4upDirectStream,
+    parseAnime4upEpisodesHtml,
+    parseAnime4upServersFromEpisodeHtml,
+    probeArabicMirrorHealth,
+    resetAnime4upMemoryCachesForTests,
+  } = await import('./anime4upFallback');
+
+  const epHtml = `
+    <a href="https://animee4up.com/episode/one-piece-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-1/">الحلقة</a>
+    <script>const episodeId = 7888;</script>
+    <ul id="episode-servers">
+      <li data-watch="${'1'.repeat(32)}"><bdi class="watch-server-name">anime4up1</bdi><span class="quality">متعدد الجودات</span></li>
+      <li data-watch="${'2'.repeat(32)}"><bdi class="watch-server-name">anime4up2</bdi><span class="quality">FHD</span></li>
+      <li data-watch="${'3'.repeat(32)}"><bdi class="watch-server-name">MegaMax</bdi><span class="quality">FHD</span></li>
+    </ul>
+  `;
+  const parsedEps = parseAnime4upEpisodesHtml(epHtml);
+  assert.equal(parsedEps.episodes[0]?.number, 1);
+
+  const parsedSrv = parseAnime4upServersFromEpisodeHtml(epHtml);
+  assert.equal(parsedSrv.directWrappers.length, 2);
+  assert.equal(parsedSrv.directWrappers[0].id, 'a4u_s1');
+  assert.equal(parsedSrv.directWrappers[0].label, 'Anime4up S1 Direct');
+  assert.equal(parsedSrv.directWrappers[1].id, 'a4u_s2');
+  assert.equal(parsedSrv.directWrappers[1].label, 'Anime4up S2 Direct');
+  assert.equal(parsedSrv.servers.length, 1);
+  assert.equal(parsedSrv.servers[0].id, 'megamax');
+
+  const prevFetch = globalThis.fetch;
+  resetAnime4upMemoryCachesForTests();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    if (u.includes('listeamed.net')) {
+      return new Response(
+        `<html><head><title>Loading...</title></head><body><script type='text/javascript'>window.location.replace('https://listeamed.net/e/abc?ch=1&js=token');</script></body></html>`,
+        { status: 200 }
+      );
+    }
+    if (u.includes('wrapper.example')) {
+      return new Response(
+        `<script>let streamUrl = "https://cdn1.example/master.m3u8?token=ok"; const sub = {"file":"https://animee4up.com/vnx-subtitle/ep1.vtt"};</script>`,
+        { status: 200 }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    assert.equal(await probeArabicMirrorHealth('https://listeamed.net/e/abc'), 'dead');
+    const direct = await extractAnime4upDirectStream('https://wrapper.example/Anime4up-S1/mal/21/1/sub/');
+    assert.ok(direct);
+    assert.ok(direct.streamUrl.startsWith('/api/media/proxy?'));
+    assert.ok(direct.streamUrl.includes('fmt=hls'));
+    assert.equal(direct.subtitleTracks[0]?.url, 'https://animee4up.com/vnx-subtitle/ep1.vtt');
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAnime4upMemoryCachesForTests();
+  }
+});
+
 
