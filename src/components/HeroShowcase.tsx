@@ -1,11 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Bookmark, ChevronLeft, ChevronRight, Clapperboard, Info, Play, Star } from 'lucide-react';
+import {
+  Info,
+  Play,
+  Star,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import type { ContinueProgressEntry, MediaItem } from '../types/media';
 import {
   getCachedAnimeWidescreenBackdrop,
   resolveAnimeWidescreenBackdrop,
   trustedArtworkUrl,
 } from '../services/catalogApi';
+import { HeroBackdropPreview } from './HeroBackdropPreview';
+import { useI18n } from '../services/i18n';
 
 interface HeroShowcaseProps {
   items: MediaItem[];
@@ -23,47 +31,70 @@ interface HeroShowcaseProps {
 export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
   items,
   loading,
-  savedTitles,
+  savedTitles: _savedTitles,
   watchingTitles,
   continueProgress,
   onWatch,
-  onWatchTrailer,
+  onWatchTrailer: _onWatchTrailer,
   onDetails,
-  onToggleSave,
+  onToggleSave: _onToggleSave,
   pausedByNavigation,
 }) => {
+  const { t, translateGenreName } = useI18n();
   const [index, setIndex] = useState(0);
-  const [hovered, setHovered] = useState(false);
+  const [didRandomize, setDidRandomize] = useState(false);
   const [posterError, setPosterError] = useState(false);
   const [backdropError, setBackdropError] = useState(false);
   const [narrowBackdrop, setNarrowBackdrop] = useState(false);
+  const [previewMuted, setPreviewMuted] = useState(true);
+  const [hasPreviewShot, setHasPreviewShot] = useState(false);
   const [resolvedAnimeBackdrops, setResolvedAnimeBackdrops] = useState<Record<string, string>>({});
   const resolvedAnimeBackdropsRef = useRef<Record<string, string>>({});
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [dragOffset, setDragOffset] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const [slideDir, setSlideDir] = useState<-1 | 0 | 1>(0);
+  const pointerStartRef = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    time: number;
+    locked: boolean;
+  } | null>(null);
+  const wheelCooldownRef = useRef(0);
 
   const safeIndex = items.length ? index % items.length : 0;
   const item = items[safeIndex] || null;
   const nextItem = items.length > 1 ? items[(safeIndex + 1) % items.length] : null;
 
   useEffect(() => {
-    if (items.length === 0) setIndex(0);
-  }, [items.length]);
+    if (items.length === 0) {
+      setIndex(0);
+      setDidRandomize(false);
+      return;
+    }
+    if (!didRandomize) {
+      setIndex(Math.floor(Math.random() * items.length));
+      setDidRandomize(true);
+    }
+  }, [items.length, didRandomize]);
 
   useEffect(() => {
     setPosterError(false);
     setBackdropError(false);
     setNarrowBackdrop(false);
+    setHasPreviewShot(false);
   }, [item?.title]);
 
-  const isPaused = hovered || pausedByNavigation || items.length < 2;
+  const isPaused = pausedByNavigation || items.length < 2;
+  const advanceDelayMs = 30000;
 
   useEffect(() => {
     if (isPaused) return;
     const timer = window.setTimeout(() => {
       setIndex((prev) => (prev + 1) % items.length);
-    }, 6000);
+    }, advanceDelayMs);
     return () => window.clearTimeout(timer);
-  }, [isPaused, safeIndex, items.length]);
+  }, [isPaused, safeIndex, items.length, advanceDelayMs]);
 
   // Pre-resolve true 16:9 widescreen backdrops for Anime items in the upcoming window
   useEffect(() => {
@@ -139,7 +170,6 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
   // Only show split poster card when no 16:9 widescreen still exists
   const showSplitPosterCard = hasUsablePoster && !hasCleanWidescreenBackdrop && !animeStillPending;
 
-  const isSaved = item ? savedTitles.has(item.title) : false;
   const isWatching = item
     ? watchingTitles.has(item.title) || Number(continueProgress[item.title]?.watchedSeconds) > 0
     : false;
@@ -150,88 +180,121 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
     ? item.spotlightLabel
       ? item.spotlightLabel
       : Number.isInteger(trendRank) && trendRank > 0
-        ? `Trending #${trendRank}`
+        ? t('hero.trendingRank', { rank: trendRank })
         : item.year === currentYear
-          ? `New in ${currentYear}`
-          : 'Featured selection'
-    : 'Live catalogue';
+          ? t('hero.newIn', { year: currentYear })
+          : t('hero.featured')
+    : t('hero.featured');
 
   const synopsis = item
-    ? (item.overview || 'Discover this featured selection from the live catalogue.')
+    ? (item.overview || t('hero.fallbackOverview'))
         .replace(/\s+/g, ' ')
         .trim()
-    : 'Loading this week’s curated titles from TMDB and AniList.';
+    : t('hero.loadingOverview');
 
-  const groupStart = Math.floor(safeIndex / 6) * 6;
-  const segmentIndices = Array.from(
-    { length: Math.max(0, Math.min(groupStart + 6, items.length) - groupStart) },
-    (_, i) => groupStart + i
-  );
+  const stepSlide = (delta: 1 | -1) => {
+    if (items.length < 2) return;
+    setSlideDir(delta);
+    setIndex((prev) => (prev + delta + items.length) % items.length);
+  };
+
+  const finishPointerDrag = (clientX: number) => {
+    const start = pointerStartRef.current;
+    pointerStartRef.current = null;
+    if (!start) return;
+    const dx = clientX - start.x;
+    const elapsed = Math.max(1, performance.now() - start.time);
+    setIsDragging(false);
+    setDragOffset(0);
+    if (start.locked && (Math.abs(dx) > 56 || (Math.abs(dx) > 28 && elapsed < 260))) {
+      stepSlide(dx < 0 ? 1 : -1);
+    }
+  };
 
   return (
     <section
       aria-label="Featured title"
-      onTouchStart={(e) => {
-        if (items.length < 2 || e.touches.length !== 1) return;
-        touchStartRef.current = {
-          x: e.touches[0].clientX,
-          y: e.touches[0].clientY,
+      onPointerDown={(e) => {
+        if (items.length < 2) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, a, input, select, textarea, [role="button"]')) return;
+        pointerStartRef.current = {
+          id: e.pointerId,
+          x: e.clientX,
+          y: e.clientY,
+          time: performance.now(),
+          locked: false,
         };
       }}
-      onTouchEnd={(e) => {
-        const start = touchStartRef.current;
-        touchStartRef.current = null;
-        if (!start || items.length < 2 || e.changedTouches.length !== 1) return;
-        const dx = e.changedTouches[0].clientX - start.x;
-        const dy = e.changedTouches[0].clientY - start.y;
-        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-          setIndex((prev) => (dx < 0 ? (prev + 1) % items.length : (prev - 1 + items.length) % items.length));
+      onPointerMove={(e) => {
+        const start = pointerStartRef.current;
+        if (!start || start.id !== e.pointerId) return;
+        const dx = e.clientX - start.x;
+        const dy = e.clientY - start.y;
+        if (!start.locked) {
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+            start.locked = true;
+            setIsDragging(true);
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore if capture unavailable
+            }
+          } else if (Math.abs(dy) > 12) {
+            pointerStartRef.current = null;
+            return;
+          } else {
+            return;
+          }
+        }
+        const damped = Math.max(-220, Math.min(220, dx * 0.85));
+        setDragOffset(damped);
+      }}
+      onPointerUp={(e) => {
+        if (pointerStartRef.current?.id !== e.pointerId) return;
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+        finishPointerDrag(e.clientX);
+      }}
+      onPointerCancel={(e) => {
+        if (pointerStartRef.current?.id !== e.pointerId) return;
+        pointerStartRef.current = null;
+        setIsDragging(false);
+        setDragOffset(0);
+      }}
+      onWheel={(e) => {
+        if (items.length < 2) return;
+        if (Math.abs(e.deltaX) > 36 && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.6) {
+          const now = Date.now();
+          if (now - wheelCooldownRef.current < 450) return;
+          wheelCooldownRef.current = now;
+          stepSlide(e.deltaX > 0 ? 1 : -1);
         }
       }}
-      className="relative min-h-[490px] sm:min-h-[480px] md:min-h-[min(520px,calc(100svh-68px))] lg:min-h-[min(540px,calc(100svh-72px))] xl:min-h-[min(560px,calc(100svh-76px))] 2xl:min-h-[min(640px,calc(100svh-84px))] w-full overflow-hidden bg-[#070709] flex flex-col justify-end sm:justify-between pt-32 pb-4 sm:pt-8 sm:pb-6 lg:pt-9 lg:pb-6 xl:pt-10 xl:pb-7 2xl:pt-14 2xl:pb-9"
+      className={`relative min-h-[490px] sm:min-h-[480px] md:min-h-[min(520px,calc(100svh-68px))] lg:min-h-[min(540px,calc(100svh-72px))] xl:min-h-[min(560px,calc(100svh-76px))] 2xl:min-h-[min(640px,calc(100svh-84px))] w-full overflow-hidden bg-[#070709] flex flex-col justify-end sm:justify-between pt-32 pb-4 sm:pt-8 sm:pb-6 lg:pt-9 lg:pb-6 xl:pt-10 xl:pb-7 2xl:pt-14 2xl:pb-9 select-none touch-pan-y ${
+        items.length > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : ''
+      }`}
     >
       {/* Seamless Full-Bleed Atmospheric Backdrop */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
         {hasCleanWidescreenBackdrop ? (
           <>
-            {/* Mobile (< 640px): Top-visible widescreen backdrop with bottom fade */}
-            <div className="sm:hidden absolute inset-x-0 top-0 h-[72%]">
-              <img
-                key={`mob-${rawBackdrop}`}
-                src={rawBackdrop}
-                alt=""
-                fetchPriority="high"
-                decoding="async"
-                referrerPolicy="no-referrer"
-                onError={() => setBackdropError(true)}
-                className="h-full w-full object-cover object-[56%_20%] brightness-[1.06] contrast-[1.05]"
-              />
-              <div
-                className="absolute inset-0"
-                style={{
-                  background:
-                    'linear-gradient(180deg, rgba(7,7,9,0.22) 0%, rgba(7,7,9,0.16) 28%, rgba(7,7,9,0.72) 68%, #070709 100%)',
-                }}
-              />
-            </div>
-
-            {/* Tablet / Desktop / TV (>= 640px): Horizontal masked cinema backdrop */}
-            <div
-              className="hidden sm:block absolute inset-0"
-              style={{
-                maskImage: 'linear-gradient(90deg, transparent 8%, rgba(0,0,0,0.4) 28%, rgba(0,0,0,0.92) 56%, black 100%)',
-                WebkitMaskImage:
-                  'linear-gradient(90deg, transparent 8%, rgba(0,0,0,0.4) 28%, rgba(0,0,0,0.92) 56%, black 100%)',
-              }}
-            >
-              <img
-                key={rawBackdrop}
-                src={rawBackdrop}
-                alt=""
-                fetchPriority="high"
-                decoding="async"
-                referrerPolicy="no-referrer"
-                onLoad={(e) => {
+            {/* Single responsive Netflix-style backdrop + live preview shot (prevents double audio) */}
+            <div className="absolute inset-x-0 top-0 h-[72%] sm:inset-0 sm:h-full">
+              <HeroBackdropPreview
+                item={item}
+                backdropUrl={rawBackdrop}
+                muted={previewMuted}
+                paused={pausedByNavigation}
+                objectClassName="object-cover object-[56%_20%] sm:object-[66%_18%] brightness-[1.04] contrast-[1.04]"
+                onHasPreviewChange={setHasPreviewShot}
+                onBackdropLoad={(e) => {
                   const img = e.currentTarget;
                   if (img.naturalWidth && img.naturalHeight) {
                     const ratio = img.naturalWidth / img.naturalHeight;
@@ -240,17 +303,25 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                     }
                   }
                 }}
-                onError={() => setBackdropError(true)}
-                className="h-full w-full object-cover object-[66%_18%] brightness-[1.03] contrast-[1.04] transition-opacity duration-500"
+                onBackdropError={() => setBackdropError(true)}
               />
             </div>
+
+            {/* Mobile bottom fade */}
+            <div
+              className="sm:hidden absolute inset-x-0 top-0 h-[72%]"
+              style={{
+                background:
+                  'linear-gradient(180deg, rgba(7,7,9,0.22) 0%, rgba(7,7,9,0.16) 28%, rgba(7,7,9,0.72) 68%, #070709 100%)',
+              }}
+            />
 
             {/* Layered directional scrims for >=4.5:1 copy legibility on tablet/desktop/TV */}
             <div
               className="hidden sm:block absolute inset-0"
               style={{
                 background:
-                  'linear-gradient(90deg, #070709 0%, rgba(7,7,9,0.96) 22%, rgba(7,7,9,0.74) 40%, rgba(7,7,9,0.28) 60%, rgba(7,7,9,0.12) 82%, rgba(7,7,9,0.22) 100%), linear-gradient(180deg, rgba(7,7,9,0.4) 0%, transparent 18%, transparent 56%, rgba(7,7,9,0.84) 87%, #070709 100%)',
+                  'linear-gradient(90deg, #070709 0%, rgba(7,7,9,0.97) 26%, rgba(7,7,9,0.82) 44%, rgba(7,7,9,0.34) 62%, rgba(7,7,9,0.10) 84%, rgba(7,7,9,0.22) 100%), linear-gradient(180deg, rgba(7,7,9,0.4) 0%, transparent 18%, transparent 56%, rgba(7,7,9,0.86) 87%, #070709 100%)',
               }}
             />
           </>
@@ -279,14 +350,30 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
         )}
       </div>
 
-      {/* Main Spotlight Content */}
+      {/* Main Spotlight Content (follows swipe drag & glides on slide change) */}
       <div
+        key={`hero-slide-${safeIndex}`}
+        style={
+          dragOffset !== 0
+            ? {
+                transform: `translate3d(${dragOffset}px, 0, 0)`,
+                opacity: Math.max(0.45, 1 - Math.abs(dragOffset) / 360),
+                transition: isDragging ? 'none' : 'transform 260ms cubic-bezier(0.22,1,0.36,1), opacity 260ms ease',
+              }
+            : undefined
+        }
         className={`relative z-10 sm:my-auto mx-auto w-full px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 flex items-center justify-between gap-6 md:gap-8 lg:gap-12 ${
           showSplitPosterCard ? 'max-w-[1440px] 2xl:max-w-[1640px]' : 'max-w-[1720px]'
+        } ${
+          dragOffset === 0 && slideDir === 1
+            ? 'hero-slide-next'
+            : dragOffset === 0 && slideDir === -1
+              ? 'hero-slide-prev'
+              : ''
         }`}
       >
         <div className="w-full max-w-[540px] lg:max-w-[560px] xl:max-w-[580px] 2xl:max-w-[660px]">
-          <h1 className="sr-only">DIYNOSK — Featured movies, series and anime</h1>
+          <h1 className="sr-only">DIYNOSK — Featured movies and TV shows</h1>
 
           {loading && !item ? (
             <div aria-busy="true" aria-label="Loading featured titles" className="space-y-4">
@@ -315,7 +402,7 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                     <span aria-hidden="true" className="text-white/30">
                       ·
                     </span>
-                    <span className="text-[#f4f1f0]">{item.kind === 'Film' ? 'Movie' : item.kind}</span>
+                    <span className="text-[#f4f1f0]">{item.kind === 'Film' ? t('hero.movie') : t('hero.series')}</span>
                     {item.statusCue && (
                       <>
                         <span aria-hidden="true" className="text-white/30">
@@ -334,10 +421,10 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                     )}
                     {item.genres?.slice(0, 2).map((g, gIdx) => (
                       <span key={g} className={gIdx > 0 ? 'hidden sm:inline' : 'inline'}>
-                        <span aria-hidden="true" className="text-white/30 mr-2 sm:mr-2.5">
+                        <span aria-hidden="true" className="text-white/30 me-2 sm:me-2.5">
                           ·
                         </span>
-                        <span>{g}</span>
+                        <span>{translateGenreName(g)}</span>
                       </span>
                     ))}
                     {item.rating && (
@@ -360,62 +447,111 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
                 className="font-display text-[28px] sm:text-[42px] md:text-[46px] lg:text-[48px] xl:text-[52px] 2xl:text-[60px] font-extrabold leading-[1.06] sm:leading-[1.04] tracking-[-0.025em] text-white [text-wrap:balance] line-clamp-2 sm:line-clamp-3 mb-2 sm:mb-3.5 drop-shadow-[0_2px_18px_rgba(0,0,0,0.65)]"
                 title={item?.title}
               >
-                {item ? item.title : 'Featured titles unavailable'}
+                {item ? item.title : t('hero.unavailable')}
               </h2>
 
               {/* Synopsis */}
-              <p className="text-[13.5px] sm:text-[15px] xl:text-[16px] 2xl:text-[17.5px] leading-[1.5] sm:leading-[1.55] text-[#d6d0d2]/90 max-w-[50ch] line-clamp-2 sm:line-clamp-3 mb-4 sm:mb-6">
+              <p className="text-[13.5px] sm:text-[15px] xl:text-[16px] 2xl:text-[17.5px] leading-[1.5] sm:leading-[1.55] text-[#d6d0d2]/90 max-w-[50ch] line-clamp-2 sm:line-clamp-3 mb-3.5 sm:mb-4">
                 {synopsis}
               </p>
 
-              {/* Hierarchical Action Row: Full-width Primary + 3-col Quick Actions on Phone; Inline Row on Tablet/TV */}
-              <div className="grid grid-cols-3 sm:flex sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 sm:gap-3 xl:gap-3.5">
+              {/* Netflix-style Spotlight & Ranking Badges */}
+              {item && (
+                <div className="mb-4 sm:mb-5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onWatch(item)}
+                    className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-white/[0.12] bg-[#101016]/75 px-3 py-1.5 text-xs sm:text-[13px] font-bold text-white backdrop-blur-md hover:border-white/25 hover:bg-[#181822]/85 transition-colors cursor-pointer"
+                  >
+                    <svg
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      aria-hidden="true"
+                      className="h-[18px] w-[18px] shrink-0"
+                    >
+                      <defs>
+                        <linearGradient id="diynoskMegaphone" x1="2" y1="6" x2="21" y2="17" gradientUnits="userSpaceOnUse">
+                          <stop offset="0%" stopColor="#9333ea" />
+                          <stop offset="48%" stopColor="#f43f5e" />
+                          <stop offset="100%" stopColor="#ff1e42" />
+                        </linearGradient>
+                      </defs>
+                      <path
+                        d="M3 10.5v3a1.5 1.5 0 0 0 1.5 1.5H6l1.3 4.2a1 1 0 0 0 .95.7h1.6a1 1 0 0 0 .95-1.32L9.6 15h.9l8.2 3.3A1 1 0 0 0 20 17.37V6.63a1 1 0 0 0-1.3-.93L10.5 9H4.5A1.5 1.5 0 0 0 3 10.5Z"
+                        fill="url(#diynoskMegaphone)"
+                      />
+                    </svg>
+                    <span>
+                      {isWatching
+                        ? t('hero.resumeWatch')
+                        : item.spotlightLabel
+                          ? t('hero.spotlightWatch', { label: item.spotlightLabel })
+                          : Number(item.rating) >= 8.5
+                            ? t('hero.topRatedWatch')
+                            : item.year === currentYear
+                              ? t('hero.newReleaseWatch')
+                              : t('hero.featuredWatch')}
+                    </span>
+                  </button>
+
+                  <div className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-white/[0.12] bg-[#101016]/75 px-2.5 py-1 text-xs sm:text-[13px] font-bold text-white backdrop-blur-md">
+                    {Number.isInteger(trendRank) && trendRank >= 1 && trendRank <= 10 ? (
+                      <>
+                        <span className="flex h-6 w-6 shrink-0 flex-col items-center justify-center rounded-[5px] bg-gradient-to-b from-[#ff2442] to-[#be123c] leading-[0.82] shadow-sm">
+                          <span className="text-[6px] font-black tracking-[0.04em] text-white">{t('hero.topLabel')}</span>
+                          <span className="text-[10px] font-black tabular-nums text-white">10</span>
+                        </span>
+                        <span>
+                          {t('hero.rankInCategory', {
+                            rank: trendRank,
+                            category: `${item.genres?.[0] ? `${translateGenreName(item.genres[0])} ` : ''}${
+                              item.kind === 'Film' ? t('hero.moviesPlural') : t('hero.seriesPlural')
+                            }`,
+                          })}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="flex h-6 w-6 shrink-0 flex-col items-center justify-center rounded-[5px] bg-gradient-to-b from-[#ff2442] to-[#be123c] leading-[0.82] shadow-sm">
+                          <span className="text-[6px] font-black tracking-[0.04em] text-white">{t('hero.topLabel')}</span>
+                          <span className="text-[10px] font-black tabular-nums text-white">
+                            {item.rating ? Number(item.rating).toFixed(1) : 'HD'}
+                          </span>
+                        </span>
+                        <span>
+                          {item.genres?.[0] ? `${translateGenreName(item.genres[0])} ` : ''}
+                          {item.kind === 'Film' ? t('hero.moviesPlural') : t('hero.seriesPlural')}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Clean Action Row: Watch now + Details */}
+              <div className="grid grid-cols-2 sm:flex sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3 xl:gap-3.5">
                 <button
                   type="button"
                   data-tv-initial="true"
                   disabled={!item}
                   onClick={() => item && onWatch(item)}
                   aria-label={item ? `${isWatching ? 'Resume' : 'Watch'} ${item.title}` : 'Watch now'}
-                  className="col-span-3 sm:col-span-1 inline-flex w-full sm:w-auto min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-2 rounded-xl bg-[#e11d48] hover:bg-[#be123c] active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed px-6 xl:px-7 py-2.5 text-sm xl:text-[15px] 2xl:text-base font-semibold text-white shadow-[0_10px_30px_rgba(225,29,72,0.35)] transition-all duration-150 cursor-pointer whitespace-nowrap"
+                  className="inline-flex w-full sm:w-auto min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-2 rounded-xl bg-[#e11d48] hover:bg-[#be123c] active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed px-5 sm:px-6 xl:px-7 py-2.5 text-sm xl:text-[15px] 2xl:text-base font-semibold text-white shadow-[0_10px_30px_rgba(225,29,72,0.35)] transition-all duration-150 cursor-pointer whitespace-nowrap"
                 >
                   <Play className="h-4 w-4 fill-current" />
-                  <span>{isWatching ? 'Resume' : 'Watch now'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!item}
-                  onClick={() => item && onWatchTrailer(item)}
-                  aria-label={item ? `Watch trailer for ${item.title}` : 'Trailer'}
-                  className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border border-white/20 bg-white/[0.1] hover:bg-white/[0.17] hover:border-white/35 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 sm:px-5 xl:px-6 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-semibold text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
-                >
-                  <Clapperboard className="h-4 w-4 text-[#fb7185] shrink-0" />
-                  <span>Trailer</span>
+                  <span>{isWatching ? t('hero.resume') : t('hero.watchNow')}</span>
                 </button>
 
                 <button
                   type="button"
                   disabled={!item}
                   onClick={() => item && onDetails(item)}
-                  className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border border-white/10 bg-[#0b0b0f]/80 hover:bg-white/[0.12] hover:border-white/25 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 sm:px-4 xl:px-5 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-medium text-[#e4dfe0] hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
+                  className="inline-flex w-full sm:w-auto min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#0b0b0f]/80 hover:bg-white/[0.12] hover:border-white/30 disabled:opacity-45 disabled:cursor-not-allowed px-4 sm:px-5 xl:px-6 py-2 text-sm xl:text-[15px] 2xl:text-base font-medium text-[#e4dfe0] hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
                 >
                   <Info className="h-4 w-4 text-[#b5afb2] shrink-0" />
-                  <span>Details</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!item}
-                  aria-pressed={isSaved}
-                  onClick={() => item && onToggleSave(item)}
-                  className={`inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[48px] 2xl:min-h-[54px] items-center justify-center gap-1.5 sm:gap-2 rounded-xl border px-2.5 sm:px-4 xl:px-5 py-2 text-[13px] sm:text-sm xl:text-[15px] 2xl:text-base font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                    isSaved
-                      ? 'border-[#e11d48]/60 bg-[#e11d48]/22 text-[#fecdd3]'
-                      : 'border-white/10 bg-[#0b0b0f]/80 text-[#d4ced0] hover:bg-white/[0.12] hover:border-white/25 hover:text-white'
-                  }`}
-                >
-                  <Bookmark className={`h-4 w-4 shrink-0 ${isSaved ? 'fill-current text-[#fb7185]' : ''}`} />
-                  <span>{isSaved ? 'Saved' : 'Save'}</span>
+                  <span>{t('hero.details')}</span>
                 </button>
               </div>
             </>
@@ -438,91 +574,22 @@ export const HeroShowcase: React.FC<HeroShowcaseProps> = ({
         )}
       </div>
 
-      {/* Bottom Cinema Stepper & Up-Next Preview Bar */}
-      {items.length > 1 && (
+      {/* Minimal Mute/Unmute preview toggle */}
+      {hasPreviewShot && (
         <div
-          className={`relative z-10 mx-auto mt-4 sm:mt-6 lg:mt-7 w-full px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 ${
+          className={`relative z-10 mx-auto mt-4 sm:mt-6 w-full px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 flex items-center justify-end ${
             showSplitPosterCard ? 'max-w-[1440px] 2xl:max-w-[1640px]' : 'max-w-[1720px]'
           }`}
         >
-          <div
-            onMouseEnter={() => setHovered(true)}
-            onMouseLeave={() => setHovered(false)}
-            onFocus={() => setHovered(true)}
-            onBlur={() => setHovered(false)}
-            className={`flex w-full sm:w-auto sm:inline-flex items-center justify-between sm:justify-start gap-0.5 sm:gap-1.5 rounded-xl border border-white/[0.08] bg-[#0b0b10]/90 px-1 sm:px-1.5 py-0.5 sm:py-1 ${
-              isPaused ? 'hero-progress-paused' : ''
-            }`}
+          <button
+            type="button"
+            onClick={() => setPreviewMuted((prev) => !prev)}
+            aria-label={previewMuted ? t('hero.unmutePreview') : t('hero.mutePreview')}
+            title={previewMuted ? t('hero.unmutePreview') : t('hero.mutePreview')}
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/20 bg-[#0b0b10]/80 text-white backdrop-blur-md hover:border-white/50 hover:bg-white/15 transition-colors cursor-pointer"
           >
-            <button
-              type="button"
-              aria-label="Previous featured title"
-              onClick={() => setIndex((prev) => (prev - 1 + items.length) % items.length)}
-              className="grid h-11 w-11 sm:h-9 sm:w-9 xl:h-10 xl:w-10 shrink-0 place-items-center rounded-lg text-[#d4ced0] hover:bg-white/[0.1] hover:text-white transition-colors cursor-pointer"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-
-            <div className="flex flex-1 sm:flex-initial items-center justify-center gap-1 sm:gap-1.5 px-0.5 sm:px-1.5" role="group" aria-label="Featured titles">
-              {segmentIndices.map((segIdx) => {
-                const segItem = items[segIdx];
-                const isActive = segIdx === safeIndex;
-                const isPast = segIdx < safeIndex;
-                return (
-                  <button
-                    key={`${segItem.kind}:${segItem.id}:${segIdx}`}
-                    type="button"
-                    onClick={() => setIndex(segIdx)}
-                    aria-label={`Show featured title ${segIdx + 1} of ${items.length}: ${segItem.title}`}
-                    aria-current={isActive ? 'true' : undefined}
-                    className="group flex flex-1 max-w-[28px] sm:flex-none h-11 sm:h-9 sm:w-8 xl:h-10 xl:w-9 items-center justify-center rounded cursor-pointer"
-                  >
-                    <span className="block h-[3px] w-full overflow-hidden rounded-full bg-white/20 group-hover:bg-white/35 transition-colors">
-                      <span
-                        key={isActive ? `active-${safeIndex}` : `idle-${segIdx}`}
-                        className={`block h-full w-full origin-left ${
-                          isActive
-                            ? 'bg-[#e11d48] hero-progress-active'
-                            : isPast
-                              ? 'bg-white/45 scale-x-100'
-                              : 'scale-x-0'
-                        }`}
-                      />
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <span className="px-1.5 text-[11px] xl:text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 text-[#b5afb2]">
-              {String(safeIndex + 1).padStart(2, '0')} / {String(items.length).padStart(2, '0')}
-            </span>
-
-            <button
-              type="button"
-              aria-label="Next featured title"
-              onClick={() => setIndex((prev) => (prev + 1) % items.length)}
-              className="grid h-11 w-11 sm:h-9 sm:w-9 xl:h-10 xl:w-10 shrink-0 place-items-center rounded-lg text-[#d4ced0] hover:bg-white/[0.1] hover:text-white transition-colors cursor-pointer"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-          </div>
-
-          {nextItem && (
-            <button
-              type="button"
-              onClick={() => setIndex((prev) => (prev + 1) % items.length)}
-              className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-between sm:justify-start gap-2.5 rounded-xl border border-white/[0.08] bg-[#0b0b10]/75 px-3.5 xl:px-4 py-2 text-left backdrop-blur-md hover:border-white/20 hover:bg-[#13131b]/85 transition-colors cursor-pointer group sm:max-w-[280px] xl:max-w-[340px]"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="text-[11px] xl:text-xs font-medium text-[#9e989a] shrink-0">Up next</span>
-                <span className="text-xs xl:text-sm font-semibold text-[#f4f1f0] group-hover:text-white truncate">
-                  {nextItem.title}
-                </span>
-              </div>
-              <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[#fb7185] transition-transform duration-150 group-hover:translate-x-0.5" />
-            </button>
-          )}
+            {previewMuted ? <VolumeX className="h-4 w-4" aria-hidden="true" /> : <Volume2 className="h-4 w-4" aria-hidden="true" />}
+          </button>
         </div>
       )}
     </section>

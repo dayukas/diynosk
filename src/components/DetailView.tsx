@@ -1,19 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Bookmark,
-  Check,
   Eye,
   Film,
-  FolderPlus,
   Heart,
   Layers,
   Play,
-  Plus,
   Share2,
   Star,
-  ThumbsDown,
-  ThumbsUp,
 } from 'lucide-react';
 import type {
   ContinueProgressEntry,
@@ -35,6 +29,7 @@ import {
   trustedTrailerThumbnail,
 } from '../services/catalogApi';
 import { copyTextToClipboard, episodeWatchEntryKey, episodeWatchIdentity, formatPlaybackTime } from '../services/storage';
+import { useI18n } from '../services/i18n';
 import { MediaCard } from './MediaCard';
 
 interface DetailViewProps {
@@ -77,10 +72,10 @@ export const DetailView: React.FC<DetailViewProps> = ({
   item,
   progress,
   isFavorite,
-  isLater,
-  personalRating,
+  isLater: _isLater,
+  personalRating: _personalRating,
   personalRatingsMap,
-  customLists = [],
+  customLists: _customLists = [],
   favoritesSet,
   laterSet,
   watchedMap,
@@ -89,14 +84,15 @@ export const DetailView: React.FC<DetailViewProps> = ({
   onQuickPlay,
   onToggleFavorite,
   onToggleLater,
-  onRateTitle,
-  onToggleCustomList,
-  onCreateCustomList,
+  onRateTitle: _onRateTitle,
+  onToggleCustomList: _onToggleCustomList,
+  onCreateCustomList: _onCreateCustomList,
   onToggleEpisodeWatched,
   onOpenOtherDetails,
   onSelectCast,
   onShowToast,
 }) => {
+  const { t, translateGenreName } = useI18n();
   const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [seasons, setSeasons] = useState<TMDBSeason[]>([]);
   const [selectedSeason, setSelectedSeason] = useState<number>(progress?.season || 1);
@@ -114,11 +110,8 @@ export const DetailView: React.FC<DetailViewProps> = ({
   const [extrasError, setExtrasError] = useState(false);
   const [extrasRetryNonce, setExtrasRetryNonce] = useState(0);
   const [trailerPlaying, setTrailerPlaying] = useState(false);
-  const [listMenuOpen, setListMenuOpen] = useState(false);
-  const [newListName, setNewListName] = useState('');
 
   const trailerRef = useRef<HTMLElement>(null);
-  const listMenuRef = useRef<HTMLDivElement>(null);
 
   const isFilmLike = item.kind === 'Film' || (item.kind === 'Anime' && item.format === 'MOVIE');
   const numericApiId = /^\d+$/.test(String(item.apiId || item.id || ''));
@@ -138,26 +131,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
     setJumpInput('');
     setJumpError(false);
     setTrailerPlaying(false);
-    setListMenuOpen(false);
   }, [item.title, item.kind, item.id]);
-
-  useEffect(() => {
-    if (!listMenuOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (listMenuRef.current && !listMenuRef.current.contains(e.target as Node)) {
-        setListMenuOpen(false);
-      }
-    };
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setListMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handleOutside);
-    document.addEventListener('keydown', handleEscape);
-    return () => {
-      document.removeEventListener('mousedown', handleOutside);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [listMenuOpen]);
 
   // Load seasons / episodes
   useEffect(() => {
@@ -361,9 +335,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
         </div>
 
         <div
-          className={`relative ${
-            listMenuOpen ? 'z-30' : 'z-10'
-          } mx-auto flex w-full max-w-[1720px] flex-col justify-between gap-6 sm:gap-10 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-5 sm:py-8 pb-8 sm:pb-12 min-h-[410px] sm:min-h-[490px] xl:min-h-[580px] 2xl:min-h-[640px]`}
+          className="relative z-10 mx-auto flex w-full max-w-[1720px] flex-col justify-between gap-6 sm:gap-10 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-5 sm:py-8 pb-8 sm:pb-12 min-h-[410px] sm:min-h-[490px] xl:min-h-[580px] 2xl:min-h-[640px]"
         >
           <div className="flex items-center justify-between gap-3">
             <button
@@ -371,21 +343,21 @@ export const DetailView: React.FC<DetailViewProps> = ({
               onClick={onBack}
               className="inline-flex min-h-[44px] xl:min-h-[46px] items-center gap-2 rounded-lg border border-white/15 bg-[#0c0c10]/80 px-4 text-xs xl:text-sm font-medium text-[#f4f1f0] backdrop-blur-md hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
             >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Back</span>
+              <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
+              <span>{t('common.back')}</span>
             </button>
 
             <button
               type="button"
               onClick={async () => {
                 const copied = await copyTextToClipboard(window.location.href);
-                onShowToast?.(copied ? 'Share link copied' : 'Copy link from your address bar');
+                onShowToast?.(copied ? t('common.shareCopied') : t('common.shareFallback'));
               }}
               aria-label={`Copy share link for ${item.title}`}
               className="inline-flex min-h-[44px] xl:min-h-[46px] items-center gap-2 rounded-lg border border-white/15 bg-[#0c0c10]/80 px-4 text-xs xl:text-sm font-medium text-[#f4f1f0] backdrop-blur-md hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
             >
               <Share2 className="h-3.5 w-3.5 text-[#fb7185]" />
-              <span>Share</span>
+              <span>{t('common.share')}</span>
             </button>
           </div>
 
@@ -394,7 +366,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
               {/* Unboxed Metadata Line */}
               <div className="mb-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs xl:text-sm font-medium text-[#d4ced0]">
                 <span className="uppercase tracking-[0.12em] font-semibold text-[#fb7185]">
-                  {item.kind === 'Film' ? 'Movie' : item.kind}
+                  {item.kind === 'Film' ? t('common.movie') : t('common.series')}
                 </span>
                 {item.year && (
                   <>
@@ -423,7 +395,9 @@ export const DetailView: React.FC<DetailViewProps> = ({
                 {item.genres?.length > 0 && (
                   <>
                     <span className="text-white/30">·</span>
-                    <span className="text-[#b5afb2]">{item.genres.slice(0, 4).join(' / ')}</span>
+                    <span className="text-[#b5afb2]">
+                      {item.genres.slice(0, 4).map((g) => translateGenreName(g)).join(' / ')}
+                    </span>
                   </>
                 )}
               </div>
@@ -450,7 +424,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
                       onClick={() => setOverviewExpanded((p) => !p)}
                       className="mt-1.5 inline-flex min-h-[44px] lg:min-h-0 items-center text-xs xl:text-sm font-semibold text-[#fb7185] underline underline-offset-4 hover:text-white cursor-pointer"
                     >
-                      {overviewExpanded ? 'Show less' : 'Read full description'}
+                      {overviewExpanded ? t('common.showLess') : t('detail.readFull')}
                     </button>
                   )}
                 </div>
@@ -459,10 +433,10 @@ export const DetailView: React.FC<DetailViewProps> = ({
               {hasResume && (
                 <p className="mt-3 text-xs xl:text-sm font-medium text-[#fda4af] tabular-nums">
                   {item.kind === 'Series'
-                    ? `Resume Season ${resumeSeason} · Episode ${resumeEpisode}`
+                    ? t('detail.resumeEpisode', { season: resumeSeason, episode: resumeEpisode })
                     : item.kind === 'Anime'
-                      ? `Resume Episode ${resumeEpisode}`
-                      : 'Continue from your saved position'}
+                      ? t('common.episodeNum', { num: resumeEpisode })
+                      : t('detail.resumeSaved')}
                   {resumeWatched > 0 ? ` · ${formatPlaybackTime(resumeWatched)}` : ''}
                 </p>
               )}
@@ -486,21 +460,13 @@ export const DetailView: React.FC<DetailViewProps> = ({
                   className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[50px] sm:min-w-[146px] items-center justify-center gap-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] disabled:opacity-45 disabled:cursor-not-allowed px-6 text-sm xl:text-base font-semibold text-white shadow-lg shadow-[#e11d48]/25 transition-colors cursor-pointer"
                 >
                   <Play className="h-4 w-4 fill-current" />
-                  <span>{canPlay ? (hasResume ? 'Resume' : 'Watch now') : 'Playback unavailable'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  aria-pressed={isLater}
-                  onClick={() => onToggleLater(item)}
-                  className={`inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[50px] items-center justify-center gap-2 rounded-lg border px-4 xl:px-5 text-xs xl:text-sm font-semibold transition-colors cursor-pointer ${
-                    isLater
-                      ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
-                      : 'border-white/20 bg-white/[0.05] text-[#e4dfe0] hover:border-white/40 hover:text-white'
-                  }`}
-                >
-                  <Bookmark className={`h-4 w-4 ${isLater ? 'fill-current' : ''}`} />
-                  <span>{isLater ? 'Saved for later' : 'Save for later'}</span>
+                  <span>
+                    {canPlay
+                      ? hasResume
+                        ? t('common.resume')
+                        : t('hero.watchNow')
+                      : t('detail.playbackUnavailable')}
+                  </span>
                 </button>
 
                 <button
@@ -514,7 +480,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
                   }`}
                 >
                   <Heart className={`h-4 w-4 ${isFavorite ? 'fill-current' : ''}`} />
-                  <span>{isFavorite ? 'Favorited' : 'Add to favorites'}</span>
+                  <span>{isFavorite ? t('detail.favorited') : t('detail.addFavorites')}</span>
                 </button>
 
                 {trailerThumb && (
@@ -527,136 +493,14 @@ export const DetailView: React.FC<DetailViewProps> = ({
                     className="inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[50px] items-center justify-center gap-2 rounded-lg border border-white/20 bg-white/[0.05] px-4 xl:px-5 text-xs xl:text-sm font-semibold text-[#e4dfe0] hover:border-white/40 hover:text-white transition-colors cursor-pointer"
                   >
                     <Film className="h-4 w-4 text-[#fb7185]" />
-                    <span>Trailer</span>
+                    <span>{t('detail.trailer')}</span>
                   </button>
-                )}
-
-                {onToggleCustomList && (
-                  <div ref={listMenuRef} className="relative w-full sm:w-auto">
-                    <button
-                      type="button"
-                      aria-expanded={listMenuOpen}
-                      onClick={() => setListMenuOpen((prev) => !prev)}
-                      className={`inline-flex w-full sm:w-auto min-h-[44px] sm:min-h-[46px] xl:min-h-[50px] items-center justify-center gap-2 rounded-lg border px-4 xl:px-5 text-xs xl:text-sm font-semibold transition-colors cursor-pointer ${
-                        customLists.some((l) => l.items.includes(item.title))
-                          ? 'border-[#e11d48] bg-[#e11d48]/20 text-white'
-                          : 'border-white/20 bg-white/[0.05] text-[#e4dfe0] hover:border-white/40 hover:text-white'
-                      }`}
-                    >
-                      <FolderPlus className="h-4 w-4 text-[#fb7185]" />
-                      <span>Add to List</span>
-                    </button>
-
-                    {listMenuOpen && (
-                      <div
-                        role="dialog"
-                        aria-label="Manage custom lists"
-                        className="absolute left-0 top-full mt-2 z-50 w-[min(calc(100vw-2rem),300px)] rounded-xl border border-white/[0.14] bg-[#0e0e14] p-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.9)] space-y-2.5"
-                      >
-                        <p className="text-xs font-bold text-white">Your Custom Lists</p>
-                        {customLists.length > 0 ? (
-                          <div className="max-h-44 overflow-y-auto space-y-1">
-                            {customLists.map((list) => {
-                              const included = list.items.includes(item.title);
-                              return (
-                                <button
-                                  key={list.id}
-                                  type="button"
-                                  onClick={() => onToggleCustomList(list.id, item)}
-                                  className="flex w-full min-h-[38px] items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#161620] px-2.5 py-1.5 text-left text-xs text-[#e4dfe0] hover:border-[#e11d48]/60 hover:text-white cursor-pointer"
-                                >
-                                  <span className="truncate font-medium">{list.name}</span>
-                                  <span
-                                    className={`grid h-5 w-5 shrink-0 place-items-center rounded border ${
-                                      included
-                                        ? 'border-[#e11d48] bg-[#e11d48] text-white'
-                                        : 'border-white/25 text-transparent'
-                                    }`}
-                                  >
-                                    <Check className="h-3 w-3" />
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <p className="text-[11px] text-[#9e989a]">Create a folder like “Movie Night” below.</p>
-                        )}
-
-                        {onCreateCustomList && (
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              const clean = newListName.trim();
-                              if (!clean) return;
-                              onCreateCustomList(clean, item);
-                              setNewListName('');
-                            }}
-                            className="flex items-center gap-1.5 pt-1 border-t border-white/[0.08]"
-                          >
-                            <input
-                              type="text"
-                              maxLength={60}
-                              value={newListName}
-                              onChange={(e) => setNewListName(e.target.value)}
-                              placeholder="New list name…"
-                              aria-label="New custom list name"
-                              className="min-h-[36px] flex-1 rounded-lg border border-white/15 bg-[#171722] px-2.5 text-xs text-white placeholder:text-[#7f797c] focus:border-[#e11d48]"
-                            />
-                            <button
-                              type="submit"
-                              aria-label="Create custom list"
-                              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-2.5 text-xs font-semibold text-white cursor-pointer"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                              <span>Add</span>
-                            </button>
-                          </form>
-                        )}
-                      </div>
-                    )}
-                  </div>
                 )}
               </div>
 
-              {onRateTitle && (
-                <div className="mt-4 flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] xl:text-xs font-semibold uppercase tracking-[0.12em] text-[#9e989a] mr-1">
-                    Rate title
-                  </span>
-                  {(
-                    [
-                      { id: 'love', label: 'Love it', Icon: Heart },
-                      { id: 'like', label: 'Like', Icon: ThumbsUp },
-                      { id: 'dislike', label: 'Not for me', Icon: ThumbsDown },
-                    ] as const
-                  ).map(({ id, label, Icon }) => {
-                    const active = personalRating === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => onRateTitle(item, active ? null : id)}
-                        className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors cursor-pointer ${
-                          active
-                            ? id === 'dislike'
-                              ? 'border-white/40 bg-white/15 text-white'
-                              : 'border-[#e11d48] bg-[#e11d48]/25 text-white'
-                            : 'border-white/12 bg-white/[0.04] text-[#b5afb2] hover:border-white/30 hover:text-white'
-                        }`}
-                      >
-                        <Icon className={`h-3.5 w-3.5 ${active && id === 'love' ? 'fill-current text-[#fb7185]' : ''}`} />
-                        <span>{label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
               {!canPlay && (
                 <p className="mt-3 text-xs xl:text-sm text-[#fda4af]">
-                  This result has no compatible playback ID. You can still save it to your library.
+                  {t('detail.noPlaybackHint')}
                 </p>
               )}
             </div>
@@ -685,12 +529,16 @@ export const DetailView: React.FC<DetailViewProps> = ({
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-white/[0.08] pb-4">
               <div>
                 <h2 id="detailEpisodeHeading" className="font-display text-2xl xl:text-3xl font-bold text-white">
-                  Episodes
+                  {t('detail.episodes')}
                 </h2>
                 <p className="mt-1 text-xs xl:text-sm text-[#9e989a] tabular-nums">
                   {item.kind === 'Series'
-                    ? `${item.title} · Season ${selectedSeason} · ${totalEps} released episode${totalEps === 1 ? '' : 's'}`
-                    : `${item.title} · ${totalEps} released episodes`}
+                    ? `${item.title} · ${t('detail.season', { season: selectedSeason })} · ${
+                        totalEps === 1
+                          ? t('detail.releasedCount', { count: totalEps })
+                          : t('detail.releasedCountPlural', { count: totalEps })
+                      }`
+                    : `${item.title} · ${t('detail.releasedCountPlural', { count: totalEps })}`}
                 </p>
               </div>
 
@@ -709,7 +557,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
                           active ? 'text-white' : 'text-[#9e989a] hover:text-white'
                         }`}
                       >
-                        {s.name || `Season ${s.season_number}`}
+                        {s.name || t('detail.season', { season: s.season_number })}
                         {active && (
                           <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[#e11d48]" />
                         )}
@@ -903,17 +751,17 @@ export const DetailView: React.FC<DetailViewProps> = ({
 
         {/* Extras Status */}
         {extrasLoading && (
-          <p className="text-xs xl:text-sm text-[#9e989a]">Loading trailer, cast, and recommendations…</p>
+          <p className="text-xs xl:text-sm text-[#9e989a]">{t('detail.loadingExtras')}</p>
         )}
         {extrasError && (
           <div className="flex flex-wrap items-center gap-3">
-            <p className="text-xs xl:text-sm text-[#fda4af]">Extra title details could not be loaded.</p>
+            <p className="text-xs xl:text-sm text-[#fda4af]">{t('detail.extrasError')}</p>
             <button
               type="button"
               onClick={() => setExtrasRetryNonce((n) => n + 1)}
               className="min-h-[44px] md:min-h-[34px] rounded-md border border-white/15 px-3.5 py-1.5 text-xs xl:text-sm font-medium text-white hover:border-[#e11d48] cursor-pointer"
             >
-              Retry details
+              {t('detail.retryDetails')}
             </button>
           </div>
         )}
@@ -923,7 +771,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
           <section ref={trailerRef} aria-labelledby="detailTrailerHeading">
             <div className="mb-4 flex items-center justify-between gap-4 max-w-[820px] xl:max-w-[960px]">
               <h2 id="detailTrailerHeading" className="font-display text-xl xl:text-2xl font-bold text-white">
-                Trailer
+                {t('detail.trailer')}
               </h2>
               <a
                 href={`https://www.youtube.com/watch?v=${encodeURIComponent(extras.trailerKey)}`}
@@ -931,7 +779,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
                 rel="noopener noreferrer"
                 className="inline-flex min-h-[44px] md:min-h-0 items-center text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors"
               >
-                Open on YouTube ↗
+                {t('detail.openYoutube')} ↗
               </a>
             </div>
             <div className="group relative aspect-video w-full max-w-[820px] xl:max-w-[960px] overflow-hidden rounded-xl border border-white/10 bg-[#101014]">
@@ -939,6 +787,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
                 <iframe
                   src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(extras.trailerKey)}?autoplay=1&rel=0`}
                   title={`${item.title} trailer`}
+                  sandbox="allow-scripts allow-same-origin allow-presentation"
                   allow="autoplay; encrypted-media; picture-in-picture"
                   allowFullScreen
                   className="h-full w-full border-0"
@@ -968,10 +817,10 @@ export const DetailView: React.FC<DetailViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setTrailerPlaying(true)}
-                    className="absolute bottom-4 left-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 text-xs xl:text-sm font-semibold text-white shadow-lg shadow-[#e11d48]/30 transition-colors cursor-pointer"
+                    className="absolute bottom-4 start-4 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-4 text-xs xl:text-sm font-semibold text-white shadow-lg shadow-[#e11d48]/30 transition-colors cursor-pointer"
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
-                    <span>Play trailer</span>
+                    <span>{t('detail.playTrailer')}</span>
                   </button>
                 </>
               )}
@@ -983,7 +832,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
         {extras.cast.length > 0 && (
           <section aria-labelledby="detailCastHeading">
             <h2 id="detailCastHeading" className="font-display text-xl xl:text-2xl font-bold text-white mb-4">
-              {item.kind === 'Anime' ? 'Characters' : 'Cast'}
+              {item.kind === 'Anime' ? t('detail.characters') : t('detail.cast')}
             </h2>
             <div className="flex gap-3.5 xl:gap-4 overflow-x-auto no-scrollbar -mx-4 px-4 sm:-mx-6 sm:px-6 lg:mx-0 lg:px-1 pb-3 pt-1 snap-x snap-mandatory">
               {extras.cast.map((person, idx) => {
@@ -1059,10 +908,12 @@ export const DetailView: React.FC<DetailViewProps> = ({
             <div className="mb-4 flex items-center gap-2.5">
               <Layers className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />
               <h2 id="detailFranchiseHeading" className="font-display text-xl xl:text-2xl font-bold text-white">
-                {extras.franchiseTitle || 'Part of the Saga'}
+                {extras.franchiseTitle || t('detail.partOfSaga')}
               </h2>
               <span className="text-xs xl:text-sm text-[#8e888a] tabular-nums">
-                {extras.franchiseParts.length} {extras.franchiseParts.length === 1 ? 'entry' : 'entries'} in watch order
+                {extras.franchiseParts.length === 1
+                  ? t('detail.entryOrder')
+                  : t('detail.entriesOrder', { count: extras.franchiseParts.length })}
               </span>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
@@ -1076,7 +927,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
                     item={part.item}
                     subtitleOverride={
                       isCurrent
-                        ? `Current · ${part.relationLabel || part.item.year}`
+                        ? `${t('detail.current')} · ${part.relationLabel || part.item.year}`
                         : part.relationLabel
                     }
                     highlightSubtitle={isCurrent}
@@ -1098,7 +949,7 @@ export const DetailView: React.FC<DetailViewProps> = ({
         {extras.recommendations.length > 0 && (
           <section aria-labelledby="detailRecsHeading">
             <h2 id="detailRecsHeading" className="font-display text-xl xl:text-2xl font-bold text-white mb-4">
-              More like this
+              {t('detail.moreLikeThis')}
             </h2>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
               {extras.recommendations.slice(0, 12).map((rec, i) => (

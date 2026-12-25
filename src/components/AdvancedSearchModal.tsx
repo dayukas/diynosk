@@ -189,8 +189,7 @@ export const AdvancedSearchModal: React.FC<AdvancedSearchModalProps> = ({
               >
                 <option value="All">All types</option>
                 <option value="Film">Movies</option>
-                <option value="Series">Series</option>
-                <option value="Anime">Anime</option>
+                <option value="Series">Shows</option>
               </select>
             </label>
 

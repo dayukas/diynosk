@@ -3,6 +3,7 @@ import { Bookmark, Check, Film, Heart, Play, Sparkles, Star, ThumbsDown, ThumbsU
 import type { ContinueProgressEntry, MediaItem, PersonalReaction } from '../types/media';
 import { trustedArtworkUrl } from '../services/catalogApi';
 import { formatPlaybackTime } from '../services/storage';
+import { useI18n } from '../services/i18n';
 
 interface MediaCardProps {
   item: MediaItem;
@@ -41,6 +42,7 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
   onToggleFavorite,
   onToggleLater,
 }) => {
+  const { t, translateGenreName } = useI18n();
   const [imgFailed, setImgFailed] = useState(false);
   const [heartBurst, setHeartBurst] = useState(false);
   const [hoverPreviewOpen, setHoverPreviewOpen] = useState(false);
@@ -97,7 +99,11 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
       .join('')
       .toUpperCase() || 'D';
 
-  const metaParts = [item.kind === 'Film' ? 'Movie' : item.kind, item.year, item.genres?.[0]].filter(Boolean);
+  const metaParts = [
+    item.kind === 'Film' ? t('common.movie') : t('common.series'),
+    item.year,
+    item.genres?.[0] ? translateGenreName(item.genres[0]) : undefined,
+  ].filter(Boolean);
   const subLine = subtitleOverride || metaParts.join(' · ') || item.source;
 
   const isPlayable =
@@ -393,9 +399,11 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
             </h3>
             <p className="mt-0.5 truncate text-[11px] font-medium text-[#fb7185] tabular-nums">
               {[
-                item.kind === 'Film' ? 'Movie' : item.kind,
+                item.kind === 'Film' ? t('common.movie') : t('common.series'),
                 item.year,
-                item.episodes ? `${item.episodes} eps` : item.genres?.slice(0, 2).join(' · '),
+                item.episodes
+                  ? `${item.episodes} eps`
+                  : item.genres?.slice(0, 2).map((g) => translateGenreName(g)).join(' · '),
               ]
                 .filter(Boolean)
                 .join(' · ')}
@@ -420,7 +428,7 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
                   className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-2.5 text-xs font-bold text-white transition-colors cursor-pointer"
                 >
                   <Play className="h-3 w-3 fill-current" aria-hidden="true" />
-                  <span>Play</span>
+                  <span>{t('common.play')}</span>
                 </button>
               )}
               <button
@@ -434,7 +442,7 @@ export const MediaCard: React.FC<MediaCardProps> = React.memo(({
                 }}
                 className="inline-flex min-h-[34px] flex-1 items-center justify-center rounded-lg border border-white/20 bg-[#161620] hover:border-white/40 px-2.5 text-xs font-semibold text-white transition-colors cursor-pointer"
               >
-                Details
+                {t('common.details')}
               </button>
             </div>
           </div>
@@ -459,6 +467,7 @@ export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
   onResume,
   onRemove,
 }) => {
+  const { t } = useI18n();
   const backdropUrl = trustedArtworkUrl(entry.backdrop);
   const posterUrl = trustedArtworkUrl(entry.poster);
   const artworkCandidates = [backdropUrl, posterUrl].filter(
@@ -488,10 +497,10 @@ export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
     entry.kind === 'Series'
       ? `S${entry.season} · E${entry.episode}`
       : entry.kind === 'Anime'
-        ? `Episode ${entry.episode}`
+        ? t('common.episodeNum', { num: entry.episode })
         : watched > 0
-          ? `At ${formatPlaybackTime(watched)}`
-          : 'Continue movie';
+          ? t('common.atTime', { time: formatPlaybackTime(watched) })
+          : t('common.continueMovie');
 
   const pct =
     duration > 0
@@ -601,7 +610,7 @@ export const ContinueCard: React.FC<ContinueCardProps> = React.memo(({
           className="inline-flex min-h-[44px] lg:min-h-0 items-center gap-1 rounded-lg px-3 py-1.5 lg:px-2 lg:py-1 text-xs xl:text-[13px] font-semibold text-[#fb7185] hover:bg-[#e11d48]/15 hover:text-white transition-colors cursor-pointer shrink-0"
         >
           <Play className="h-3 w-3 fill-current" />
-          Resume
+          {t('common.resume')}
         </button>
       </div>
     </article>

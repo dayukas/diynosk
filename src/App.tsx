@@ -26,6 +26,7 @@ import {
   getExplicitAnimePageState,
   getInstantHomeSnapshot,
   isAdultAnimeItem,
+  isAnimeLikeItem,
   mergeApiFeedItems,
   searchCatalog,
 } from './services/catalogApi';
@@ -102,6 +103,7 @@ import { TopBar, type SearchQuickPick } from './components/TopBar';
 import { HeroShowcase } from './components/HeroShowcase';
 import { ContinueCard, MediaCard } from './components/MediaCard';
 import { FilterBar } from './components/FilterBar';
+import { ShowsView } from './components/ShowsView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { useSpatialNavigation } from './hooks/useSpatialNavigation';
@@ -109,6 +111,7 @@ import type { AdvancedSearchValues } from './components/AdvancedSearchModal';
 import type { LegalPageKind } from './components/LegalView';
 import { setOfflineKeyScope, type OfflineVideoRecord } from './services/offlineDownloads';
 import { setYoruKeyScope } from './services/yoruOffline';
+import { useI18n } from './services/i18n';
 
 const AdvancedSearchModal = lazy(() =>
   import('./components/AdvancedSearchModal').then((m) => ({ default: m.AdvancedSearchModal }))
@@ -171,38 +174,37 @@ function getPageSize(): number {
 }
 
 export default function App() {
+  const { t, dir, translateGenreName } = useI18n();
   const initialHomeSnapshotRef = useRef<ReturnType<typeof getInstantHomeSnapshot> | null>(null);
   if (!initialHomeSnapshotRef.current) {
     initialHomeSnapshotRef.current = getInstantHomeSnapshot();
   }
   const snap0 = initialHomeSnapshotRef.current;
 
-  // Home feed state
-  const [tmdbItems, setTmdbItems] = useState<MediaItem[]>(() => snap0.tmdb);
-  const [animeItems, setAnimeItems] = useState<MediaItem[]>(() => snap0.anime);
-  const [topRatedItems, setTopRatedItems] = useState<MediaItem[]>(() => snap0.topRated);
-  const [newAndAiringItems, setNewAndAiringItems] = useState<MediaItem[]>(() => snap0.newAndAiring);
-  const [upcomingItems, setUpcomingItems] = useState<MediaItem[]>(() => snap0.upcoming);
-  const [weeklySchedule, setWeeklySchedule] = useState<AiringScheduleEntry[]>(() => snap0.weeklySchedule);
+  // Home feed state (movies and TV shows only)
+  const [tmdbItems, setTmdbItems] = useState<MediaItem[]>(() => snap0.tmdb.filter((i) => !isAnimeLikeItem(i)));
+  const [topRatedItems, setTopRatedItems] = useState<MediaItem[]>(() => snap0.topRated.filter((i) => !isAnimeLikeItem(i)));
+  const [newAndAiringItems, setNewAndAiringItems] = useState<MediaItem[]>(() => snap0.newAndAiring.filter((i) => !isAnimeLikeItem(i)));
+  const [upcomingItems, setUpcomingItems] = useState<MediaItem[]>(() => snap0.upcoming.filter((i) => !isAnimeLikeItem(i)));
   const [curatedMood, setCuratedMood] = useState<'top-rated' | 'action-scifi' | 'mystery-thriller'>('top-rated');
   const [categoryItems, setCategoryItems] = useState<MediaItem[]>([]);
-  const [homeLoading, setHomeLoading] = useState(() => snap0.tmdb.length === 0 && snap0.anime.length === 0);
-  const [homeStatus, setHomeStatus] = useState(() =>
-    snap0.tmdb.length || snap0.anime.length
-      ? `Live catalogue · ${snap0.tmdb.length} films and series · ${snap0.anime.length} anime titles`
-      : 'Loading live titles from TMDB and AniList…'
-  );
+  const [homeLoading, setHomeLoading] = useState(() => snap0.tmdb.filter((i) => !isAnimeLikeItem(i)).length === 0);
+  const [homeStatus, setHomeStatus] = useState(() => {
+    const count = snap0.tmdb.filter((i) => !isAnimeLikeItem(i)).length;
+    return count ? `Live catalogue · ${count} movies and TV shows` : 'Loading live movies and TV shows…';
+  });
   const [homeStatusError, setHomeStatusError] = useState(false);
 
   // Navigation & view state
   const [viewMode, setViewMode] = useState<'home' | 'library' | 'detail' | 'player' | 'legal' | 'not-found' | 'owner'>('home');
   const [legalPage, setLegalPage] = useState<LegalPageKind>('privacy');
   const [notFoundPath, setNotFoundPath] = useState('');
-  const [activeLibraryTab, setActiveLibraryTab] = useState<LibraryTab>('watching');
+  const [activeLibraryTab, setActiveLibraryTab] = useState<LibraryTab>('favorites');
   const [openDownloadsNonce, setOpenDownloadsNonce] = useState(0);
 
   // Browse / filter state
   const [browseType, setBrowseType] = useState<'All' | MediaKind>('All');
+  const [showGenreId, setShowGenreId] = useState('all');
   const [homeTrendingBrowse, setHomeTrendingBrowse] = useState(false);
   const [homeGenre, setHomeGenre] = useState('All');
   const [homeOrigin, setHomeOrigin] = useState('All');
@@ -386,72 +388,52 @@ export default function App() {
 
     try {
       const tmdbPromise = fetchHomeTMDB(controller.signal).then((items) => {
-        if (!controller.signal.aborted && items.length) {
-          setTmdbItems(items);
+        const clean = items.filter((i) => !isAnimeLikeItem(i));
+        if (!controller.signal.aborted && clean.length) {
+          setTmdbItems(clean);
           setHomeLoading(false);
-          rememberTitles(items);
+          rememberTitles(clean);
         }
-        return items;
-      });
-      const animePromise = fetchHomeAnime(controller.signal).then((items) => {
-        if (!controller.signal.aborted && items.length) {
-          setAnimeItems(items);
-          setHomeLoading(false);
-          rememberTitles(items);
-        }
-        return items;
+        return clean;
       });
       const topRatedPromise = fetchTopRatedTMDB(controller.signal).then((items) => {
-        if (!controller.signal.aborted && items.length) {
-          setTopRatedItems(items);
-          rememberTitles(items);
+        const clean = items.filter((i) => !isAnimeLikeItem(i));
+        if (!controller.signal.aborted && clean.length) {
+          setTopRatedItems(clean);
+          rememberTitles(clean);
         }
-        return items;
+        return clean;
       });
       const airingPromise = fetchNewAndAiring(controller.signal).then((items) => {
-        if (!controller.signal.aborted && items.length) {
-          setNewAndAiringItems(items);
-          rememberTitles(items);
+        const clean = items.filter((i) => !isAnimeLikeItem(i));
+        if (!controller.signal.aborted && clean.length) {
+          setNewAndAiringItems(clean);
+          rememberTitles(clean);
         }
-        return items;
+        return clean;
       });
       const upcomingPromise = fetchUpcomingTMDB(controller.signal).then((items) => {
-        if (!controller.signal.aborted && items.length) {
-          setUpcomingItems(items);
-          rememberTitles(items);
+        const clean = items.filter((i) => !isAnimeLikeItem(i));
+        if (!controller.signal.aborted && clean.length) {
+          setUpcomingItems(clean);
+          rememberTitles(clean);
         }
-        return items;
-      });
-      const schedulePromise = fetchWeeklyAiringSchedule(controller.signal).then((entries) => {
-        if (!controller.signal.aborted && entries.length) {
-          setWeeklySchedule(entries);
-          rememberTitles(entries.map((entry) => entry.media));
-        }
-        return entries;
+        return clean;
       });
 
-      const [tmdbRes, animeRes] = await Promise.allSettled([
+      const [tmdbRes] = await Promise.allSettled([
         tmdbPromise,
-        animePromise,
         topRatedPromise,
         airingPromise,
         upcomingPromise,
-        schedulePromise,
       ]);
       const tmdb = tmdbRes.status === 'fulfilled' ? tmdbRes.value : [];
-      const anime = animeRes.status === 'fulfilled' ? animeRes.value : [];
 
-      if (tmdbRes.status === 'rejected' && animeRes.status === 'rejected' && !hasWarm) {
-        setHomeStatus('Could not load live titles. Check your connection, then retry.');
+      if (tmdbRes.status === 'rejected' && !hasWarm) {
+        setHomeStatus('Could not load live movies and shows. Check your connection, then retry.');
         setHomeStatusError(true);
-      } else if (tmdbRes.status === 'rejected' && !hasWarm) {
-        setHomeStatus(`TMDB is unavailable; showing ${anime.length} live anime titles.`);
-        setHomeStatusError(true);
-      } else if (animeRes.status === 'rejected' && !hasWarm) {
-        setHomeStatus(`Showing ${tmdb.length} live TMDB titles. AniList is temporarily unavailable.`);
-        setHomeStatusError(true);
-      } else if (tmdb.length || anime.length) {
-        setHomeStatus(`Live catalogue · ${tmdb.length} films and series · ${anime.length} anime titles`);
+      } else if (tmdb.length) {
+        setHomeStatus(`Live catalogue · ${tmdb.length} movies and TV shows`);
       }
     } catch {
       if (!hasWarm) {
@@ -610,23 +592,11 @@ export default function App() {
     const controller = new AbortController();
     setSearchLoading(true);
     setSearchHasWarning(false);
-    setSearchStatusMsg(
-      searchType === 'Anime'
-        ? isWitAnimeEnabled
-          ? 'Searching AniList & WitAnime…'
-          : 'Searching AniList…'
-        : searchType === 'Film' || searchType === 'Series'
-          ? 'Searching TMDB…'
-          : isWitAnimeEnabled
-            ? 'Searching TMDB, AniList & WitAnime…'
-            : 'Searching TMDB & AniList…'
-    );
+    setSearchStatusMsg('Searching movies & shows…');
 
     const timer = window.setTimeout(async () => {
       try {
-        const { items, warnings, providerSummary } = await searchCatalog(query, searchType, controller.signal, {
-          includeWitAnime: isWitAnimeEnabled,
-        });
+        const { items, warnings, providerSummary } = await searchCatalog(query, searchType, controller.signal);
         if (controller.signal.aborted) return;
         rememberTitles(items);
         setSearchItems(items);
@@ -663,30 +633,27 @@ export default function App() {
     };
 
     const films = tmdbItems
-      .filter((i) => i.kind === 'Film' && isReleasedForHero(i))
+      .filter((i) => i.kind === 'Film' && !isAnimeLikeItem(i) && isReleasedForHero(i))
       .slice(0, 6)
       .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
     const series = tmdbItems
-      .filter((i) => i.kind === 'Series' && isReleasedForHero(i))
-      .slice(0, 6)
-      .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
-    const anime = animeItems
-      .filter((i) => !isAdultAnimeItem(i) && isReleasedForHero(i))
+      .filter((i) => i.kind === 'Series' && !isAnimeLikeItem(i) && isReleasedForHero(i))
       .slice(0, 6)
       .map((i, idx) => ({ ...i, trendRank: idx + 1 }));
     const topRatedPicks = topRatedItems
-      .filter(isReleasedForHero)
-      .slice(0, 4)
+      .filter((i) => !isAnimeLikeItem(i) && isReleasedForHero(i))
+      .slice(0, 5)
       .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Top Rated' }));
     const airingPicks = newAndAiringItems
-      .filter(isReleasedForHero)
-      .slice(0, 4)
-      .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Airing Now' }));
+      .filter((i) => !isAnimeLikeItem(i) && isReleasedForHero(i))
+      .slice(0, 5)
+      .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'On Air' }));
     const upcomingPicks = upcomingItems
+      .filter((i) => !isAnimeLikeItem(i))
       .slice(0, 3)
       .map((i) => ({ ...i, spotlightLabel: i.spotlightLabel || 'Coming Soon' }));
 
-    const groups = [films, topRatedPicks, series, airingPicks, anime, upcomingPicks];
+    const groups = [films, topRatedPicks, series, airingPicks, upcomingPicks];
     const maxLen = Math.max(...groups.map((g) => g.length), 0);
     const out: MediaItem[] = [];
     for (let i = 0; i < maxLen; i++) {
@@ -697,25 +664,27 @@ export default function App() {
       }
     }
     return dedupeMixedCatalogItems(out).slice(0, 24);
-  }, [tmdbItems, animeItems, topRatedItems, newAndAiringItems, upcomingItems]);
+  }, [tmdbItems, topRatedItems, newAndAiringItems, upcomingItems]);
 
-  // Combined catalogue for browsing & filtering
+  // Combined catalogue for browsing & filtering (movies and shows only)
   const allBrowsePool = useMemo(() => {
     return mergeApiFeedItems(
-      [...tmdbItems, ...animeItems, ...topRatedItems, ...newAndAiringItems, ...upcomingItems],
+      [...tmdbItems, ...topRatedItems, ...newAndAiringItems, ...upcomingItems],
       categoryItems
-    );
-  }, [tmdbItems, animeItems, topRatedItems, newAndAiringItems, upcomingItems, categoryItems]);
+    ).filter((item) => !isAnimeLikeItem(item));
+  }, [tmdbItems, topRatedItems, newAndAiringItems, upcomingItems, categoryItems]);
 
   const topTenItems = useMemo(() => {
-    return mergeApiFeedItems(topRatedItems, tmdbItems.slice(0, 6)).slice(0, 10);
+    return mergeApiFeedItems(topRatedItems, tmdbItems.slice(0, 6))
+      .filter((item) => !isAnimeLikeItem(item))
+      .slice(0, 10);
   }, [topRatedItems, tmdbItems]);
 
   const curatedMoodItems = useMemo(() => {
     const safePool = mergeApiFeedItems(
-      [...tmdbItems, ...topRatedItems, ...newAndAiringItems],
-      animeItems.filter((i) => !isAdultAnimeItem(i))
-    );
+      [...tmdbItems, ...topRatedItems],
+      newAndAiringItems
+    ).filter((i) => !isAnimeLikeItem(i));
     if (curatedMood === 'action-scifi') {
       return safePool
         .filter((i) =>
@@ -736,7 +705,7 @@ export default function App() {
       .filter((i) => Number(i.rating || 0) >= 7.5)
       .sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0))
       .slice(0, 6);
-  }, [curatedMood, tmdbItems, topRatedItems, newAndAiringItems, animeItems]);
+  }, [curatedMood, tmdbItems, topRatedItems, newAndAiringItems]);
 
   const browseYears = useMemo(() => {
     return [...new Set(allBrowsePool.map((i) => String(i.year || '')).filter((y) => /^\d{4}$/.test(y)))].sort(
@@ -811,6 +780,7 @@ export default function App() {
       const itemOrigin = item.originLanguage || (item.kind === 'Anime' ? 'ja' : '');
       return (
         !isAdultAnimeItem(item) &&
+        !isAnimeLikeItem(item) &&
         (searchGenre === 'All' || genres.includes(searchGenre.toLowerCase())) &&
         (searchOrigin === 'All' || itemOrigin === searchOrigin) &&
         (searchYear === 'All' || String(item.year) === searchYear) &&
@@ -908,7 +878,7 @@ export default function App() {
         libraryLookup,
         watchedMap,
         continueProgress,
-        weeklySchedule,
+        weeklySchedule: [],
         signal: controller.signal,
       })
         .then((nextAlerts) => {
@@ -933,7 +903,6 @@ export default function App() {
     libraryLookup,
     watchedMap,
     continueProgress,
-    weeklySchedule,
   ]);
 
   const visibleEpisodeAlerts = useMemo(
@@ -1007,12 +976,12 @@ export default function App() {
       ...dislikedTitles,
     ]);
     const pool = mergeApiFeedItems(
-      [...tmdbItems, ...topRatedItems, ...newAndAiringItems],
-      animeItems.filter((i) => !isAdultAnimeItem(i))
-    );
+      [...tmdbItems, ...topRatedItems],
+      newAndAiringItems
+    ).filter((i) => !isAnimeLikeItem(i));
 
     const scored = pool
-      .filter((item) => !isAdultAnimeItem(item) && !watchedOrSaved.has(item.title))
+      .filter((item) => !isAdultAnimeItem(item) && !isAnimeLikeItem(item) && !watchedOrSaved.has(item.title))
       .map((item) => {
         const genres = (item.genres || []).map((g) => g.toLowerCase());
         const overlap = genres.reduce((acc, g) => acc + (anchorGenres.has(g) ? 1 : 0), 0);
@@ -1045,7 +1014,6 @@ export default function App() {
     tmdbItems,
     topRatedItems,
     newAndAiringItems,
-    animeItems,
   ]);
 
   // Collection toggles
@@ -1060,12 +1028,18 @@ export default function App() {
         else next.add(item.title);
         saveList(listName, next);
         showToast(
-          (existed ? 'Removed from ' : 'Added to ') + (listName === 'favorites' ? 'Favorites' : 'Watch later')
+          listName === 'favorites'
+            ? existed
+              ? t('toast.removedFavorites')
+              : t('toast.addedFavorites')
+            : existed
+              ? t('toast.removedLater')
+              : t('toast.addedLater')
         );
         return next;
       });
     },
-    [rememberTitles, showToast]
+    [rememberTitles, showToast, t]
   );
 
   // Personal Ratings & Custom Lists Handlers
@@ -2125,6 +2099,7 @@ export default function App() {
     setSearchQuery('');
     setSearchPageActive(false);
     setBrowseType(kind);
+    if (kind === 'Series') setShowGenreId('all');
     setHomeTrendingBrowse(false);
     setHomeGenre('All');
     setHomeOrigin('All');
@@ -2147,6 +2122,7 @@ export default function App() {
     setSearchPageActive(false);
     setDetailStack([]);
     setCurrentPlayerTitle(null);
+    setActiveLibraryTab('favorites');
     setViewMode('library');
     window.scrollTo(0, 0);
   }, []);
@@ -2565,12 +2541,15 @@ export default function App() {
       } else if (path === '/movies') {
         setViewMode('home');
         setBrowseType('Film');
-      } else if (path === '/series') {
+      } else if (path === '/series' || path === '/shows') {
         setViewMode('home');
         setBrowseType('Series');
+        const g = params.get('genre');
+        setShowGenreId(g || 'all');
       } else if (path === '/anime') {
         setViewMode('home');
-        setBrowseType('Anime');
+        setBrowseType('Series');
+        setShowGenreId('all');
       } else {
         setBrowseType('All');
         setNotFoundPath(path);
@@ -2628,7 +2607,7 @@ export default function App() {
 
     const toRouteKind = (k: MediaKind) => (k === 'Film' ? 'movie' : k === 'Series' ? 'tv' : 'anime');
     let nextUrl = '/';
-    let nextTitle = 'DIYNOSK — Films, Series & Anime';
+    let nextTitle = 'DIYNOSK — Movies & TV Shows';
 
     if (viewMode === 'player' && currentPlayerTitle) {
       const rk = toRouteKind(currentPlayerTitle.kind);
@@ -2692,16 +2671,13 @@ export default function App() {
       nextUrl = '/movies';
       nextTitle = 'Movies · DIYNOSK';
     } else if (browseType === 'Series') {
-      nextUrl = '/series';
-      nextTitle = 'Series · DIYNOSK';
-    } else if (browseType === 'Anime') {
-      nextUrl = '/anime';
-      nextTitle = 'Anime · DIYNOSK';
+      nextUrl = showGenreId !== 'all' ? `/shows?genre=${encodeURIComponent(showGenreId)}` : '/shows';
+      nextTitle = 'TV Shows · DIYNOSK';
     } else if (tvOverlayOpen && siteConfig.enableTvMode && viewMode === 'home' && !isSearchActive && !isFilteringHome) {
       if (window.location.pathname === '/tv') {
         nextUrl = '/tv';
       }
-      nextTitle = 'DIYNOSK TV · Films, Series & Anime';
+      nextTitle = 'DIYNOSK TV · Movies & TV Shows';
     }
 
     const currentSearch = window.location.search;
@@ -2768,29 +2744,30 @@ export default function App() {
     dashboardMeta.documentTitle,
   ]);
 
-  const originHeadingLabel =
-    homeOrigin !== 'All'
-      ? ORIGIN_LANGUAGE_OPTIONS.find((opt) => opt.value === homeOrigin)?.label || ''
-      : '';
+  const originHeadingLabel = (() => {
+    if (homeOrigin === 'All') return '';
+    const key = `origin.${homeOrigin.toLowerCase()}`;
+    const translated = t(key);
+    if (translated !== key) return translated;
+    return ORIGIN_LANGUAGE_OPTIONS.find((opt) => opt.value === homeOrigin)?.label || '';
+  })();
 
   const browseHeadingLabel =
     browseType === 'Film'
       ? originHeadingLabel
-        ? `${originHeadingLabel} Movies`
-        : 'Movies'
+        ? t('browse.originMovies', { origin: originHeadingLabel })
+        : t('common.movies')
       : browseType === 'Series'
         ? originHeadingLabel
-          ? `${originHeadingLabel} Series`
-          : 'Series'
-        : browseType === 'Anime'
-          ? 'Anime'
-          : originHeadingLabel
+          ? t('browse.originShows', { origin: originHeadingLabel })
+          : t('common.tvShows')
+        : originHeadingLabel
             ? originHeadingLabel
             : homeTrendingBrowse && homeGenre === 'All'
-              ? 'Trending this week'
+              ? t('browse.trendingWeek')
               : homeGenre !== 'All'
-                ? homeGenre
-                : 'Browse titles';
+                ? translateGenreName(homeGenre)
+                : t('browse.titles');
 
   const tvMounted =
     siteConfig.enableTvMode &&
@@ -2885,34 +2862,52 @@ export default function App() {
         <div className="fixed inset-0 z-50 grid place-items-center bg-[#070709]">
           <div className="flex flex-col items-center gap-3">
             <div className="h-9 w-9 rounded-full border-2 border-[#e11d48]/30 border-t-[#e11d48] animate-spin" />
-            <p className="text-xs font-medium text-[#b5afb2]">Loading title…</p>
+            <p className="text-xs font-medium text-[#b5afb2]">{t('common.loadingTitle')}</p>
           </div>
         </div>
       )}
 
-      {/* Main Browse / Home / Search View */}
+      {/* Main Browse / Home / Search / Shows View */}
       {!tvActive && viewMode === 'home' && (
         <main className="flex-1">
-          {!isSearchActive && !isFilteringHome && (
-            <HeroShowcase
-              items={featuredItems}
-              loading={homeLoading}
-              savedTitles={laterSet}
-              watchingTitles={watchingSet}
-              continueProgress={continueProgress}
-              onWatch={(item) => openPlayer(item)}
-              onWatchTrailer={(item) => setTrailerItem(item)}
-              onDetails={openDetails}
-              onToggleSave={(item) => toggleCollection('later', item)}
-              pausedByNavigation={advancedOpen || Boolean(trailerItem) || tvOverlayOpen}
+          {!isSearchActive && browseType === 'Series' ? (
+            <ShowsView
+              seedShows={tmdbItems.filter((i) => i.kind === 'Series' && !isAnimeLikeItem(i))}
+              selectedGenreId={showGenreId}
+              onSelectGenre={(gid) => {
+                setShowGenreId(gid);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onOpenDetails={openDetails}
+              onPlay={(it) => openPlayer(it)}
+              onToggleLater={(t) => toggleCollection('later', t)}
+              isInLater={(title) => laterSet.has(title)}
+              onToggleFavorite={(t) => toggleCollection('favorites', t)}
+              isFavorite={(title) => favoritesSet.has(title)}
+              paused={advancedOpen || Boolean(trailerItem) || tvOverlayOpen}
             />
-          )}
+          ) : (
+            <>
+              {!isSearchActive && !isFilteringHome && (
+                <HeroShowcase
+                  items={featuredItems}
+                  loading={homeLoading}
+                  savedTitles={laterSet}
+                  watchingTitles={watchingSet}
+                  continueProgress={continueProgress}
+                  onWatch={(item) => openPlayer(item)}
+                  onWatchTrailer={(item) => setTrailerItem(item)}
+                  onDetails={openDetails}
+                  onToggleSave={(item) => toggleCollection('later', item)}
+                  pausedByNavigation={advancedOpen || Boolean(trailerItem) || tvOverlayOpen}
+                />
+              )}
 
-          <div
-            className={`mx-auto w-full min-w-0 max-w-[1720px] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 ${
-              isSearchActive || isFilteringHome ? 'pt-6 pb-16 xl:pt-8 xl:pb-20' : 'pt-4 pb-20 xl:pt-6 xl:pb-24'
-            }`}
-          >
+              <div
+                className={`mx-auto w-full min-w-0 max-w-[1720px] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 ${
+                  isSearchActive || isFilteringHome ? 'pt-6 pb-16 xl:pt-8 xl:pb-20' : 'pt-4 pb-20 xl:pt-6 xl:pb-24'
+                }`}
+              >
             {siteConfig.announcementEnabled &&
               siteConfig.announcementText.trim() &&
               !announcementDismissed && (() => {
@@ -2956,66 +2951,14 @@ export default function App() {
             {isSearchActive ? (
               <section aria-label="Search results" className="space-y-6">
                 <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
-                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Search results</h1>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSearchPageActive(false);
-                      setSearchType('All');
-                      setSearchGenre('All');
-                      setSearchOrigin('All');
-                      setSearchYear('All');
-                      setSearchRating('0');
-                      setSearchSort('relevance');
-                    }}
-                    className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2.5 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer"
-                  >
-                    Clear search ×
-                  </button>
+                  <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">{t('search.results')}</h1>
                 </div>
 
-                {/* Search Filter Toolbar */}
-                <FilterBar
-                  mode="search"
-                  typeValue={searchType}
-                  onTypeChange={(next) => {
-                    setSearchType(next);
-                    if (next === 'Anime') setSearchOrigin('All');
-                  }}
-                  genre={searchGenre}
-                  genres={GENRES}
-                  onGenreChange={setSearchGenre}
-                  origin={searchOrigin}
-                  onOriginChange={setSearchOrigin}
-                  year={searchYear}
-                  years={searchYears}
-                  onYearChange={setSearchYear}
-                  rating={searchRating}
-                  onRatingChange={setSearchRating}
-                  sort={searchSort}
-                  onSortChange={setSearchSort}
-                  hasActiveFilters={
-                    searchType !== 'All' ||
-                    searchGenre !== 'All' ||
-                    searchOrigin !== 'All' ||
-                    searchYear !== 'All' ||
-                    Number(searchRating) > 0 ||
-                    searchSort !== 'relevance'
-                  }
-                  onReset={() => {
-                    setSearchType('All');
-                    setSearchGenre('All');
-                    setSearchOrigin('All');
-                    setSearchYear('All');
-                    setSearchRating('0');
-                    setSearchSort('relevance');
-                  }}
-                />
-
-                <p className={`text-xs xl:text-sm ${searchHasWarning ? 'text-[#fda4af]' : 'text-[#9e989a]'}`} role="status">
-                  {searchLoading ? 'Searching catalogue…' : searchStatusMsg}
-                </p>
+                {searchHasWarning && !searchLoading && (
+                  <p className="text-xs xl:text-sm text-[#fda4af]" role="status">
+                    {searchStatusMsg}
+                  </p>
+                )}
 
                 {searchLoading && filteredSearchItems.length === 0 ? (
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6" aria-busy="true">
@@ -3043,7 +2986,7 @@ export default function App() {
                 ) : (
                   !searchLoading && (
                     <p className="py-12 text-sm xl:text-base text-[#9e989a]">
-                      No titles match that search. Try a different title or adjust your filters.
+                      {t('search.empty')}
                     </p>
                   )
                 )}
@@ -3062,15 +3005,15 @@ export default function App() {
                       onClick={() => void loadHome()}
                       className="min-h-[44px] md:min-h-0 rounded-md border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white hover:bg-white/20 cursor-pointer"
                     >
-                      Retry
+                      {t('common.retry')}
                     </button>
                   </div>
                 )}
 
                 {/* Initial Dark Shimmer Skeleton Shelves */}
-                {homeLoading && tmdbItems.length === 0 && animeItems.length === 0 && !isFilteringHome && (
+                {homeLoading && tmdbItems.length === 0 && !isFilteringHome && (
                   <div className="space-y-11 xl:space-y-14" aria-busy="true" aria-label="Loading catalogue shelves">
-                    {['Trending now', 'Top 10 right now', 'Films & series', 'Anime'].map((label) => (
+                    {['Trending now', 'Top 10 right now', 'Movies & TV shows'].map((label) => (
                       <section key={label} aria-label={`Loading ${label}`}>
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="h-6 w-40 rounded-md skeleton-shimmer" />
@@ -3098,9 +3041,11 @@ export default function App() {
                           {browseHeadingLabel}
                         </h1>
                         <span className="text-xs xl:text-sm text-[#9e989a] tabular-nums">
-                          {filteredBrowseItems.length ? `${filteredBrowseItems.length} titles` : 'No matches'}
-                          {pageLoading ? ' · Loading next page…' : ''}
-                          {pageError ? ' · Could not load more; retry.' : ''}
+                          {filteredBrowseItems.length
+                            ? t('browse.titlesCount', { count: filteredBrowseItems.length })
+                            : t('browse.noMatches')}
+                          {pageLoading ? ` · ${t('browse.loadingMore')}` : ''}
+                          {pageError ? ` · ${t('browse.loadMoreError')}` : ''}
                         </span>
                       </div>
 
@@ -3109,7 +3054,7 @@ export default function App() {
                         onClick={handleGoHome}
                         className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2.5 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer"
                       >
-                        Back to home ×
+                        {t('common.backHome')} ×
                       </button>
                     </div>
 
@@ -3199,17 +3144,15 @@ export default function App() {
                       const hasMoreUploads = maxCapped > 6;
                       const subtitleText =
                         browseType === 'Film'
-                          ? 'Freshly released movies'
-                          : browseType === 'Series'
-                            ? 'New episodes aired today & this week'
-                            : 'Latest aired anime episodes';
+                          ? t('browse.freshMovies')
+                          : t('browse.newEpisodes');
 
                       return (
                         <div className="space-y-4 border-b border-white/[0.08] pb-7">
                           <div className="flex items-center justify-between gap-4">
                             <div className="flex items-baseline gap-3">
                               <h2 className="font-display text-lg xl:text-2xl font-bold text-white">
-                                New uploads
+                                {t('browse.newUploads')}
                               </h2>
                               <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
                                 {subtitleText}
@@ -3223,7 +3166,7 @@ export default function App() {
                               }}
                               className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                             >
-                              Newest first →
+                              {t('common.newestFirst')} {dir === 'rtl' ? '←' : '→'}
                             </button>
                           </div>
 
@@ -3272,11 +3215,11 @@ export default function App() {
                                     onClick={() => setShowAllCategoryNewUploads((prev) => !prev)}
                                     className="inline-flex min-h-[44px] lg:min-h-[38px] items-center gap-2 rounded-lg border border-white/15 bg-[#121216] px-5 py-2 text-xs xl:text-sm font-semibold text-[#e4dfe0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer"
                                   >
-                                    <span>
-                                      {showAllCategoryNewUploads
-                                        ? 'Show less'
-                                        : `Show more (${maxCapped - 6})`}
-                                    </span>
+                                      <span>
+                                        {showAllCategoryNewUploads
+                                          ? t('common.showLess')
+                                          : t('common.showMore', { count: maxCapped - 6 })}
+                                      </span>
                                     <ChevronDown
                                       className={`h-4 w-4 text-[#fb7185] transition-transform duration-200 ${
                                         showAllCategoryNewUploads ? 'rotate-180' : ''
@@ -3302,10 +3245,10 @@ export default function App() {
                       homeSort === 'trending' && (
                         <div className="flex items-baseline gap-3">
                           <h2 className="font-display text-lg xl:text-2xl font-bold text-white">
-                            Trending {browseType === 'Film' ? 'movies' : browseType === 'Series' ? 'series' : 'anime'}
+                            {browseType === 'Film' ? t('browse.trendingMovies') : t('browse.trendingSeries')}
                           </h2>
                           <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
-                            Popular this week
+                            {t('browse.popularWeek')}
                           </span>
                         </div>
                       )}
@@ -3329,7 +3272,7 @@ export default function App() {
                       </div>
                     ) : (
                       <p className="py-12 text-sm xl:text-base text-[#9e989a]">
-                        No titles match these filters. Try another option or reset the filters.
+                        {t('browse.emptyFilters')}
                       </p>
                     )}
 
@@ -3394,10 +3337,10 @@ export default function App() {
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Continue watching
+                              {t('home.continueWatching')}
                             </h2>
                             <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
-                              Pick up where you left off
+                              {t('home.continueSub')}
                             </span>
                           </div>
                           <button
@@ -3418,11 +3361,11 @@ export default function App() {
                                 saveContinueProgress({});
                                 return {};
                               });
-                              showToast('Continue Watching cleared');
+                              showToast(t('home.continueCleared'));
                             }}
                             className="inline-flex min-h-[44px] lg:min-h-[36px] items-center rounded-lg border border-white/15 bg-[#121216] px-3.5 py-1.5 text-xs xl:text-sm font-medium text-[#d4ced0] hover:border-[#e11d48] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            {confirmClearContinue ? 'Confirm clear?' : 'Clear all'}
+                            {confirmClearContinue ? t('common.confirmClear') : t('common.clearAll')}
                           </button>
                         </div>
 
@@ -3458,7 +3401,7 @@ export default function App() {
                                     saveContinueProgress(next);
                                     return next;
                                   });
-                                  showToast('Removed from Continue Watching');
+                                  showToast(t('home.continueRemoved'));
                                 }}
                               />
                             );
@@ -3475,8 +3418,8 @@ export default function App() {
                             >
                               <span>
                                 {showAllContinue
-                                  ? 'Show less'
-                                  : `Show more (${continueEntries.length - 6})`}
+                                  ? t('common.showLess')
+                                  : t('common.showMore', { count: continueEntries.length - 6 })}
                               </span>
                               <ChevronDown
                                 className={`h-4 w-4 text-[#fb7185] transition-transform duration-200 ${
@@ -3492,13 +3435,13 @@ export default function App() {
 
                     {/* Trending Now Shelf */}
                     {tmdbItems.length > 0 && (
-                      <section ref={trendingSectionRef} aria-label="Trending now" className="scroll-mt-24">
+                      <section ref={trendingSectionRef} aria-label={t('home.trendingNow')} className="scroll-mt-24">
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Trending now
+                              {t('home.trendingNow')}
                             </h2>
-                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">This week on TMDB</span>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">{t('home.trendingSub')}</span>
                           </div>
                           <button
                             type="button"
@@ -3515,7 +3458,7 @@ export default function App() {
                             }}
                             className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            View all →
+                            {t('common.viewAll')} {dir === 'rtl' ? '←' : '→'}
                           </button>
                         </div>
 
@@ -3547,10 +3490,12 @@ export default function App() {
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                           <div className="flex min-w-0 items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white truncate">
-                              {becauseYouWatched.labelPrefix} {becauseYouWatched.anchor.title}
+                              {becauseYouWatched.labelPrefix === 'Because you loved'
+                                ? t('home.becauseLoved', { title: becauseYouWatched.anchor.title })
+                                : t('home.becauseWatched', { title: becauseYouWatched.anchor.title })}
                             </h2>
                             <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a] shrink-0">
-                              Matched to your ratings &amp; watch history
+                              {t('home.becauseSub')}
                             </span>
                           </div>
                           <button
@@ -3559,7 +3504,7 @@ export default function App() {
                             className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#121218] px-3 py-1.5 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/65 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
                           >
                             <Shuffle className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                            <span>Surprise me</span>
+                            <span>{t('common.surpriseMe')}</span>
                           </button>
                         </div>
 
@@ -3587,10 +3532,10 @@ export default function App() {
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Top 10 right now
+                              {t('home.topTen')}
                             </h2>
                             <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
-                              Highest-rated films &amp; series
+                              {t('home.topTenSub')}
                             </span>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -3653,10 +3598,10 @@ export default function App() {
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              New &amp; airing now
+                              {t('home.newAiring')}
                             </h2>
                             <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">
-                              In theaters, on air &amp; fresh anime episodes
+                              {t('home.newAiringSub')}
                             </span>
                           </div>
                           <button
@@ -3675,7 +3620,7 @@ export default function App() {
                             }}
                             className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Newest first →
+                            {t('common.newestFirst')} {dir === 'rtl' ? '←' : '→'}
                           </button>
                         </div>
 
@@ -3702,29 +3647,22 @@ export default function App() {
                       </section>
                     )}
 
-                    {/* Weekly Airing Schedule Shelf */}
-                    {weeklySchedule.length > 0 && (
-                      <Suspense fallback={null}>
-                        <AiringScheduleSection entries={weeklySchedule} onOpenDetails={openDetails} />
-                      </Suspense>
-                    )}
-
                     {/* Films & Series Shelf */}
                     {tmdbItems.length > 6 && (
                       <section className="home-section">
                         <div className="mb-4 flex items-center justify-between gap-4">
                           <div className="flex items-baseline gap-3">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Films &amp; series
+                              {t('home.filmsSeries')}
                             </h2>
-                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">Live titles from TMDB</span>
+                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">{t('home.filmsSeriesSub')}</span>
                           </div>
                           <button
                             type="button"
                             onClick={() => handleSelectKind('Film')}
                             className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Explore films →
+                            {t('common.exploreFilms')} {dir === 'rtl' ? '←' : '→'}
                           </button>
                         </div>
 
@@ -3752,10 +3690,10 @@ export default function App() {
                         <div className="flex min-w-0 flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-4">
                           <div className="flex items-baseline gap-3 shrink-0">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Explore by studio &amp; region
+                              {t('home.exploreStudio')}
                             </h2>
                             <span className="hidden 2xl:inline text-xs xl:text-sm text-[#8e888a]">
-                              {STUDIO_ORIGIN_HUBS.find((h) => h.id === activeStudioHub)?.subtitle}
+                              {t(`hub.${activeStudioHub}.sub`)}
                             </span>
                           </div>
                         </div>
@@ -3801,8 +3739,6 @@ export default function App() {
                               setHomeSort('trending');
                               setCurrentPage(1);
                               window.scrollTo({ top: 0, behavior: 'smooth' });
-                            } else if (activeStudioHub === 'ghibli' || activeStudioHub === 'mappa') {
-                              handleSelectKind('Anime');
                             } else if (activeStudioHub === 'a24') {
                               handleSelectKind('Film');
                             } else {
@@ -3811,7 +3747,7 @@ export default function App() {
                           }}
                           className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                         >
-                          Explore in catalogue →
+                          {t('common.exploreCatalog')} {dir === 'rtl' ? '←' : '→'}
                         </button>
                       </div>
 
@@ -3833,7 +3769,7 @@ export default function App() {
                                 active ? 'bg-[#e11d48] text-white' : 'text-[#b5afb2] hover:text-white'
                               }`}
                             >
-                              {hub.label}
+                              {t(`hub.${hub.id}.label`)}
                             </button>
                           );
                         })}
@@ -3869,18 +3805,18 @@ export default function App() {
                         </div>
                       ) : (
                         <p className="py-6 text-xs xl:text-sm text-[#9e989a]">
-                          No titles available in this hub right now. Try another studio or region.
+                          {t('home.hubEmpty')}
                         </p>
                       )}
                     </section>
 
                     {/* Curated by Mood / Genre Shelf */}
                     {curatedMoodItems.length > 0 && (
-                      <section aria-label="Curated by mood" className="home-section">
+                      <section aria-label={t('home.curatedMood')} className="home-section">
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                           <div className="flex min-w-0 flex-wrap items-center gap-3 sm:gap-4">
                             <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Curated by mood
+                              {t('home.curatedMood')}
                             </h2>
                             <div
                               role="tablist"
@@ -3889,9 +3825,9 @@ export default function App() {
                             >
                               {(
                                 [
-                                  ['top-rated', 'Critically acclaimed'],
-                                  ['action-scifi', 'Action & Sci-Fi'],
-                                  ['mystery-thriller', 'Mystery & Thriller'],
+                                  ['top-rated', t('home.moodTopRated')],
+                                  ['action-scifi', t('home.moodActionSciFi')],
+                                  ['mystery-thriller', t('home.moodMysteryThriller')],
                                 ] as const
                               ).map(([id, label]) => {
                                 const active = curatedMood === id;
@@ -3922,7 +3858,7 @@ export default function App() {
                               className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#121218] px-3 py-1.5 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/65 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                             >
                               <Shuffle className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                              <span>Surprise me</span>
+                              <span>{t('common.surpriseMe')}</span>
                             </button>
                             <button
                               type="button"
@@ -3950,7 +3886,7 @@ export default function App() {
                               }}
                               className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap"
                             >
-                              Browse collection →
+                              {t('common.browseCollection')} {dir === 'rtl' ? '←' : '→'}
                             </button>
                           </div>
                         </div>
@@ -3973,50 +3909,13 @@ export default function App() {
                       </section>
                     )}
 
-                    {/* Anime Shelf */}
-                    {animeItems.length > 0 && (
-                      <section className="home-section">
-                        <div className="mb-4 flex items-center justify-between gap-4">
-                          <div className="flex items-baseline gap-3">
-                            <h2 className="font-display text-xl xl:text-2xl 2xl:text-[26px] font-bold text-white">
-                              Anime
-                            </h2>
-                            <span className="hidden sm:inline text-xs xl:text-sm text-[#8e888a]">Trending on AniList</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleSelectKind('Anime')}
-                            className="inline-flex min-h-[44px] md:min-h-[36px] items-center rounded-lg px-2 text-xs xl:text-sm font-medium text-[#b5afb2] hover:text-[#fb7185] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            Browse anime →
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5 sm:gap-4 xl:gap-5 2xl:gap-6">
-                          {animeItems.map((item) => (
-                            <MediaCard
-                              key={`anime-${item.id}`}
-                              item={item}
-                              subtitleOverride={
-                                item.statusCue ? `${item.statusCue} · ${item.genres?.[0] || 'Anime'}` : undefined
-                              }
-                              isFavorite={favoritesSet.has(item.title)}
-                              isLater={laterSet.has(item.title)}
-                              personalRating={personalRatings[item.title]}
-                              onOpenDetails={openDetails}
-                              onQuickPlay={(it) => openPlayer(it)}
-                              onToggleFavorite={(t) => toggleCollection('favorites', t)}
-                              onToggleLater={(t) => toggleCollection('later', t)}
-                            />
-                          ))}
-                        </div>
-                      </section>
-                    )}
                   </>
                 )}
               </div>
             )}
-          </div>
+              </div>
+            </>
+          )}
         </main>
       )}
 
@@ -4200,7 +4099,7 @@ export default function App() {
         <footer className="border-t border-white/[0.08] py-7 xl:py-9">
           <div className="mx-auto flex max-w-[1720px] flex-col gap-4 px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 text-[11px] xl:text-xs text-[#8e888a]">
             <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-              <span>DIYNOSK — Browse movies, series and anime.</span>
+              <span>{t('footer.tagline')}</span>
               <nav aria-label="Legal and policy links" className="flex flex-wrap items-center gap-x-5 gap-y-1">
                 {(['privacy', 'terms', 'dmca'] as LegalPageKind[]).map((kind) => (
                   <button
@@ -4216,7 +4115,11 @@ export default function App() {
                     }}
                     className="inline-flex min-h-[44px] md:min-h-0 items-center font-medium text-[#b4aeb0] hover:text-white transition-colors cursor-pointer"
                   >
-                    {kind === 'privacy' ? 'Privacy Policy' : kind === 'terms' ? 'Terms of Use' : 'DMCA Notice'}
+                    {kind === 'privacy'
+                      ? t('footer.privacy')
+                      : kind === 'terms'
+                        ? t('footer.terms')
+                        : t('footer.dmca')}
                   </button>
                 ))}
                 <a
@@ -4248,18 +4151,17 @@ export default function App() {
                   height="16"
                   className="h-4 w-auto"
                 />
-                <span>Uses the TMDB API (not endorsed by TMDB).</span>
+                <span>{t('footer.tmdbNote')}</span>
               </a>
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-white/[0.05]">
               <p className="text-[11px] text-[#6d686a]">
-                Live catalogue powered by {isWitAnimeEnabled ? 'TMDB, AniList & WitAnime' : 'TMDB & AniList'} · Players:{' '}
+                {t('footer.poweredBy')}{' '}
                 {ALL_PLAYER_SERVERS.filter(
                   (srv) =>
                     !(siteConfig.disabledServers || []).includes(srv.id) &&
-                    srv.id !== 'direct' &&
-                    srv.id !== 'animeembed' &&
-                    srv.id !== 'megavid'
+                    srv.scope !== 'anime' &&
+                    srv.id !== 'direct'
                 )
                   .map((srv) => srv.label)
                   .join(', ')}
@@ -4355,7 +4257,7 @@ export default function App() {
             episodeAlerts={visibleEpisodeAlerts}
             trendingItems={tmdbItems}
             newAndAiringItems={newAndAiringItems}
-            animeItems={animeItems}
+            animeItems={[]}
             topRatedItems={topRatedItems}
             favoritesSet={favoritesSet}
             laterSet={laterSet}

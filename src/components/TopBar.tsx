@@ -1,15 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
-  Check,
-  ChevronDown,
   Clock,
   Compass,
   LogIn,
   Menu,
-  Mic,
   Search,
-  SlidersHorizontal,
   Star,
   Tv,
   User as UserIcon,
@@ -18,11 +14,13 @@ import {
 import type { User } from 'firebase/auth';
 import type { MediaItem, MediaKind, SortMode } from '../types/media';
 import { trustedArtworkUrl } from '../services/catalogApi';
-import { useVoiceSearch } from '../hooks/useVoiceSearch';
+import { useI18n } from '../services/i18n';
+import { LanguageSwitcher } from './LanguageSwitcher';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export interface SearchQuickPick {
   label: string;
+  labelKey?: string;
   type: 'All' | MediaKind;
   genre?: string;
   sort?: SortMode;
@@ -30,12 +28,12 @@ export interface SearchQuickPick {
 }
 
 const SEARCH_QUICK_PICKS: ReadonlyArray<SearchQuickPick> = [
-  { label: 'Trending Anime', type: 'Anime', sort: 'trending' },
-  { label: 'Top Rated Films', type: 'Film', sort: 'rating' },
-  { label: 'Action & Sci-Fi', type: 'All', genre: 'Action', trendingBrowse: true },
-  { label: 'Mystery Series', type: 'Series', genre: 'Mystery' },
-  { label: 'Comedy Picks', type: 'All', genre: 'Comedy', trendingBrowse: true },
-  { label: 'Horror & Thriller', type: 'All', genre: 'Thriller', trendingBrowse: true },
+  { label: 'Trending Shows', labelKey: 'pick.trendingShows', type: 'Series', sort: 'trending' },
+  { label: 'Top Rated Films', labelKey: 'pick.topFilms', type: 'Film', sort: 'rating' },
+  { label: 'Action & Sci-Fi', labelKey: 'pick.actionSciFi', type: 'All', genre: 'Action', trendingBrowse: true },
+  { label: 'Mystery Shows', labelKey: 'pick.mysteryShows', type: 'Series', genre: 'Mystery' },
+  { label: 'Comedy Picks', labelKey: 'pick.comedy', type: 'All', genre: 'Comedy', trendingBrowse: true },
+  { label: 'Horror & Thriller', labelKey: 'pick.horrorThriller', type: 'All', genre: 'Thriller', trendingBrowse: true },
 ];
 
 interface TopBarProps {
@@ -71,18 +69,11 @@ interface TopBarProps {
   onOpenTvMode?: () => void;
 }
 
-const SEARCH_LABELS: Record<'All' | MediaKind, string> = {
-  All: 'All',
-  Film: 'Movies',
-  Series: 'Series',
-  Anime: 'Anime',
-};
-
 export const TopBar: React.FC<TopBarProps> = ({
   activeView,
   browseType,
   searchQuery,
-  searchType,
+  searchType: _searchType,
   searchResults = [],
   searchLoading = false,
   searchPageActive = false,
@@ -98,20 +89,20 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenLibrary,
   onOpenOwner,
   onSearchChange,
-  onSearchTypeChange,
+  onSearchTypeChange: _onSearchTypeChange,
   onSelectSearchResult,
   onSubmitSearch,
   onSelectRecentSearch,
   onRemoveRecentSearch,
   onClearRecentSearches,
   onSelectQuickPick,
-  onOpenAdvancedSearch,
+  onOpenAdvancedSearch: _onOpenAdvancedSearch,
   focusSearchNonce = 0,
   onOpenTvMode,
 }) => {
+  const { t, lang, dir, translateGenreName } = useI18n();
   const [menuOpen, setMenuOpen] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  const [typeMenuOpen, setTypeMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -128,7 +119,6 @@ export const TopBar: React.FC<TopBarProps> = ({
     visible: false,
   });
 
-  const typeWrapRef = useRef<HTMLDivElement>(null);
   const desktopSearchBoxRef = useRef<HTMLDivElement>(null);
   const mobileSearchContainerRef = useRef<HTMLDivElement>(null);
   const mobileSearchToggleRef = useRef<HTMLButtonElement>(null);
@@ -137,23 +127,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const mobileInputRef = useRef<HTMLInputElement>(null);
-
-  const {
-    isListening: voiceListening,
-    toggleListening: toggleVoiceSearch,
-    stopListening: stopVoiceSearch,
-  } = useVoiceSearch({
-    onTranscript: (text, isFinal) => {
-      onSearchChange(text);
-      setDropdownOpen(true);
-      if (isFinal) {
-        onShowToast?.(`Heard “${text}”`);
-      }
-    },
-    onError: (msg) => {
-      onShowToast?.(msg);
-    },
-  });
 
   useEffect(() => {
     const onScroll = () => {
@@ -191,9 +164,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   useEffect(() => {
     const onDocPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
-      if (typeWrapRef.current && !typeWrapRef.current.contains(target)) {
-        setTypeMenuOpen(false);
-      }
       const inDesktopSearch = desktopSearchBoxRef.current?.contains(target);
       const inMobileSearch = mobileSearchContainerRef.current?.contains(target);
       const inMobileToggle = mobileSearchToggleRef.current?.contains(target);
@@ -213,10 +183,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (typeMenuOpen || menuOpen || dropdownOpen || mobileSearchOpen || voiceListening) {
+        if (menuOpen || dropdownOpen || mobileSearchOpen) {
           e.preventDefault();
-          stopVoiceSearch();
-          setTypeMenuOpen(false);
           setMenuOpen(false);
           setDropdownOpen(false);
           setMobileSearchOpen(false);
@@ -248,11 +216,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [typeMenuOpen, menuOpen, dropdownOpen, mobileSearchOpen, voiceListening, stopVoiceSearch]);
+  }, [menuOpen, dropdownOpen, mobileSearchOpen]);
 
   const navItems: Array<{ label: string; active: boolean; onClick: () => void }> = [
     {
-      label: 'Home',
+      label: t('nav.home'),
       active: activeView === 'home' && browseType === 'All',
       onClick: () => {
         setMenuOpen(false);
@@ -260,7 +228,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       },
     },
     {
-      label: 'Movies',
+      label: t('nav.movies'),
       active: (activeView === 'browse' || activeView === 'home') && browseType === 'Film',
       onClick: () => {
         setMenuOpen(false);
@@ -268,7 +236,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       },
     },
     {
-      label: 'Series',
+      label: t('nav.shows'),
       active: (activeView === 'browse' || activeView === 'home') && browseType === 'Series',
       onClick: () => {
         setMenuOpen(false);
@@ -276,15 +244,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       },
     },
     {
-      label: 'Anime',
-      active: (activeView === 'browse' || activeView === 'home') && browseType === 'Anime',
-      onClick: () => {
-        setMenuOpen(false);
-        onSelectKind('Anime');
-      },
-    },
-    {
-      label: 'My library',
+      label: t('nav.library'),
       active: activeView === 'library',
       onClick: () => {
         setMenuOpen(false);
@@ -335,7 +295,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   useLayoutEffect(() => {
     measureNavPills();
-  }, [measureNavPills]);
+  }, [measureNavPills, lang]);
 
   useEffect(() => {
     if (!activePill.ready || activePillAnimate) return;
@@ -377,7 +337,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <div className="mb-1.5 flex items-center justify-between px-1">
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9e989a]">
                   <Clock className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                  Recent searches
+                  {t('search.recent')}
                 </span>
                 {onClearRecentSearches && (
                   <button
@@ -385,7 +345,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     onClick={onClearRecentSearches}
                     className="min-h-[32px] px-1.5 text-[11px] font-medium text-[#9e989a] hover:text-white transition-colors cursor-pointer"
                   >
-                    Clear
+                    {t('search.clear')}
                   </button>
                 )}
               </div>
@@ -405,7 +365,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                         mobileInputRef.current?.blur();
                         onSelectRecentSearch?.(term);
                       }}
-                      className="flex flex-1 min-w-0 min-h-[42px] items-center gap-2.5 px-2.5 text-left text-xs xl:text-sm font-medium text-[#ece7e8] hover:text-white cursor-pointer"
+                      className="flex flex-1 min-w-0 min-h-[42px] items-center gap-2.5 px-2.5 text-start text-xs xl:text-sm font-medium text-[#ece7e8] hover:text-white cursor-pointer"
                     >
                       <Search className="h-3.5 w-3.5 shrink-0 text-[#868084]" aria-hidden="true" />
                       <span className="truncate">{term}</span>
@@ -430,9 +390,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div className="mb-2 flex items-center justify-between px-1">
               <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9e989a]">
                 <Compass className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-                Quick picks
+                {t('search.quickPicks')}
               </span>
-              <span className="text-[11px] text-[#787276]">Instant filter</span>
+              <span className="text-[11px] text-[#787276]">{t('search.instantFilter')}</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               {SEARCH_QUICK_PICKS.map((pick) => (
@@ -447,9 +407,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                     mobileInputRef.current?.blur();
                     onSelectQuickPick?.(pick);
                   }}
-                  className="flex min-h-[42px] items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-left text-xs font-medium text-[#e4dfe0] hover:border-[#e11d48]/50 hover:bg-[#e11d48]/12 hover:text-white transition-colors cursor-pointer"
+                  className="flex min-h-[42px] items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-start text-xs font-medium text-[#e4dfe0] hover:border-[#e11d48]/50 hover:bg-[#e11d48]/12 hover:text-white transition-colors cursor-pointer"
                 >
-                  <span className="truncate">{pick.label}</span>
+                  <span className="truncate">{pick.labelKey ? t(pick.labelKey) : pick.label}</span>
                   <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[#868084]" aria-hidden="true" />
                 </button>
               ))}
@@ -482,8 +442,14 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div className="p-1.5 space-y-1">
               {searchResults.slice(0, 6).map((item, idx) => {
                 const thumb = trustedArtworkUrl(item.poster);
-                const kindLabel = item.kind === 'Film' ? 'Movie' : item.kind;
-                const metaLine = [kindLabel, item.year, item.genres?.[0]].filter(Boolean).join(' · ');
+                const kindLabel = item.kind === 'Film' ? t('common.movie') : t('common.series');
+                const metaLine = [
+                  kindLabel,
+                  item.year,
+                  item.genres?.[0] ? translateGenreName(item.genres[0]) : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
                 return (
                   <button
                     key={`${item.kind}:${item.id}:${idx}`}
@@ -543,15 +509,15 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="sticky bottom-0 flex w-full min-h-[44px] items-center justify-between border-t border-white/[0.08] bg-[#101016]/98 px-3.5 py-2.5 text-xs xl:text-sm font-semibold text-[#fb7185] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer rounded-b-2xl"
             >
               <span className="truncate">
-                See all {searchResults.length} results for “{searchQuery.trim()}”
+                {t('top.seeAllResults', { count: searchResults.length, query: searchQuery.trim() })}
               </span>
-              <span aria-hidden="true">→</span>
+              <span aria-hidden="true">{dir === 'rtl' ? '←' : '→'}</span>
             </button>
           </>
         ) : (
           <div className="p-4 text-center">
             <p className="text-xs text-[#9e989a]">
-              No titles matched “{searchQuery.trim()}”.
+              {t('top.noMatched', { query: searchQuery.trim() })}
             </p>
             <button
               type="button"
@@ -563,7 +529,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               }}
               className="mt-2 min-h-[44px] px-3 text-xs font-semibold text-[#fb7185] hover:text-white transition-colors cursor-pointer"
             >
-              Open full search &amp; filters →
+              {t('top.openFullSearch')} {dir === 'rtl' ? '←' : '→'}
             </button>
           </div>
         )}
@@ -586,7 +552,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             ref={menuBtnRef}
             type="button"
             className="md:hidden inline-flex h-10 w-10 items-center justify-center rounded-xl text-[#f4f1f0] hover:bg-white/[0.08] transition-colors cursor-pointer"
-            aria-label={menuOpen ? 'Close menu' : 'Open menu'}
+            aria-label={menuOpen ? t('nav.closeMenu') : t('nav.openMenu')}
             aria-expanded={menuOpen}
             onClick={() => {
               setMobileSearchOpen(false);
@@ -716,18 +682,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           ))}
 
           {menuOpen && (
-            <div className="mt-1 pt-2 border-t border-white/[0.08] flex flex-col gap-1.5 md:hidden">
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onOpenAdvancedSearch();
-                }}
-                className="flex min-h-[44px] items-center gap-2.5 rounded-xl px-3.5 text-[14px] font-medium text-[#d4cfd1] hover:bg-white/[0.06] hover:text-white cursor-pointer"
-              >
-                <SlidersHorizontal className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
-                <span>Advanced search &amp; filters</span>
-              </button>
+            <div className="mt-1 pt-2 border-t border-white/[0.08] flex flex-col gap-2 md:hidden">
+              <LanguageSwitcher variant="menu" onAfterSelect={() => setMenuOpen(false)} />
               {onOpenTvMode && (
                 <button
                   type="button"
@@ -738,7 +694,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   className="flex min-h-[44px] items-center gap-2.5 rounded-xl px-3.5 text-[14px] font-medium text-[#d4cfd1] hover:bg-white/[0.06] hover:text-white cursor-pointer"
                 >
                   <Tv className="h-4 w-4 text-[#fb7185]" aria-hidden="true" />
-                  <span>TV Mode</span>
+                  <span>{t('nav.tvMode')}</span>
                 </button>
               )}
               <div className="px-1">
@@ -757,7 +713,6 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => {
               setMenuOpen(false);
               if (mobileSearchOpen) {
-                stopVoiceSearch();
                 setMobileSearchOpen(false);
                 setDropdownOpen(false);
                 setSearchFocused(false);
@@ -766,7 +721,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               }
             }}
             aria-expanded={mobileSearchOpen}
-            aria-label={mobileSearchOpen ? 'Close search' : 'Search titles'}
+            aria-label={mobileSearchOpen ? t('search.close') : t('search.open')}
             className={`sm:hidden relative grid h-10 w-10 shrink-0 place-items-center rounded-full border transition-colors cursor-pointer ${
               mobileSearchOpen || searchQuery.trim()
                 ? 'border-[#e11d48]/75 bg-[#181219] text-white'
@@ -787,68 +742,12 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div
               role="search"
               className={`search-shell flex h-9 xl:h-[38px] w-full items-center rounded-full border transition-colors duration-150 ${
-                searchFocused || voiceListening
+                searchFocused
                   ? 'border-[#e11d48]/80 bg-[#13131b] shadow-[0_0_22px_rgba(225,29,72,0.22)]'
                   : 'border-white/[0.11] bg-[#121218] hover:border-white/[0.22] hover:bg-[#16161f]'
               }`}
             >
-              <div ref={typeWrapRef} className="relative h-full flex items-center shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setTypeMenuOpen((prev) => !prev)}
-                  aria-haspopup="listbox"
-                  aria-expanded={typeMenuOpen}
-                  aria-label={`Search category: ${SEARCH_LABELS[searchType]}`}
-                  className="inline-flex h-full items-center gap-1 pl-3 pr-2 text-xs font-medium text-[#e4dfe0] border-r border-white/[0.08] hover:text-white whitespace-nowrap rounded-l-full cursor-pointer"
-                >
-                  <span>{SEARCH_LABELS[searchType]}</span>
-                  <ChevronDown className="h-3 w-3 text-[#9e989a]" />
-                </button>
-
-                {typeMenuOpen && (
-                  <div
-                    role="listbox"
-                    aria-label="Search category"
-                    className="absolute left-0 top-[calc(100%+10px)] z-50 w-52 rounded-2xl border border-white/[0.12] bg-[#121218]/98 p-1.5 shadow-2xl"
-                  >
-                    {(['All', 'Film', 'Series', 'Anime'] as const).map((type) => (
-                      <button
-                        key={type}
-                        type="button"
-                        role="option"
-                        aria-selected={searchType === type}
-                        onClick={() => {
-                          onSearchTypeChange(type);
-                          setTypeMenuOpen(false);
-                        }}
-                        className={`flex w-full min-h-[42px] items-center justify-between rounded-xl px-3 py-2 text-left text-[13px] transition-colors cursor-pointer ${
-                          searchType === type
-                            ? 'bg-[#e11d48]/18 text-white font-semibold'
-                            : 'text-[#d4cfd1] hover:bg-white/[0.06] hover:text-white'
-                        }`}
-                      >
-                        <span>{type === 'All' ? 'All titles' : SEARCH_LABELS[type]}</span>
-                        {searchType === type && <Check className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />}
-                      </button>
-                    ))}
-                    <div className="my-1.5 h-px bg-white/[0.08]" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTypeMenuOpen(false);
-                        setDropdownOpen(false);
-                        onOpenAdvancedSearch();
-                      }}
-                      className="flex w-full min-h-[42px] items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-[#e4dfe0] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5 text-[#fb7185]" />
-                      <span>Advanced search</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="relative flex flex-1 items-center min-w-0 pl-2 pr-1">
+              <div className="relative flex flex-1 items-center min-w-0 pl-3.5 pr-2">
                 <Search className="h-3.5 w-3.5 shrink-0 text-[#9e989a]" aria-hidden="true" />
                 <input
                   ref={inputRef}
@@ -868,24 +767,22 @@ export const TopBar: React.FC<TopBarProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && searchQuery.trim()) {
                       e.preventDefault();
-                      stopVoiceSearch();
                       setDropdownOpen(false);
                       setSearchFocused(false);
                       inputRef.current?.blur();
                       onSubmitSearch?.();
                     }
                   }}
-                  aria-label="Search titles"
-                  placeholder={voiceListening ? 'Listening… speak now' : 'Search titles…'}
+                  aria-label={t('search.placeholder')}
+                  placeholder={t('search.placeholder')}
                   autoComplete="off"
-                  className="w-full min-w-0 bg-transparent pl-2 pr-1 text-xs xl:text-[13px] text-white placeholder:text-[#868084]"
+                  className="w-full min-w-0 bg-transparent ps-2.5 pe-1 text-xs xl:text-[13px] text-white placeholder:text-[#868084]"
                 />
 
                 {searchQuery ? (
                   <button
                     type="button"
                     onClick={() => {
-                      stopVoiceSearch();
                       onSearchChange('');
                       setDropdownOpen(false);
                     }}
@@ -895,7 +792,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     <X className="h-3.5 w-3.5" />
                   </button>
                 ) : (
-                  !searchFocused && !voiceListening && (
+                  !searchFocused && (
                     <kbd
                       aria-hidden="true"
                       className="hidden xl:inline-flex items-center justify-center rounded-md border border-white/[0.12] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-[#8e888a] mr-0.5 select-none shrink-0"
@@ -904,56 +801,24 @@ export const TopBar: React.FC<TopBarProps> = ({
                     </kbd>
                   )
                 )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDropdownOpen(true);
-                    toggleVoiceSearch();
-                  }}
-                  aria-pressed={voiceListening}
-                  aria-label={voiceListening ? 'Stop voice search' : 'Search by voice'}
-                  title={voiceListening ? 'Stop listening' : 'Voice search'}
-                  className={`grid h-7 w-7 shrink-0 place-items-center rounded-full transition-colors cursor-pointer ${
-                    voiceListening
-                      ? 'bg-[#e11d48] text-white animate-pulse shadow-[0_0_12px_rgba(225,29,72,0.75)]'
-                      : 'text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185]'
-                  }`}
-                >
-                  <Mic className="h-3.5 w-3.5" />
-                </button>
-
-                {!searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      stopVoiceSearch();
-                      setDropdownOpen(false);
-                      onOpenAdvancedSearch();
-                    }}
-                    title="Advanced search filters"
-                    aria-label="Open advanced search filters"
-                    className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185] transition-colors cursor-pointer"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" />
-                  </button>
-                )}
               </div>
             </div>
 
             {renderInstantResultsDropdown(false)}
           </div>
 
+          <LanguageSwitcher variant="compact" />
+
           {onOpenTvMode && (
             <button
               type="button"
               onClick={onOpenTvMode}
-              title="Open TV Mode 10-foot launcher"
-              aria-label="Open TV Mode launcher"
+              title={t('nav.tvMode')}
+              aria-label={t('nav.tvMode')}
               className="hidden lg:inline-flex h-9 xl:h-[38px] w-9 xl:w-9 2xl:w-auto shrink-0 items-center justify-center gap-1.5 rounded-full border border-white/[0.12] bg-[#121219] px-0 2xl:px-3.5 text-xs font-semibold text-[#e4dfe0] hover:border-[#fb7185]/70 hover:bg-[#1a131a] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <Tv className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-              <span className="hidden 2xl:inline">TV Mode</span>
+              <span className="hidden 2xl:inline">{t('nav.tvMode')}</span>
             </button>
           )}
 
@@ -965,8 +830,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={onOpenLibrary}
-              title={`Signed in as ${user.displayName || user.email || 'Account'} · Open library`}
-              aria-label="Open synced library"
+              title={`${user.displayName || user.email || ''} · ${t('common.openFavorites')}`}
+              aria-label={t('common.openFavorites')}
               className="grid h-10 w-10 sm:h-9 sm:w-9 xl:h-[38px] xl:w-[38px] shrink-0 place-items-center overflow-hidden rounded-full border border-[#e11d48]/55 bg-[#14141b] text-white hover:border-[#e11d48] transition-colors cursor-pointer"
             >
               {user.photoURL ? (
@@ -985,12 +850,12 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               disabled={authBusy}
               onClick={onSignIn}
-              aria-label={authBusy ? 'Signing in' : 'Sign in'}
-              title="Sign in with Google to sync your watch history and favorites across devices"
+              aria-label={authBusy ? t('nav.signingIn') : t('nav.signIn')}
+              title={t('nav.signIn')}
               className="inline-flex h-10 sm:h-9 xl:h-[38px] w-10 sm:w-9 lg:w-auto shrink-0 items-center justify-center gap-1.5 rounded-full border border-white/[0.12] bg-[#121219] px-0 lg:px-3.5 text-xs font-semibold text-[#f4f1f0] hover:border-[#e11d48]/70 hover:bg-[#1a131a] hover:text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
             >
               <LogIn className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-              <span className="hidden lg:inline">{authBusy ? 'Signing in…' : 'Sign in'}</span>
+              <span className="hidden lg:inline">{authBusy ? t('nav.signingIn') : t('nav.signIn')}</span>
             </button>
           ) : null}
         </div>
@@ -1005,23 +870,12 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div
             role="search"
             className={`search-shell flex h-11 w-full items-center rounded-full border transition-colors ${
-              searchFocused || voiceListening
+              searchFocused
                 ? 'border-[#e11d48]/80 bg-[#14141d] shadow-[0_0_20px_rgba(225,29,72,0.22)]'
                 : 'border-white/[0.12] bg-[#121219]'
             }`}
           >
-            <select
-              aria-label="Search category"
-              value={searchType}
-              onChange={(e) => onSearchTypeChange(e.target.value as 'All' | MediaKind)}
-              className="h-full bg-transparent pl-3.5 pr-2 text-xs font-medium text-[#e4dfe0] border-r border-white/[0.08] rounded-l-full"
-            >
-              <option value="All" className="bg-[#121218]">All</option>
-              <option value="Film" className="bg-[#121218]">Movies</option>
-              <option value="Series" className="bg-[#121218]">Series</option>
-              <option value="Anime" className="bg-[#121218]">Anime</option>
-            </select>
-
+            <Search className="h-4 w-4 shrink-0 text-[#9e989a] ml-3.5" aria-hidden="true" />
             <input
               ref={mobileInputRef}
               data-search-input="true"
@@ -1041,7 +895,6 @@ export const TopBar: React.FC<TopBarProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && searchQuery.trim()) {
                   e.preventDefault();
-                  stopVoiceSearch();
                   setDropdownOpen(false);
                   setMobileSearchOpen(false);
                   setSearchFocused(false);
@@ -1049,34 +902,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                   onSubmitSearch?.();
                 }
               }}
-              aria-label="Search titles"
-              placeholder={voiceListening ? 'Listening… speak now' : 'Search titles…'}
+              aria-label={t('search.placeholder')}
+              placeholder={t('search.placeholder')}
               autoComplete="off"
               className="flex-1 min-w-0 bg-transparent px-3 text-base text-white placeholder:text-[#868084]"
             />
 
-            <button
-              type="button"
-              onClick={() => {
-                setDropdownOpen(true);
-                toggleVoiceSearch();
-              }}
-              aria-pressed={voiceListening}
-              aria-label={voiceListening ? 'Stop voice search' : 'Search by voice'}
-              className={`grid h-9 w-9 shrink-0 place-items-center rounded-full transition-colors cursor-pointer ${
-                voiceListening
-                  ? 'bg-[#e11d48] text-white animate-pulse shadow-[0_0_12px_rgba(225,29,72,0.75)]'
-                  : 'text-[#9e989a] hover:bg-white/[0.08] hover:text-[#fb7185]'
-              }`}
-            >
-              <Mic className="h-4 w-4" />
-            </button>
-
-            {searchQuery ? (
+            {searchQuery && (
               <button
                 type="button"
                 onClick={() => {
-                  stopVoiceSearch();
                   onSearchChange('');
                   setDropdownOpen(true);
                   mobileInputRef.current?.focus();
@@ -1085,20 +920,6 @@ export const TopBar: React.FC<TopBarProps> = ({
                 className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[#a8a2a5] hover:text-white cursor-pointer"
               >
                 <X className="h-4 w-4" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  stopVoiceSearch();
-                  setMobileSearchOpen(false);
-                  setDropdownOpen(false);
-                  onOpenAdvancedSearch();
-                }}
-                aria-label="Open advanced search filters"
-                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[#9e989a] hover:text-[#fb7185] cursor-pointer"
-              >
-                <SlidersHorizontal className="h-4 w-4" />
               </button>
             )}
           </div>

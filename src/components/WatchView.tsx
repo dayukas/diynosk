@@ -315,6 +315,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [stallPromptDismissed, setStallPromptDismissed] = useState(false);
   const [showStallHint, setShowStallHint] = useState(false);
   const [streamHelpOpen, setStreamHelpOpen] = useState(false);
+  const [embedPopupCount, setEmbedPopupCount] = useState(0);
+  const [embedPopupDismissed, setEmbedPopupDismissed] = useState(false);
+  const iframeInteractAtRef = useRef<number>(0);
+  const embedPopupToastShownRef = useRef<boolean>(false);
   const [episodeDrawerOpen, setEpisodeDrawerOpen] = useState(false);
   const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
   const [quickSwitchTab, setQuickSwitchTab] = useState<'servers' | 'subtitles' | 'playback'>('servers');
@@ -1620,6 +1624,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
     setFrameLoaded(false);
     setStallPromptDismissed(false);
     setShowStallHint(false);
+    setEmbedPopupCount(0);
+    setEmbedPopupDismissed(false);
+    iframeInteractAtRef.current = 0;
+    embedPopupToastShownRef.current = false;
     setSubHasTelemetry(false);
     setSubPlaying(false);
     subClockRef.current = {
@@ -1631,6 +1639,59 @@ export const WatchView: React.FC<WatchViewProps> = ({
       lastTickAt: 0,
     };
   }, [activeStreamKey, lockedResumeSeconds]);
+
+  // Anti-redirect & popup-steal protection for unsandboxed third-party embed iframes
+  const isUnsandboxedIframeActive =
+    embedded && Boolean(effectiveInfo.url) && effectiveInfo.mediaType !== 'video';
+  useEffect(() => {
+    if (!isUnsandboxedIframeActive) return;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      // Blocks silent top.location hijack redirects triggered by third-party embed ad scripts
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    const handleWindowBlur = () => {
+      if (document.activeElement === frameRef.current) {
+        iframeInteractAtRef.current = Date.now();
+      }
+    };
+
+    let pendingPopupNotice = false;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        const elapsed = Date.now() - iframeInteractAtRef.current;
+        if (elapsed >= 0 && elapsed < 2500) {
+          iframeInteractAtRef.current = 0;
+          pendingPopupNotice = true;
+          setEmbedPopupCount((c) => c + 1);
+          try {
+            window.focus();
+          } catch {
+            // ignore focus restrictions
+          }
+        }
+      } else if (document.visibilityState === 'visible' && pendingPopupNotice) {
+        pendingPopupNotice = false;
+        if (!embedPopupToastShownRef.current) {
+          embedPopupToastShownRef.current = true;
+          onShowToastRef.current(
+            `${effectiveInfo.label} triggered a popup tab · Switch server or use an ad blocker`
+          );
+        }
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [isUnsandboxedIframeActive, effectiveInfo.label]);
 
   useEffect(() => {
     saveArabicSubtitlePrefs({ enabled: arSubEnabled, size: arSubSize, style: arSubStyle });
@@ -4094,10 +4155,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
     : effectiveInfo.mediaType === 'video'
       ? `${effectiveInfo.label} · Ad-free direct stream · Space play/pause · ←/→ seek · S subtitles · E episodes · F fullscreen.`
       : effectiveInfo.subtitleMode === 'arabic_auto'
-        ? `${effectiveInfo.label} · Arabic subtitles loaded or requested by default · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
-        : effectiveSource === 'vidy' && isAnimeTitle
-          ? `${effectiveInfo.label} · Select Arabic in CC if available (VidRift, VidLink & VidSrc.su support Arabic subs) · Click the speaker icon inside Vidy if muted.`
-          : `${effectiveInfo.label} · Select Arabic in CC or use Arabic Sub overlay (${isAnimeTitle ? 'VidRift, VidLink & VidSrc.su' : 'VidRift, VidLink, VidFast, VidSrc.su & VidRock'} auto-request Arabic) · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
+        ? `${effectiveInfo.label} · Redirect shield on · Use an ad blocker if popups appear · Arabic subtitles requested · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`
+        : `${effectiveInfo.label} · Redirect shield on · Use an ad blocker if popups appear · Select Arabic in CC or use Arabic Sub overlay · Shortcuts: E episodes, N next, P prev, T theater, F fullscreen, S subtitles, R reload.`;
 
   const watchedCountInSeason = Object.keys(watchedSet).filter((k) =>
     currentTitle.kind === 'Anime'
@@ -5278,6 +5337,48 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </button>
             )}
           </div>
+
+          {embedPopupCount > 0 && !embedPopupDismissed && isUnsandboxedIframeActive && (
+            <div
+              role="status"
+              className="mt-3 rounded-xl border border-rose-500/35 bg-[#190e12] px-4 py-3 text-xs xl:text-sm text-rose-100"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-[#fb7185] mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-white">
+                      Popup redirect detected from {effectiveInfo.label}
+                      {embedPopupCount > 1 ? ` (${embedPopupCount}×)` : ''}
+                    </p>
+                    <p className="mt-0.5 text-[11px] xl:text-xs text-[#e2c6cc] leading-relaxed">
+                      Top-page redirects are guarded, but browsers cannot block cross-origin embed popups without an ad blocker. Try another server below or use an ad blocker.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {nextAvailableServer && (
+                    <button
+                      type="button"
+                      onClick={handleTryNextServer}
+                      className="inline-flex min-h-[44px] md:min-h-[36px] items-center gap-1.5 rounded-lg bg-[#e11d48] hover:bg-[#be123c] px-3.5 py-1.5 text-xs xl:text-sm font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Switch to {nextAvailableServer.label}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setEmbedPopupDismissed(true)}
+                    aria-label="Dismiss popup warning"
+                    className="grid h-11 w-11 md:h-9 md:w-9 place-items-center rounded-md text-[#cfaeb5] hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Stream Troubleshooting & One-Tap Server Fallback Helper */}
           {(showStallHint ||

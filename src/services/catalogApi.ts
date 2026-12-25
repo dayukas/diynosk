@@ -709,46 +709,25 @@ async function fetchCategoryFeedNetwork(kind: BrowseFeedKind, signal?: AbortSign
       include_adult: 'false',
       language: 'en-US',
     });
-    const animeQuery =
-      'query ($page:Int!) { Page(page:$page,perPage:20) { pageInfo { hasNextPage } media(type:ANIME,isAdult:false,sort:TRENDING_DESC) { id idMal title { english romaji native userPreferred } format bannerImage coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult } } }';
 
-    const [tmdbRes, animeRes] = await Promise.allSettled([
-      Promise.all(
-        [1, 2].map(async (page) => {
-          params.set('page', String(page));
-          return apiJSON(`https://api.themoviedb.org/3/trending/all/week?${params}`, {}, signal);
-        })
-      ),
-      apiJSON(
-        'https://graphql.anilist.co',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ query: animeQuery, variables: { page: 1 } }),
-        },
-        signal
-      ),
-    ]);
+    const tmdbPages = await Promise.all(
+      [1, 2].map(async (page) => {
+        params.set('page', String(page));
+        return apiJSON(`https://api.themoviedb.org/3/trending/all/week?${params}`, {}, signal);
+      })
+    );
 
-    const tmdbPages = tmdbRes.status === 'fulfilled' ? tmdbRes.value : [];
     const lastTmdbPage = tmdbPages[tmdbPages.length - 1] || {};
-    const tmdbItems = tmdbPages.flatMap((page) => page.results || []).map(normalizeTMDB).filter(Boolean) as MediaItem[];
+    const tmdbItems = (
+      tmdbPages.flatMap((page) => page.results || []).map(normalizeTMDB).filter(Boolean) as MediaItem[]
+    ).filter((item) => !isAnimeLikeItem(item));
     const tmdbHasMore = 2 < Number(lastTmdbPage.total_pages || 5) && (lastTmdbPage.results || []).length > 0;
 
-    const animePage = animeRes.status === 'fulfilled' ? animeRes.value?.data?.Page : null;
-    const animeRaw = animePage?.media || [];
-    const animeItems = animeRaw.map(normalizeAniList).filter(Boolean) as MediaItem[];
-    const animeHasMore = Boolean(animePage?.pageInfo?.hasNextPage ?? animeRaw.length >= 20);
-
-    if (tmdbRes.status === 'rejected' && animeRes.status === 'rejected') {
-      throw new Error('Could not load catalog feed');
-    }
-
     setCategoryFeedPageState('All', {
-      nextPage: 2,
-      hasMore: tmdbHasMore || animeHasMore,
+      nextPage: 3,
+      hasMore: tmdbHasMore,
     });
-    return interleaveFeedGroups(tmdbItems, animeItems);
+    return tmdbItems;
   }
 
   if (kind === 'Anime') {
@@ -853,47 +832,24 @@ export async function fetchNextCategoryFeedPage(kind: BrowseFeedKind, signal?: A
   const page = state.nextPage;
 
   if (kind === 'All') {
-    const tmdbPage = page + 1;
+    const tmdbPage = page;
     const params = new URLSearchParams({
       api_key: TMDB_API_KEY,
       include_adult: 'false',
       language: 'en-US',
       page: String(tmdbPage),
     });
-    const animeQuery =
-      'query ($page:Int!) { Page(page:$page,perPage:20) { pageInfo { hasNextPage } media(type:ANIME,isAdult:false,sort:TRENDING_DESC) { id idMal title { english romaji native userPreferred } format bannerImage coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult } } }';
 
-    const [tmdbRes, animeRes] = await Promise.allSettled([
-      apiJSON(`https://api.themoviedb.org/3/trending/all/week?${params}`, {}, signal),
-      apiJSON(
-        'https://graphql.anilist.co',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ query: animeQuery, variables: { page } }),
-        },
-        signal
-      ),
-    ]);
-
-    if (tmdbRes.status === 'rejected' && animeRes.status === 'rejected') {
-      throw new Error('Pagination request failed');
-    }
-
-    const tmdbData = tmdbRes.status === 'fulfilled' ? tmdbRes.value : {};
+    const tmdbData = await apiJSON(`https://api.themoviedb.org/3/trending/all/week?${params}`, {}, signal);
     const tmdbResults = tmdbData.results || [];
-    const tmdbItems = tmdbResults.map(normalizeTMDB).filter(Boolean) as MediaItem[];
+    const items = (tmdbResults.map(normalizeTMDB).filter(Boolean) as MediaItem[]).filter(
+      (item) => !isAnimeLikeItem(item)
+    );
     const tmdbHasMore = tmdbPage < Number(tmdbData.total_pages || tmdbPage) && tmdbResults.length > 0;
 
-    const animePageData = animeRes.status === 'fulfilled' ? animeRes.value?.data?.Page || {} : {};
-    const animeRaw = animePageData.media || [];
-    const animeItems = animeRaw.map(normalizeAniList).filter(Boolean) as MediaItem[];
-    const animeHasMore = Boolean(animePageData.pageInfo?.hasNextPage ?? animeRaw.length >= 20);
-
-    const items = interleaveFeedGroups(tmdbItems, animeItems);
     setCategoryFeedPageState('All', {
-      nextPage: page + 1,
-      hasMore: tmdbHasMore || animeHasMore,
+      nextPage: tmdbPage + 1,
+      hasMore: tmdbHasMore,
     });
     const merged = mergeApiFeedItems(categoryFeedCache.get('All') || [], items);
     categoryFeedCache.set('All', merged);
@@ -1982,64 +1938,28 @@ export async function searchCatalog(
   query: string,
   filter: string,
   signal?: AbortSignal,
-  options?: { includeWitAnime?: boolean }
+  _options?: { includeWitAnime?: boolean }
 ): Promise<{ items: MediaItem[]; warnings: string; providerSummary: string }> {
-  const typeFilter = ['Film', 'Series', 'Anime'].includes(filter) ? filter : 'All';
-  const wantsTMDB = typeFilter !== 'Anime';
-  const wantsAnime = typeFilter === 'All' || typeFilter === 'Anime';
-  const includeWitAnime = options?.includeWitAnime !== false;
+  const typeFilter = ['Film', 'Series'].includes(filter) ? filter : 'All';
 
-  const tmdbPromise = wantsTMDB
-    ? searchTMDB(query, typeFilter, signal)
-        .then((items) => ({ items, error: '' }))
-        .catch((err) => ({ items: [] as MediaItem[], error: err?.message || 'TMDB unavailable' }))
-    : Promise.resolve({ items: [] as MediaItem[], error: '' });
+  let tmdbItems: MediaItem[] = [];
+  let tmdbError = '';
+  try {
+    tmdbItems = await searchTMDB(query, typeFilter, signal);
+  } catch (err: any) {
+    tmdbError = err?.message || 'TMDB unavailable';
+  }
 
-  const animePromise = wantsAnime
-    ? searchAnime(query, signal).catch((err) => ({
-        items: [] as MediaItem[],
-        source: 'AniList',
-        aniError: err?.message || 'Anime search unavailable',
-        jikanError: '',
-      }))
-    : Promise.resolve({ items: [] as MediaItem[], source: '', aniError: '', jikanError: '' });
-
-  const witanimePromise = wantsAnime && includeWitAnime
-    ? fetchWitAnimeCatalog(query, 1, signal)
-        .then((res) => (res.items || []).map(normalizeWitAnimeCatalogEntry))
-        .catch(() => [] as MediaItem[])
-    : Promise.resolve([] as MediaItem[]);
-
-  const [tmdb, anime, witanimeItems] = await Promise.all([tmdbPromise, animePromise, witanimePromise]);
-
-  let items = dedupeMixedCatalogItems([...tmdb.items, ...anime.items, ...witanimeItems]);
+  let items = tmdbItems.filter((item) => !isAnimeLikeItem(item));
   if (['Mystery', 'Sci-Fi', 'Drama'].includes(filter)) {
     items = items.filter((item) => item.genres.some((g) => g.toLowerCase() === filter.toLowerCase()));
   }
 
   const finalItems = items.slice(0, 24).map((item, index) => ({ ...item, searchOrder: index }));
   const errors: string[] = [];
-  if (tmdb.error) errors.push('TMDB search unavailable.');
-  if (anime.aniError && witanimeItems.length === 0 && (typeFilter === 'Anime' || finalItems.length === 0)) {
-    errors.push('Anime search unavailable.');
-  } else if (anime.jikanError && witanimeItems.length === 0 && (typeFilter === 'Anime' || finalItems.length === 0)) {
-    errors.push('AniList had no matches.');
-  }
+  if (tmdbError) errors.push('Search is temporarily unavailable.');
 
-  const foundSources = [...new Set(finalItems.map((i) => i.source).filter(Boolean))];
-  const providerSummary = finalItems.length
-    ? foundSources.join(' + ')
-    : typeFilter === 'Anime'
-      ? includeWitAnime
-        ? 'AniList + WitAnime'
-        : 'AniList'
-      : typeFilter === 'Film' || typeFilter === 'Series'
-        ? 'TMDB'
-        : includeWitAnime
-          ? 'TMDB + AniList + WitAnime'
-          : 'TMDB + AniList';
-
-  return { items: finalItems, warnings: errors.join(' '), providerSummary };
+  return { items: finalItems, warnings: errors.join(' '), providerSummary: 'TMDB' };
 }
 
 export async function fetchAnimeReleasedCount(
@@ -2642,7 +2562,7 @@ export async function fetchTopRatedTMDB(signal?: AbortSignal): Promise<MediaItem
 }
 
 export async function fetchNewAndAiring(signal?: AbortSignal): Promise<MediaItem[]> {
-  const cached = readSessionApiCache<MediaItem[]>('home-new-airing-v1');
+  const cached = readSessionApiCache<MediaItem[]>('home-new-airing-v2');
   if (cached) return cached;
   const params = new URLSearchParams({
     api_key: TMDB_API_KEY,
@@ -2650,60 +2570,37 @@ export async function fetchNewAndAiring(signal?: AbortSignal): Promise<MediaItem
     language: 'en-US',
     page: '1',
   });
-  const airingAnimeQuery =
-    'query { Page(page:1,perPage:10) { media(type:ANIME,isAdult:false,status:RELEASING,sort:TRENDING_DESC) { id idMal title { english romaji native userPreferred } format bannerImage coverImage { extraLarge large medium } startDate { year } averageScore description genres episodes isAdult nextAiringEpisode { episode airingAt } } } }';
 
-  const [nowPlayingRes, onAirRes, animeRes] = await Promise.allSettled([
+  const [nowPlayingRes, onAirRes] = await Promise.allSettled([
     TMDB_API_KEY ? apiJSON(`https://api.themoviedb.org/3/movie/now_playing?${params}`, {}, signal) : Promise.resolve({ results: [] }),
     TMDB_API_KEY ? apiJSON(`https://api.themoviedb.org/3/tv/on_the_air?${params}`, {}, signal) : Promise.resolve({ results: [] }),
-    apiJSON(
-      'https://graphql.anilist.co',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ query: airingAnimeQuery }),
-      },
-      signal
-    ),
   ]);
 
   const movies =
     nowPlayingRes.status === 'fulfilled'
       ? (nowPlayingRes.value?.results || [])
           .map((m: any) => normalizeTMDB({ ...m, media_type: 'movie' }))
-          .filter(Boolean)
+          .filter((item: MediaItem | null): item is MediaItem => Boolean(item) && !isAnimeLikeItem(item))
           .map((item: MediaItem) => ({ ...item, spotlightLabel: 'New Release', statusCue: 'In theaters' }))
       : [];
   const series =
     onAirRes.status === 'fulfilled'
       ? (onAirRes.value?.results || [])
           .map((s: any) => normalizeTMDB({ ...s, media_type: 'tv' }))
-          .filter(Boolean)
+          .filter((item: MediaItem | null): item is MediaItem => Boolean(item) && !isAnimeLikeItem(item))
           .map((item: MediaItem) => ({ ...item, spotlightLabel: 'On Air', statusCue: 'New episodes' }))
-      : [];
-  const anime =
-    animeRes.status === 'fulfilled'
-      ? (animeRes.value?.data?.Page?.media || [])
-          .map(normalizeAniList)
-          .filter(Boolean)
-          .map((item: MediaItem) => ({
-            ...item,
-            spotlightLabel: 'Airing Now',
-            statusCue: item.statusCue || 'Airing',
-          }))
       : [];
 
   const mixed: MediaItem[] = [];
-  const max = Math.max(movies.length, series.length, anime.length);
+  const max = Math.max(movies.length, series.length);
   for (let i = 0; i < max; i++) {
     if (movies[i]) mixed.push(movies[i]);
-    if (anime[i]) mixed.push(anime[i]);
     if (series[i]) mixed.push(series[i]);
   }
   const unique = mergeApiFeedItems([], mixed).slice(0, 24);
   if (unique.length) {
-    writeSessionApiCache('home-new-airing-v1', unique);
-    writePersistentFeedCache('home-new-airing-v1', unique);
+    writeSessionApiCache('home-new-airing-v2', unique);
+    writePersistentFeedCache('home-new-airing-v2', unique);
   }
   return unique;
 }
@@ -3122,13 +3019,48 @@ export const ORIGIN_LANGUAGE_OPTIONS = [
   { value: 'All', label: 'All Languages' },
   { value: 'en', label: 'English' },
   { value: 'ko', label: 'Korean (K-Drama / Film)' },
-  { value: 'ja', label: 'Japanese (Anime / J-Cinema)' },
+  { value: 'ja', label: 'Japanese' },
   { value: 'tr', label: 'Turkish (Dizi / Film)' },
   { value: 'es', label: 'Spanish' },
   { value: 'ar', label: 'Arabic' },
   { value: 'fr', label: 'French' },
   { value: 'hi', label: 'Hindi' },
 ] as const;
+
+export interface ShowGenreOption {
+  id: string;
+  label: string;
+  params: Record<string, string>;
+}
+
+export const SHOW_GENRE_OPTIONS: ReadonlyArray<ShowGenreOption> = [
+  { id: 'all', label: 'All Genres', params: {} },
+  { id: 'action', label: 'Action', params: { with_genres: '10759' } },
+  { id: 'arabic', label: 'Arabic', params: { with_original_language: 'ar', 'vote_count.gte': '5' } },
+  { id: 'asian', label: 'Asian', params: { with_original_language: 'ko|zh|th|hi|ja', 'vote_count.gte': '10' } },
+  { id: 'british', label: 'British', params: { with_origin_country: 'GB', 'vote_count.gte': '15' } },
+  { id: 'comedies', label: 'Comedies', params: { with_genres: '35' } },
+  { id: 'crime', label: 'Crime', params: { with_genres: '80' } },
+  { id: 'documentaries', label: 'Documentaries', params: { with_genres: '99', 'vote_count.gte': '10' } },
+  { id: 'dramas', label: 'Dramas', params: { with_genres: '18' } },
+  { id: 'european', label: 'European', params: { with_origin_country: 'FR|DE|ES|IT|SE|DK|NO|NL', 'vote_count.gte': '10' } },
+  { id: 'family', label: 'Family', params: { with_genres: '10751' } },
+  { id: 'kids', label: 'Kids', params: { with_genres: '10762' } },
+  { id: 'mystery', label: 'Mystery', params: { with_genres: '9648' } },
+  { id: 'reality', label: 'Reality', params: { with_genres: '10764', 'vote_count.gte': '10' } },
+  { id: 'sci-fi', label: 'Sci-Fi & Fantasy', params: { with_genres: '10765' } },
+  { id: 'turkish', label: 'Turkish', params: { with_original_language: 'tr', 'vote_count.gte': '8' } },
+  { id: 'war-politics', label: 'War & Politics', params: { with_genres: '10768' } },
+];
+
+export function isAnimeLikeItem(item: MediaItem | null | undefined): boolean {
+  if (!item) return false;
+  if (item.kind === 'Anime') return true;
+  if (item.source === 'AniList' || item.source === 'Jikan' || item.source === 'WitAnime') return true;
+  const lang = String(item.originLanguage || '').toLowerCase();
+  const hasAnimation = Array.isArray(item.genres) && item.genres.some((g) => g.toLowerCase() === 'animation');
+  return lang === 'ja' && hasAnimation;
+}
 
 export interface OriginStudioHubConfig {
   id: OriginStudioHubId;
@@ -3138,8 +3070,6 @@ export interface OriginStudioHubConfig {
 
 export const STUDIO_ORIGIN_HUBS: OriginStudioHubConfig[] = [
   { id: 'kdrama', label: 'K-Drama & Korea', subtitle: 'Acclaimed Korean series & cinema' },
-  { id: 'ghibli', label: 'Studio Ghibli', subtitle: 'Timeless hand-drawn anime films' },
-  { id: 'mappa', label: 'MAPPA', subtitle: 'High-impact modern anime' },
   { id: 'hbo', label: 'HBO Originals', subtitle: 'Prestige series & limited dramas' },
   { id: 'a24', label: 'A24 Films', subtitle: 'Distinctive independent cinema' },
   { id: 'netflix', label: 'Netflix Originals', subtitle: 'Global streaming hits' },
@@ -3198,7 +3128,50 @@ async function fetchTMDBDiscoverMedia(
   return (data?.results || [])
     .filter((entry: any) => !entry.adult && (entry.poster_path || entry.backdrop_path))
     .map((entry: any) => normalizeTMDB({ ...entry, media_type: mediaType }))
-    .filter((item: MediaItem | null): item is MediaItem => Boolean(item));
+    .filter((item: MediaItem | null): item is MediaItem => Boolean(item) && !isAnimeLikeItem(item));
+}
+
+export async function fetchTVShowsDiscover(
+  genreId: string,
+  page = 1,
+  signal?: AbortSignal
+): Promise<{ items: MediaItem[]; hasMore: boolean; totalPages: number }> {
+  const safePage = Math.max(1, Math.floor(page));
+  const genre = SHOW_GENRE_OPTIONS.find((g) => g.id === genreId) || SHOW_GENRE_OPTIONS[0];
+  const cacheKey = `tv-shows-discover-v1:${genre.id}:${safePage}`;
+  const cached = readSessionApiCache<{ items: MediaItem[]; hasMore: boolean; totalPages: number }>(cacheKey);
+  if (cached) return cached;
+
+  const extraParams: Record<string, string> = {
+    page: String(safePage),
+    ...genre.params,
+  };
+  if (genre.id !== 'kids' && genre.id !== 'family') {
+    extraParams.without_genres = '16';
+  }
+
+  const params = new URLSearchParams({
+    api_key: TMDB_API_KEY,
+    language: 'en-US',
+    include_adult: 'false',
+    sort_by: 'popularity.desc',
+    'vote_count.gte': '20',
+    ...extraParams,
+  });
+  const data = await apiJSON(`https://api.themoviedb.org/3/discover/tv?${params}`, {}, signal);
+  const totalPages = Math.min(20, Math.max(1, Number(data?.total_pages || 1)));
+  const items = (data?.results || [])
+    .filter((entry: any) => !entry.adult && (entry.poster_path || entry.backdrop_path))
+    .map((entry: any) => normalizeTMDB({ ...entry, media_type: 'tv' }))
+    .filter((item: MediaItem | null): item is MediaItem => Boolean(item) && !isAnimeLikeItem(item));
+
+  const result = {
+    items,
+    hasMore: safePage < totalPages && items.length > 0,
+    totalPages,
+  };
+  if (items.length) writeSessionApiCache(cacheKey, result);
+  return result;
 }
 
 export async function fetchDiscoverHub(hubId: OriginStudioHubId, signal?: AbortSignal): Promise<MediaItem[]> {

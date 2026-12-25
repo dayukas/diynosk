@@ -60,7 +60,7 @@ import {
 } from '../services/storage';
 import { useVoiceSearch } from '../hooks/useVoiceSearch';
 
-type TVTab = 'home' | 'movies' | 'series' | 'anime' | 'library' | 'search';
+type TVTab = 'home' | 'movies' | 'series' | 'library' | 'search';
 
 interface TVModeOverlayProps {
   open: boolean;
@@ -103,10 +103,10 @@ type SpotlightTarget =
 const TV_SEARCH_QUICK_TERMS = [
   'Interstellar',
   'Breaking Bad',
-  'Attack on Titan',
+  'Stranger Things',
   'Dune',
   'Inception',
-  'One Piece',
+  'The Last of Us',
 ];
 
 const TV_KEYBOARD_ROWS = [
@@ -423,12 +423,10 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
     const visibleTrending = useMemo(() => trendingItems.slice(0, 14), [trendingItems]);
     const visibleAiring = useMemo(() => newAndAiringItems.slice(0, 14), [newAndAiringItems]);
     const visibleTop = useMemo(() => topRatedItems.slice(0, 14), [topRatedItems]);
-    const visibleAnime = useMemo(() => animePool.slice(0, 14), [animePool]);
 
     const trendIcon = useMemo(() => <Flame className="h-5 w-5 text-[#fbbf24]" aria-hidden="true" />, []);
     const airingIcon = useMemo(() => <Tv className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />, []);
     const topIcon = useMemo(() => <Star className="h-5 w-5 fill-[#f5c542] text-[#f5c542]" aria-hidden="true" />, []);
-    const animeIcon = useMemo(() => <Sparkles className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />, []);
 
     return (
       <>
@@ -501,15 +499,6 @@ const TvHomeRails: React.FC<TvHomeRailsProps> = React.memo(
           icon={topIcon}
           items={visibleTop}
           keyPrefix="tv-top"
-          onFocusItem={onFocusItem}
-          onSelectItem={onSelectItem}
-        />
-
-        <TvHorizontalRail
-          title="Popular Anime"
-          icon={animeIcon}
-          items={visibleAnime}
-          keyPrefix="tv-anime"
           onFocusItem={onFocusItem}
           onSelectItem={onSelectItem}
         />
@@ -636,7 +625,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   }, []);
 
   const topContinue = continueEntries[0] || null;
-  const topTrending = trendingItems[0] || topRatedItems[0] || animeItems[0] || null;
+  const topTrending = trendingItems[0] || topRatedItems[0] || null;
 
   const moviePool = useMemo(
     () =>
@@ -666,11 +655,10 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   const [tvTabNewUploads, setTvTabNewUploads] = useState<MediaItem[]>([]);
 
   useEffect(() => {
-    if (!isVisible || (activeTab !== 'movies' && activeTab !== 'series' && activeTab !== 'anime')) {
+    if (!isVisible || (activeTab !== 'movies' && activeTab !== 'series')) {
       return;
     }
-    const targetKind: MediaKind =
-      activeTab === 'movies' ? 'Film' : activeTab === 'series' ? 'Series' : 'Anime';
+    const targetKind: MediaKind = activeTab === 'movies' ? 'Film' : 'Series';
     const warm = getCachedCategoryNewUploads(targetKind);
     if (warm?.length) {
       setTvTabNewUploads(warm.slice(0, 14));
@@ -1011,7 +999,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
       : effectiveSpotlight?.kind === 'continue'
         ? effectiveSpotlight.entry.overview ||
           'Pick up right where you left off with automatic subtitle and progress sync.'
-        : 'Browse movies, series, anime, and your saved watchlist from across the room.';
+        : 'Browse movies, TV shows, and your saved watchlist from across the room.';
 
   const spotlightDesc =
     (rawDesc || 'Press Play Now to start streaming or open episode details.')
@@ -1033,8 +1021,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
   const navTabs: Array<{ id: TVTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'home', label: 'For You', icon: Home },
     { id: 'movies', label: 'Movies', icon: Film },
-    { id: 'series', label: 'Series', icon: Tv },
-    { id: 'anime', label: 'Anime', icon: Sparkles },
+    { id: 'series', label: 'Shows', icon: Tv },
     { id: 'library', label: 'My Library', icon: Bookmark },
     { id: 'search', label: 'Search', icon: Search },
   ];
@@ -1745,10 +1732,10 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
               )}
 
               {activeTab === 'series' && (
-                <section aria-label="Series catalog" className="space-y-8">
+                <section aria-label="TV Shows catalog" className="space-y-8">
                   {tvTabNewUploads.length > 0 && (
                     <TvHorizontalRail
-                      title="New Uploads"
+                      title="New Episodes"
                       icon={<Tv className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
                       items={tvTabNewUploads}
                       keyPrefix="tv-new-series"
@@ -1757,27 +1744,8 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                     />
                   )}
                   <div className="space-y-5">
-                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top Series</h1>
-                    {renderPosterGrid(seriesPool, 'Series are still loading…', 'tv-series')}
-                  </div>
-                </section>
-              )}
-
-              {activeTab === 'anime' && (
-                <section aria-label="Anime catalog" className="space-y-8">
-                  {tvTabNewUploads.length > 0 && (
-                    <TvHorizontalRail
-                      title="New Uploads"
-                      icon={<Sparkles className="h-5 w-5 text-[#fb7185]" aria-hidden="true" />}
-                      items={tvTabNewUploads}
-                      keyPrefix="tv-new-anime"
-                      onFocusItem={handleFocusMedia}
-                      onSelectItem={openTvDetail}
-                    />
-                  )}
-                  <div className="space-y-5">
-                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Popular &amp; Airing Anime</h1>
-                    {renderPosterGrid(animePool, 'Anime titles are still loading…', 'tv-anime-grid')}
+                    <h1 className="font-display text-2xl xl:text-3xl font-bold text-white">Trending &amp; Top TV Shows</h1>
+                    {renderPosterGrid(seriesPool, 'TV shows are still loading…', 'tv-series')}
                   </div>
                 </section>
               )}
@@ -1823,7 +1791,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                   favoriteLibraryItems.length === 0 ? (
                     <div className="rounded-xl border border-white/[0.08] bg-[#101016] px-6 py-12 text-center">
                       <p className="text-base text-[#b5afb2]">
-                        No saved titles yet. Open any movie, series, or anime to add it to your library.
+                        No saved titles yet. Open any movie or TV show to add it to your library.
                       </p>
                     </div>
                   ) : (
@@ -1875,7 +1843,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                         type="search"
                         value={tvQuery}
                         onChange={(e) => setTvQuery(e.target.value)}
-                        placeholder={tvVoiceListening ? 'Listening… speak now' : 'Search movies, series, or anime…'}
+                        placeholder={tvVoiceListening ? 'Listening… speak now' : 'Search movies & TV shows…'}
                         aria-label="Search titles in TV Mode"
                         className="flex-1 min-w-0 bg-transparent text-lg xl:text-xl text-white placeholder:text-[#7e787c]"
                       />
@@ -1924,7 +1892,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1 rounded-xl border border-white/[0.1] bg-[#101016] p-1">
-                      {(['All', 'Film', 'Series', 'Anime'] as const).map((kind) => (
+                      {(['All', 'Film', 'Series'] as const).map((kind) => (
                         <button
                           key={kind}
                           type="button"
@@ -1935,7 +1903,7 @@ export const TVModeOverlay: React.FC<TVModeOverlayProps> = ({
                               : 'text-[#a8a2a6] hover:text-white'
                           }`}
                         >
-                          {kind === 'Film' ? 'Movies' : kind}
+                          {kind === 'Film' ? 'Movies' : kind === 'Series' ? 'Shows' : kind}
                         </button>
                       ))}
                     </div>

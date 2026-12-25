@@ -93,6 +93,7 @@ export const TrailerModal: React.FC<TrailerModalProps> = ({ item, onClose, onOpe
             <iframe
               src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(trailerKey)}?autoplay=1&rel=0`}
               title={`${item.title} trailer`}
+              sandbox="allow-scripts allow-same-origin allow-presentation"
               allow="autoplay; encrypted-media; picture-in-picture"
               allowFullScreen
               className="h-full w-full border-0"

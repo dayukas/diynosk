@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, RotateCcw, Shuffle, SlidersHorizontal } from 'lucide-react';
 import { ORIGIN_LANGUAGE_OPTIONS } from '../services/catalogApi';
+import { useI18n } from '../services/i18n';
 import type { ExplicitMode, MediaKind, SortMode } from '../types/media';
 
 export interface FilterOption {
@@ -154,11 +155,10 @@ interface FilterBarProps {
   onSurpriseMe?: () => void;
 }
 
-const TYPE_TABS: ReadonlyArray<{ value: 'All' | MediaKind; label: string }> = [
-  { value: 'All', label: 'All' },
-  { value: 'Film', label: 'Movies' },
-  { value: 'Series', label: 'Series' },
-  { value: 'Anime', label: 'Anime' },
+const TYPE_TABS: ReadonlyArray<{ value: 'All' | MediaKind; labelKey: string }> = [
+  { value: 'All', labelKey: 'filter.all' },
+  { value: 'Film', labelKey: 'filter.movies' },
+  { value: 'Series', labelKey: 'filter.shows' },
 ];
 
 export const FilterBar: React.FC<FilterBarProps> = ({
@@ -177,33 +177,39 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   onRatingChange,
   sort,
   onSortChange,
-  explicit = 'All',
-  onExplicitChange,
-  allowExplicitAnime = true,
+  explicit: _explicit = 'All',
+  onExplicitChange: _onExplicitChange,
+  allowExplicitAnime: _allowExplicitAnime = false,
   hasActiveFilters,
   onReset,
   onSurpriseMe,
 }) => {
+  const { t, translateGenreName } = useI18n();
   const defaultSort: SortMode = mode === 'search' ? 'relevance' : 'trending';
 
   const genreOptions: FilterOption[] = [
-    { value: 'All', label: 'Any genre', shortLabel: 'All' },
-    ...genres.map((g) => ({ value: g, label: g })),
+    { value: 'All', label: t('filter.anyGenre'), shortLabel: t('filter.all') },
+    ...genres.map((g) => ({ value: g, label: translateGenreName(g) })),
   ];
 
-  const originOptions: FilterOption[] = ORIGIN_LANGUAGE_OPTIONS.map((opt) => ({
-    value: opt.value,
-    label: opt.label,
-    shortLabel: opt.value === 'All' ? 'All' : opt.label.split(' ')[0],
-  }));
+  const originOptions: FilterOption[] = ORIGIN_LANGUAGE_OPTIONS.map((opt) => {
+    const key = `origin.${opt.value.toLowerCase()}`;
+    const translated = t(key);
+    const label = translated !== key ? translated : opt.label;
+    return {
+      value: opt.value,
+      label,
+      shortLabel: opt.value === 'All' ? t('filter.all') : label.split(' ')[0],
+    };
+  });
 
   const yearOptions: FilterOption[] = [
-    { value: 'All', label: 'Any year', shortLabel: 'All' },
+    { value: 'All', label: t('filter.anyYear'), shortLabel: t('filter.all') },
     ...years.map((y) => ({ value: y, label: y })),
   ];
 
   const ratingOptions: FilterOption[] = [
-    { value: '0', label: 'Any rating', shortLabel: 'All' },
+    { value: '0', label: t('filter.anyRating'), shortLabel: t('filter.all') },
     { value: '6', label: '6.0+', shortLabel: '6+' },
     { value: '7', label: '7.0+', shortLabel: '7+' },
     { value: '8', label: '8.0+', shortLabel: '8+' },
@@ -212,30 +218,20 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   const sortOptions: FilterOption[] =
     mode === 'search'
       ? [
-          { value: 'relevance', label: 'Relevance' },
-          { value: 'rating', label: 'Top rated' },
-          { value: 'newest', label: 'Newest' },
-          { value: 'az', label: 'A–Z' },
+          { value: 'relevance', label: t('filter.relevance') },
+          { value: 'rating', label: t('filter.topRated') },
+          { value: 'newest', label: t('filter.newest') },
+          { value: 'az', label: t('filter.az') },
         ]
       : [
-          { value: 'trending', label: 'Trending' },
-          { value: 'rating', label: 'Top rated' },
-          { value: 'newest', label: 'Newest' },
-          { value: 'az', label: 'A–Z' },
+          { value: 'trending', label: t('filter.trending') },
+          { value: 'rating', label: t('filter.topRated') },
+          { value: 'newest', label: t('filter.newest') },
+          { value: 'az', label: t('filter.az') },
         ];
 
-  const explicitOptions: FilterOption[] = [
-    { value: 'All', label: 'General (no Hentai)', shortLabel: 'General' },
-    { value: 'Explicit', label: 'All explicit (18+)', shortLabel: '18+ All' },
-    { value: 'Ecchi', label: 'Ecchi', shortLabel: 'Ecchi' },
-    { value: 'Hentai', label: 'Hentai (18+)', shortLabel: 'Hentai' },
-    { value: 'Adult', label: 'Adult (18+)', shortLabel: 'Adult' },
-  ];
-
   const showCategoryTabs = mode === 'search' || typeValue === 'All';
-  const showExplicitFilter =
-    allowExplicitAnime && mode === 'browse' && typeValue === 'Anime' && Boolean(onExplicitChange);
-  const showOriginFilter = Boolean(onOriginChange) && typeValue !== 'Anime';
+  const showOriginFilter = Boolean(onOriginChange);
 
   return (
     <div
@@ -243,11 +239,11 @@ export const FilterBar: React.FC<FilterBarProps> = ({
       role="region"
       aria-label="Filter controls"
     >
-      {/* Segmented Category Switcher (shown on Search results or All-category browse; omitted when already inside Movies/Series/Anime) */}
+      {/* Segmented Category Switcher (shown on Search results or All-category browse) */}
       {showCategoryTabs ? (
         <div className="flex min-w-0 items-center gap-2">
           <div
-            className="grid grid-cols-4 w-full sm:w-auto sm:inline-flex items-center gap-1 rounded-xl border border-white/[0.06] bg-[#070709] p-1 shrink-0"
+            className="grid grid-cols-3 w-full sm:w-auto sm:inline-flex items-center gap-1 rounded-xl border border-white/[0.06] bg-[#070709] p-1 shrink-0"
             role="group"
             aria-label="Filter by category"
           >
@@ -265,30 +261,30 @@ export const FilterBar: React.FC<FilterBarProps> = ({
                       : 'text-[#9e989a] hover:bg-white/[0.05] hover:text-white'
                   }`}
                 >
-                  {tab.label}
+                  {t(tab.labelKey)}
                 </button>
               );
             })}
           </div>
         </div>
       ) : (
-        <div className="hidden xl:inline-flex items-center gap-2 pl-1 text-xs xl:text-sm font-medium text-[#9e989a] whitespace-nowrap shrink-0">
+        <div className="hidden xl:inline-flex items-center gap-2 ps-1 text-xs xl:text-sm font-medium text-[#9e989a] whitespace-nowrap shrink-0">
           <SlidersHorizontal className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-          <span>Filter {typeValue === 'Film' ? 'Movies' : typeValue}</span>
+          <span>{typeValue === 'Film' ? t('filter.filterMovies') : t('filter.filterShows')}</span>
         </div>
       )}
 
       {/* Dropdown Controls (Clean 2x2 grid on Phone, inline wrap on Tablet/TV) */}
       <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 xl:flex-1 xl:justify-end">
         {showCategoryTabs && (
-          <span className="hidden 2xl:inline-flex items-center gap-1.5 pr-1 text-xs font-medium text-[#7d777a] whitespace-nowrap">
+          <span className="hidden 2xl:inline-flex items-center gap-1.5 pe-1 text-xs font-medium text-[#7d777a] whitespace-nowrap">
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-            Refine
+            {t('filter.refine')}
           </span>
         )}
 
         <FilterSelect
-          label="Genre"
+          label={t('filter.genre')}
           value={genre}
           defaultValue="All"
           options={genreOptions}
@@ -297,7 +293,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 
         {showOriginFilter && onOriginChange && (
           <FilterSelect
-            label="Origin"
+            label={t('filter.origin')}
             value={origin}
             defaultValue="All"
             options={originOptions}
@@ -306,37 +302,26 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           />
         )}
 
-        {showExplicitFilter && onExplicitChange && (
-          <FilterSelect
-            label="Content"
-            value={explicit}
-            defaultValue="All"
-            options={explicitOptions}
-            onChange={(val) => onExplicitChange(val as ExplicitMode)}
-            mobileRight
-          />
-        )}
-
         <FilterSelect
-          label="Year"
+          label={t('filter.year')}
           value={year}
           defaultValue="All"
           options={yearOptions}
           onChange={onYearChange}
-          mobileRight={!(showExplicitFilter || showOriginFilter)}
+          mobileRight={!showOriginFilter}
         />
 
         <FilterSelect
-          label="Rating"
+          label={t('filter.rating')}
           value={rating}
           defaultValue="0"
           options={ratingOptions}
           onChange={onRatingChange}
-          mobileRight={showExplicitFilter || showOriginFilter}
+          mobileRight={showOriginFilter}
         />
 
         <FilterSelect
-          label="Sort"
+          label={t('filter.sort')}
           value={sort}
           defaultValue={defaultSort}
           options={sortOptions}
@@ -351,7 +336,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] justify-center sm:justify-start items-center gap-1.5 rounded-xl border border-white/[0.12] bg-[#14141a] px-3.5 text-xs xl:text-sm font-semibold text-[#f4f1f0] hover:border-[#e11d48]/65 hover:bg-[#19131a] hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Shuffle className="h-3.5 w-3.5 text-[#fb7185]" aria-hidden="true" />
-            <span>Surprise me</span>
+            <span>{t('common.surpriseMe')}</span>
           </button>
         )}
 
@@ -362,7 +347,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] justify-center sm:justify-start items-center gap-1.5 rounded-xl border border-white/[0.06] sm:border-transparent px-3 text-xs xl:text-sm font-medium text-[#b5afb2] hover:bg-white/[0.06] hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Reset filters</span>
+            <span>{t('common.resetFilters')}</span>
           </button>
         )}
       </div>

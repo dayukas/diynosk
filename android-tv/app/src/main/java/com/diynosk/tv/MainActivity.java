@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Message;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
@@ -24,6 +25,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -39,11 +41,13 @@ import androidx.activity.OnBackPressedCallback;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +65,121 @@ public class MainActivity extends ComponentActivity {
     private static final int BG_COLOR = 0xFF09090B;
     private static final int ACCENT_COLOR = 0xFFE11D48;
     private static final long EXIT_CONFIRM_WINDOW_MS = 2000L;
+    private static final String[] AD_HOST_SUFFIXES = {
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "adsterra.com",
+            "highperformanceformat.com",
+            "effectivegatecpm.com",
+            "popads.net",
+            "popcash.net",
+            "propellerads.com",
+            "monetag.com",
+            "exoclick.com",
+            "juicyads.com",
+            "trafficjunky.com",
+            "adnxs.com",
+            "taboola.com",
+            "outbrain.com",
+            "mgid.com",
+            "adskeeper.com",
+            "hilltopads.net",
+            "clickadu.com",
+            "galaksion.com",
+            "a-ads.com",
+            "revenuecpmgate.com",
+            "profitableratecpm.com",
+            "profitabledisplaynetwork.com",
+            "al5sm.com",
+            "bvtpk.com",
+            "pemsrv.com",
+            "realsrv.com",
+            "exdynsrv.com",
+            "acscdn.com",
+            "pushground.com",
+            "richpush.co",
+            "evadav.com",
+            "onclkds.com",
+            "yllix.com",
+            "admaven.com",
+            "ad-maven.com",
+            "dolohen.com",
+            "whos.amung.us",
+            "histats.com",
+            "mc.yandex.ru",
+            "adform.net",
+            "criteo.com",
+            "pubmatic.com",
+            "rubiconproject.com",
+            "casalemedia.com",
+            "openx.net",
+            "smartadserver.com",
+            "revcontent.com",
+            "zedo.com",
+            "bidvertiser.com",
+            "adcash.com",
+            "adversal.com",
+            "infolinks.com",
+            "tsyndicate.com",
+            "magsrv.com",
+            "bidgear.com",
+            "kadam.net",
+            "richads.com",
+            "onclickalgo.com",
+            "onclickperformance.com",
+            "onclickmax.com",
+            "highrevenuegate.com",
+            "effectivecpmgate.com",
+            "profitablecpmrate.com",
+            "wayfarerorthodox.com",
+            "trafficstars.com",
+            "plugrush.com",
+            "adnium.com",
+            "popmyads.com",
+            "popundertotal.com",
+            "cpmstar.com",
+            "adtelligent.com",
+            "lkqd.net",
+            "spotxchange.com",
+            "springserve.com",
+            "adsco.re",
+            "onclickclear.com",
+            "onclickbright.com",
+            "propellerclick.com",
+            "surveillant.com",
+            "amazon-adsystem.com",
+            "adsafeprotected.com",
+            "moatads.com",
+            "doubleverify.com",
+            "scorecardresearch.com",
+            "quantserve.com",
+            "media.net",
+            "adroll.com",
+            "pubfuture.com",
+            "galaksioncdn.com",
+            "herkules.click",
+            "pushame.com",
+            "pushwhy.com",
+            "betteradsystem.com",
+            "jads.co",
+            "exosrv.com",
+            "dtscout.com",
+            "adkernel.com",
+            "bidswitch.net",
+            "lijit.com",
+            "sovrn.com",
+            "33across.com",
+            "sharethrough.com",
+            "triplelift.com",
+            "indexexchange.com",
+            "teads.tv",
+            "spotx.tv",
+            "gumgum.com",
+            "smartclip.net",
+            "vidoomy.com",
+            "connatix.com"
+    };
     private FrameLayout rootLayout;
     private FrameLayout fullscreenContainer;
     private LinearLayout errorOverlay;
@@ -265,6 +384,73 @@ public class MainActivity extends ComponentActivity {
                 || lower.endsWith(".web.app");
     }
 
+    private boolean isBlockedAdHost(Uri uri) {
+        if (uri == null) return false;
+        String host = uri.getHost();
+        if (host == null) return false;
+        String lower = host.toLowerCase();
+        for (String suffix : AD_HOST_SUFFIXES) {
+            if (lower.equals(suffix) || lower.endsWith("." + suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isBlockedAdPath(Uri uri) {
+        if (uri == null || isAllowedMainFrameHost(uri)) return false;
+        String path = uri.getPath();
+        if (path == null || path.isEmpty()) return false;
+        String lower = path.toLowerCase();
+        // Never intercept actual video streams, segments, or subtitle tracks
+        if (lower.endsWith(".m3u8")
+                || lower.endsWith(".mp4")
+                || lower.endsWith(".mkv")
+                || lower.endsWith(".webm")
+                || lower.endsWith(".ts")
+                || lower.endsWith(".m4s")
+                || lower.endsWith(".vtt")
+                || lower.endsWith(".srt")
+                || lower.endsWith(".ass")) {
+            return false;
+        }
+        return lower.contains("/vast.xml")
+                || lower.contains("/vmap.xml")
+                || lower.contains("/ads/vast")
+                || lower.contains("/popunder")
+                || lower.contains("/pop.js")
+                || lower.contains("/pagead/")
+                || lower.contains("/adserver/")
+                || lower.contains("/prebid");
+    }
+
+    private boolean isBlockedAdRequest(Uri uri) {
+        return isBlockedAdHost(uri) || isBlockedAdPath(uri);
+    }
+
+    private WebResourceResponse emptyBlockedResponse(Uri uri) {
+        String path = uri != null && uri.getPath() != null ? uri.getPath().toLowerCase() : "";
+        if (path.endsWith(".js")) {
+            // Return benign 200 empty script so third-party embeds do not trigger script.onerror adblock warnings
+            return new WebResourceResponse(
+                    "application/javascript",
+                    "utf-8",
+                    200,
+                    "OK",
+                    Collections.singletonMap("Access-Control-Allow-Origin", "*"),
+                    new ByteArrayInputStream("/* */".getBytes(StandardCharsets.UTF_8))
+            );
+        }
+        return new WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                204,
+                "No Content",
+                Collections.singletonMap("Access-Control-Allow-Origin", "*"),
+                new ByteArrayInputStream(new byte[0])
+        );
+    }
+
     private void configureWebViewClients() {
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -273,6 +459,9 @@ public class MainActivity extends ComponentActivity {
                 if (uri == null) return true;
                 String scheme = uri.getScheme();
                 if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
+                    return true;
+                }
+                if (isBlockedAdRequest(uri)) {
                     return true;
                 }
                 if (request.isForMainFrame() && !isAllowedMainFrameHost(uri)) {
@@ -286,7 +475,18 @@ public class MainActivity extends ComponentActivity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 if (url == null) return true;
                 Uri uri = Uri.parse(url);
+                if (isBlockedAdRequest(uri)) {
+                    return true;
+                }
                 return !isAllowedMainFrameHost(uri);
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (request != null && isBlockedAdRequest(request.getUrl())) {
+                    return emptyBlockedResponse(request.getUrl());
+                }
+                return super.shouldInterceptRequest(view, request);
             }
 
             @Override
@@ -317,6 +517,12 @@ public class MainActivity extends ComponentActivity {
         });
 
         chromeClient = new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                // Explicitly reject all popup/popunder windows from third-party embeds
+                return false;
+            }
+
             @Override
             public Bitmap getDefaultVideoPoster() {
                 return Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888);

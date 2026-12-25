@@ -139,8 +139,67 @@ body {
   animation: hero-progress 6s linear both;
 }
 
-.hero-progress-paused .hero-progress-active {
+.hero-progress-video {
+  animation: hero-progress 14s linear both;
+}
+
+.hero-progress-paused .hero-progress-active,
+.hero-progress-paused .hero-progress-video {
   animation-play-state: paused;
+}
+
+@keyframes hero-ken-burns {
+  0% {
+    transform: scale(1.0) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.08) translate3d(-1.5%, -0.8%, 0);
+  }
+}
+
+.hero-ken-burns {
+  animation: hero-ken-burns 18s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-ken-burns {
+    animation: none;
+  }
+  .hero-slide-next,
+  .hero-slide-prev {
+    animation: none;
+  }
+}
+
+@keyframes hero-slide-next {
+  from {
+    opacity: 0.25;
+    transform: translate3d(42px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes hero-slide-prev {
+  from {
+    opacity: 0.25;
+    transform: translate3d(-42px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.hero-slide-next {
+  animation: hero-slide-next 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.hero-slide-prev {
+  animation: hero-slide-prev 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .nav-active-bar {
